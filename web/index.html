@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="BAL-Chat is a quiet table for two strangers. No account, no profile, no pressure."
+    />
+    <meta name="theme-color" content="#f4eee2" />
+    <title>BAL-Chat — Say something to a stranger</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  </head>
+  <body>
+    <a class="skip-link" href="#stage">Skip to chat</a>
+
+    <header class="site-header">
+      <a class="brand" href="/" aria-label="BAL-Chat home">BAL<span class="brand-dash">-</span>Chat</a>
+      <div class="header-meta">
+        <span class="online-line">
+          <span class="online-dot" aria-hidden="true"></span>
+          <span id="headerOnline">0 online</span>
+        </span>
+        <span class="net" id="netStatus" data-state="connecting" role="status">
+          <span class="net-dot" aria-hidden="true"></span>
+          <span id="netLabel">Connecting</span>
+        </span>
+      </div>
+    </header>
+
+    <main class="page">
+      <section class="intro" aria-labelledby="pageTitle">
+        <p class="kicker">A table for two strangers</p>
+        <h1 id="pageTitle">Say something to a <span class="accent-word">stranger<span class="title-dot">.</span></span></h1>
+        <p class="lede">
+          No names. No photos. One person on the other side, for as long as you both want to talk.
+        </p>
+
+        <figure class="thread-figure" id="threadFigure" data-state="idle">
+          <svg class="thread" viewBox="0 0 360 64" aria-hidden="true" focusable="false">
+            <path class="thread-path thread-base" pathLength="1" d="M28 32 C 106 6, 254 58, 332 32" />
+            <path class="thread-path thread-live" pathLength="1" d="M28 32 C 106 6, 254 58, 332 32" />
+            <circle class="thread-node thread-node-you" cx="28" cy="32" r="7" />
+            <circle class="thread-node thread-node-them" cx="332" cy="32" r="7" />
+          </svg>
+          <figcaption class="thread-caption">
+            <span class="thread-person">You</span>
+            <span class="thread-state" id="threadStatus" aria-live="polite">Not connected</span>
+            <span class="thread-person">Stranger</span>
+          </figcaption>
+        </figure>
+      </section>
+
+      <aside class="notes" aria-labelledby="notesTitle">
+        <h2 class="notes-title" id="notesTitle">House notes</h2>
+        <ol class="notes-list">
+          <li>
+            <span class="note-num">01</span>
+            <span><strong>Keep it kind.</strong> A real person is reading.</span>
+          </li>
+          <li>
+            <span class="note-num">02</span>
+            <span><strong>Stay private.</strong> Do not share your address, phone, or passwords.</span>
+          </li>
+          <li>
+            <span class="note-num">03</span>
+            <span>            <strong>Leave anytime.</strong> End the chat, block, or report from the chat header.</span>
+          </li>
+        </ol>
+      </aside>
+
+      <section class="stage" id="stage" data-view="idle" aria-label="Chat table">
+        <header class="stage-bar">
+          <span class="stage-title">Your table</span>
+          <span class="stage-note" id="stageNote">No account needed</span>
+        </header>
+
+        <div class="stage-body">
+          <section class="screen screen-idle" id="screenIdle" aria-labelledby="idleTitle">
+            <p class="screen-kicker">The seat across is empty</p>
+            <h2 id="idleTitle">Ready when you are.</h2>
+            <p class="screen-copy">
+              Open a seat and we will find another person who is free to talk. If they leave, you can
+              start again.
+            </p>
+            <div class="action-row" id="idleActions">
+              <button class="btn btn-primary" id="findBtn" type="button">Find someone</button>
+            </div>
+            <p class="presence-line" id="idlePresence">0 people are online now</p>
+            <p class="idle-notice" id="idleNotice" role="status" hidden></p>
+            <div class="ban-panel" id="banPanel" hidden>
+              <p class="ban-title">Your seat is paused</p>
+              <p class="ban-copy" id="banText"></p>
+              <form class="appeal-form" id="appealForm" autocomplete="off">
+                <label class="sr-only" for="appealInput">Your appeal</label>
+                <textarea
+                  id="appealInput"
+                  name="appeal"
+                  rows="2"
+                  maxlength="500"
+                  placeholder="One short appeal: why should we lift the pause?"
+                ></textarea>
+                <button class="btn btn-secondary btn-small" id="appealBtn" type="submit">Send appeal</button>
+              </form>
+              <p class="appeal-status" id="appealStatus" role="status" hidden></p>
+            </div>
+          </section>
+
+          <section class="screen screen-searching" id="screenSearching" aria-labelledby="searchingTitle" hidden>
+            <p class="screen-kicker">The thread is out</p>
+            <h2 id="searchingTitle">Looking for someone.</h2>
+            <p class="screen-copy">
+              Keep this tab open. We will match you with the next person who sits down.
+            </p>
+            <div class="action-row">
+              <button class="btn btn-secondary" id="cancelBtn" type="button">Cancel search</button>
+            </div>
+            <p class="presence-line" id="searchingPresence">0 people are online now</p>
+          </section>
+
+          <section class="screen screen-chat" id="screenChat" aria-labelledby="chatTitle" hidden>
+            <header class="chat-head">
+              <div class="partner">
+                <span class="presence-dot" id="partnerDot" data-state="here" aria-hidden="true"></span>
+                <div class="partner-text">
+                  <h2 id="chatTitle">Stranger</h2>
+                  <p id="partnerStatus" aria-live="polite">Here with you</p>
+                </div>
+              </div>
+              <div class="chat-actions">
+                <button class="btn btn-quiet btn-end" id="reportBtn" type="button">Report</button>
+                <button class="btn btn-quiet btn-end" id="blockBtn" type="button">Block</button>
+                <button class="btn btn-quiet btn-end" id="endBtn" type="button">End chat</button>
+              </div>
+            </header>
+
+            <div class="chat-banner" id="chatBanner" role="status" hidden>
+              <p id="bannerText"></p>
+              <button class="btn btn-small btn-primary" id="bannerAction" type="button" hidden>
+                Find someone new
+              </button>
+            </div>
+
+            <div
+              class="messages"
+              id="messages"
+              role="log"
+              aria-live="polite"
+              aria-relevant="additions text"
+              aria-label="Messages"
+              tabindex="0"
+            >
+              <div class="empty-chat" id="emptyChat">
+                <p class="empty-chat-title">The table is yours.</p>
+                <p>Say hello, or ask what they had for lunch.</p>
+              </div>
+            </div>
+
+            <p class="typing-line" id="typingLine"></p>
+
+            <form class="composer" id="composer" autocomplete="off">
+              <p class="composer-notice" id="composerNotice" role="status" hidden></p>
+              <div class="composer-row">
+                <label class="sr-only" for="messageInput">Write a message</label>
+                <textarea
+                  id="messageInput"
+                  name="message"
+                  rows="1"
+                  placeholder="Write a message…"
+                  enterkeyhint="send"
+                  autocomplete="off"
+                  autocapitalize="sentences"
+                ></textarea>
+                <button class="btn btn-primary btn-send" id="sendBtn" type="submit">Send</button>
+              </div>
+              <div class="composer-meta">
+                <span class="composer-hint">Enter to send <span aria-hidden="true">·</span> Shift + Enter for a new line</span>
+                <span class="char-count" id="charCount">0/500</span>
+              </div>
+            </form>
+          </section>
+        </div>
+      </section>
+    </main>
+
+    <dialog class="report-dialog" id="reportDialog" aria-labelledby="reportTitle">
+      <form id="reportForm" autocomplete="off">
+        <h2 id="reportTitle">Report this person</h2>
+        <p class="report-copy">
+          The chat will end and you will not meet them again. A moderator can review the report later.
+        </p>
+        <label class="field-label" for="reportCategory">What happened?</label>
+        <select id="reportCategory" name="category">
+          <option value="harassment">Harassment or abuse</option>
+          <option value="sexual">Sexual content</option>
+          <option value="threats">Threats or safety risk</option>
+          <option value="spam">Spam or contact sharing</option>
+          <option value="other">Something else</option>
+        </select>
+        <label class="field-label" for="reportNote">Note for the moderator (optional)</label>
+        <textarea id="reportNote" name="note" rows="3" maxlength="500" placeholder="One or two lines is enough."></textarea>
+        <div class="report-actions">
+          <button class="btn btn-secondary btn-small" id="reportCancel" type="button">Cancel</button>
+          <button class="btn btn-primary btn-small" id="reportSubmit" type="submit">Send report</button>
+        </div>
+      </form>
+    </dialog>
+
+    <footer class="site-footer">
+      <span>BAL-Chat</span>
+      <span>Built for two strangers</span>
+    </footer>
+
+    <noscript>BAL-Chat needs JavaScript to connect you with someone.</noscript>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -8,8 +8,19 @@ export type LeftReason = "you_left" | "blocked" | "reported";
 export const REPORT_CATEGORIES = ["harassment", "sexual", "threats", "spam", "other"] as const;
 export type ReportCategory = (typeof REPORT_CATEGORIES)[number];
 
+export interface FriendView {
+  seatId: string;
+  label: string;
+  online: boolean;
+}
+
+export interface FriendRequestView {
+  seatId: string;
+  label: string;
+}
+
 export type ClientMessage =
-  | { type: "hello"; token?: string }
+  | { type: "hello"; token?: string; seatToken?: string; pow?: string }
   | { type: "find" }
   | { type: "cancel_find" }
   | { type: "send"; clientMsgId: string; text: string }
@@ -18,6 +29,15 @@ export type ClientMessage =
   | { type: "block"; chatId: string }
   | { type: "report"; chatId: string; category: ReportCategory; note: string }
   | { type: "appeal"; text: string }
+  | { type: "backup_code_create" }
+  | { type: "backup_redeem"; code: string }
+  | { type: "friend_request"; chatId: string }
+  | { type: "friend_respond"; seatId: string; accept: boolean }
+  | { type: "friend_remove"; seatId: string }
+  | { type: "friend_restore"; seatId: string }
+  | { type: "friend_invite"; seatId: string }
+  | { type: "friend_invite_respond"; seatId: string; accept: boolean }
+  | { type: "seat_logout_others" }
   | { type: "ping"; t: number };
 
 export interface MessageView {
@@ -44,7 +64,11 @@ export type ErrorCode =
   | "banned"
   | "bad_appeal"
   | "not_banned"
-  | "stale_chat";
+  | "stale_chat"
+  | "bad_code"
+  | "friend_error"
+  | "queue_paused"
+  | "server_busy";
 
 export type ServerMessage =
   | {
@@ -52,9 +76,11 @@ export type ServerMessage =
       protocol: number;
       token: string;
       sessionId: string;
+      seatToken: string;
       activeChat: boolean;
       bannedUntil?: number;
     }
+  | { type: "challenge"; challenge: string; difficulty: number }
   | { type: "online"; count: number }
   | { type: "resumed"; chatId: string; partnerPresent: boolean; messages: MessageView[] }
   | { type: "searching" }
@@ -77,6 +103,18 @@ export type ServerMessage =
   | { type: "left"; reason: LeftReason }
   | { type: "banned"; until: number; reason: string; message: string }
   | { type: "appeal_received" }
+  | { type: "backup_code"; code: string }
+  | { type: "seat_restored"; seatToken: string; bannedUntil?: number }
+  | {
+      type: "friends";
+      friends: FriendView[];
+      incoming: FriendRequestView[];
+      outgoing: FriendRequestView[];
+      invites: FriendRequestView[];
+    }
+  | { type: "invite_answered"; seatId: string; label: string; accepted: boolean }
+  | { type: "seat_logout_done" }
+  | { type: "unbanned" }
   | { type: "error"; code: ErrorCode; message: string; clientMsgId?: string }
   | { type: "pong"; t: number };
 
@@ -119,9 +157,23 @@ export function parseClientMessage(raw: string): ParseResult {
       if (data.token !== undefined && (typeof data.token !== "string" || data.token.length > 256)) {
         return fail("bad_message", "hello.token must be a short string.");
       }
+      if (
+        data.seatToken !== undefined &&
+        (typeof data.seatToken !== "string" || data.seatToken.length > 256)
+      ) {
+        return fail("bad_message", "hello.seatToken must be a short string.");
+      }
+      if (data.pow !== undefined && (typeof data.pow !== "string" || data.pow.length > 128)) {
+        return fail("bad_message", "hello.pow must be a short string.");
+      }
       return {
         ok: true,
-        message: data.token ? { type: "hello", token: data.token } : { type: "hello" }
+        message: {
+          type: "hello",
+          ...(data.token ? { token: data.token } : {}),
+          ...(data.seatToken ? { seatToken: data.seatToken } : {}),
+          ...(data.pow ? { pow: data.pow } : {})
+        }
       };
     }
     case "find":
@@ -182,6 +234,56 @@ export function parseClientMessage(raw: string): ParseResult {
       }
       return { ok: true, message: { type: "appeal", text: data.text } };
     }
+    case "backup_code_create":
+      return { ok: true, message: { type: "backup_code_create" } };
+    case "backup_redeem": {
+      if (typeof data.code !== "string" || data.code.length === 0 || data.code.length > 64) {
+        return fail("bad_message", "backup_redeem.code must be a short string.");
+      }
+      return { ok: true, message: { type: "backup_redeem", code: data.code } };
+    }
+    case "friend_request": {
+      if (typeof data.chatId !== "string" || data.chatId.length === 0 || data.chatId.length > 64) {
+        return fail("bad_message", "friend_request.chatId must be a short string.");
+      }
+      return { ok: true, message: { type: "friend_request", chatId: data.chatId } };
+    }
+    case "friend_respond": {
+      if (typeof data.seatId !== "string" || data.seatId.length === 0 || data.seatId.length > 64) {
+        return fail("bad_message", "friend_respond.seatId must be a short string.");
+      }
+      if (typeof data.accept !== "boolean") {
+        return fail("bad_message", "friend_respond.accept must be true or false.");
+      }
+      return { ok: true, message: { type: "friend_respond", seatId: data.seatId, accept: data.accept } };
+    }
+    case "friend_remove": {
+      if (typeof data.seatId !== "string" || data.seatId.length === 0 || data.seatId.length > 64) {
+        return fail("bad_message", "friend_remove.seatId must be a short string.");
+      }
+      return { ok: true, message: { type: "friend_remove", seatId: data.seatId } };
+    }
+    case "friend_restore":
+    case "friend_invite": {
+      if (typeof data.seatId !== "string" || data.seatId.length === 0 || data.seatId.length > 64) {
+        return fail("bad_message", `${data.type}.seatId must be a short string.`);
+      }
+      return { ok: true, message: { type: data.type, seatId: data.seatId } };
+    }
+    case "friend_invite_respond": {
+      if (typeof data.seatId !== "string" || data.seatId.length === 0 || data.seatId.length > 64) {
+        return fail("bad_message", "friend_invite_respond.seatId must be a short string.");
+      }
+      if (typeof data.accept !== "boolean") {
+        return fail("bad_message", "friend_invite_respond.accept must be true or false.");
+      }
+      return {
+        ok: true,
+        message: { type: "friend_invite_respond", seatId: data.seatId, accept: data.accept }
+      };
+    }
+    case "seat_logout_others":
+      return { ok: true, message: { type: "seat_logout_others" } };
     case "ping": {
       if (typeof data.t !== "number" || !Number.isFinite(data.t)) {
         return fail("bad_message", "ping.t must be a number.");

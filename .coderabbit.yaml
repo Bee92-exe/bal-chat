@@ -48,6 +48,26 @@ reviews:
         HTTP and WebSocket wiring. Flag missing input validation, error
         responses that leak internal details, and teardown paths that leave
         sockets or timers running.
+    - path: "src/rate-limit.ts"
+      instructions: >
+        Adaptive token bucket for seats, IPs, and sockets. Flag math that can
+        divide by zero, overflow, or let a live limit change bypass the bucket,
+        and maps that can grow without bound.
+    - path: "src/{bot-check,pow}.ts"
+      instructions: >
+        Proof-of-work bot check shared by the server and the browser. Flag any
+        change that makes the server and client mixes differ, accepts a nonce
+        without checking its length, or lets a wrong answer skip the cost step.
+    - path: "src/{admin-pages,safety-pages}.ts"
+      instructions: >
+        Server-rendered HTML, CSS, and admin script. Flag unescaped values in
+        markup, inline scripts or styles that break the CSP, and tokens stored
+        outside sessionStorage.
+    - path: "scripts/**"
+      instructions: >
+        Operator scripts for backup, restore, and load testing. Flag paths that
+        can overwrite or delete the live database without a check, and load-test
+        code that can hang without closing sockets or timers.
     - path: "web/src/**"
       instructions: >
         Browser code that renders user-supplied text. Flag anything that writes

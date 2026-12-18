@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  TestClient as SocketClient,
   connectClient,
   matchPair,
   startTestServer,
@@ -140,6 +141,75 @@ describe("safety and moderation", () => {
     const ack = await c.next("ack");
     expect(ack.duplicate).toBe(false);
     await d.next("message");
+  });
+
+  it("keeps a pause on a new tab of the same seat", async () => {
+    server.store.setSetting("strike_limit", "1");
+    const { a, b, aReady } = await matchPair(server, clients);
+
+    a.send({ type: "send", clientMsgId: "seat-pause-1", text: "you are stupid" });
+    await a.next("error");
+    await a.next("banned");
+    await b.next("partner_left");
+
+    // New tab: new session token, same seat token.
+    const secondTab = await SocketClient.connect(server.wsUrl);
+    clients.push(secondTab);
+    const ready = await secondTab.hello(undefined, aReady.seatToken);
+    expect(ready.sessionId).not.toBe(aReady.sessionId);
+    expect(ready.bannedUntil).toBeGreaterThan(Date.now());
+
+    secondTab.send({ type: "find" });
+    const error = await secondTab.next("error");
+    expect(error.code).toBe("banned");
+  });
+
+  it("counts strikes across tabs of the same seat", async () => {
+    const { a, b, aReady } = await matchPair(server, clients);
+
+    a.send({ type: "send", clientMsgId: "seat-strike-1", text: "you are stupid" });
+    await a.next("error");
+    a.send({ type: "send", clientMsgId: "seat-strike-2", text: "you are an idiot" });
+    await a.next("error");
+    await b.close();
+    await a.close();
+
+    const secondTab = await SocketClient.connect(server.wsUrl);
+    clients.push(secondTab);
+    await secondTab.hello(undefined, aReady.seatToken);
+    const other = await connectClient(server, clients);
+
+    secondTab.send({ type: "find" });
+    await secondTab.next("searching");
+    other.client.send({ type: "find" });
+    await Promise.all([secondTab.next("matched"), other.client.next("matched")]);
+
+    secondTab.send({ type: "send", clientMsgId: "seat-strike-3", text: "fuck you" });
+    await secondTab.next("error");
+    const banned = await secondTab.next("banned");
+    expect(banned.until).toBeGreaterThan(Date.now());
+  });
+
+  it("keeps a block across tabs of the same seat", async () => {
+    const { a, b, aReady, bReady, aMatched } = await matchPair(server, clients);
+
+    a.send({ type: "block", chatId: aMatched.chatId });
+    await a.next("left");
+    await b.next("partner_left");
+
+    const aTab = await SocketClient.connect(server.wsUrl);
+    const bTab = await SocketClient.connect(server.wsUrl);
+    clients.push(aTab, bTab);
+    const aReady2 = await aTab.hello(undefined, aReady.seatToken);
+    await bTab.hello(undefined, bReady.seatToken);
+    expect(aReady2.sessionId).not.toBe(aReady.sessionId);
+
+    aTab.send({ type: "find" });
+    await aTab.next("searching");
+    bTab.send({ type: "find" });
+    await bTab.next("searching");
+    await aTab.expectNo("matched", 150);
+    await bTab.expectNo("matched", 150);
   });
 
   it("returns the active pause on reconnect", async () => {
@@ -364,5 +434,27 @@ describe("safety and moderation", () => {
     const retried = await a.next("ack");
     expect(retried.duplicate).toBe(true);
     expect(retried.messageId).toBe(ack.messageId);
+  });
+
+  it("pauses every live tab on the seat and clears its queue spot", async () => {
+    server.store.setSetting("strike_limit", "1");
+    const { a, b, aReady } = await matchPair(server, clients);
+
+    const otherTab = await SocketClient.connect(server.wsUrl);
+    clients.push(otherTab);
+    await otherTab.hello(undefined, aReady.seatToken);
+    otherTab.send({ type: "find" });
+    await otherTab.next("searching");
+
+    a.send({ type: "send", clientMsgId: "all-tabs-1", text: "you are stupid" });
+    await a.next("error");
+    await a.next("banned");
+    const otherBanned = await otherTab.next("banned");
+    expect(otherBanned.until).toBeGreaterThan(Date.now());
+    await b.next("partner_left");
+
+    otherTab.send({ type: "find" });
+    const findError = await otherTab.next("error");
+    expect(findError.code).toBe("banned");
   });
 });

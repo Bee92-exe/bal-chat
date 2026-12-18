@@ -1,8 +1,15 @@
 import "dotenv/config";
+import { resolve } from "node:path";
 import { buildApp, APP_NAME, APP_VERSION } from "../app.js";
 import { loadConfig } from "../config.js";
+import { acquireServerLock } from "./lock.js";
 
 const config = loadConfig(process.env);
+const dbPath = resolve(config.dbPath);
+// The lock tells restore scripts that this process owns the database file.
+const serverLock = acquireServerLock(`${dbPath}.server.lock`);
+process.on("exit", () => serverLock.release());
+
 const built = await buildApp({ config, logger: { level: config.logLevel } });
 
 await built.app.listen({ host: config.host, port: config.port });
@@ -35,9 +42,11 @@ async function shutdown(signal: string): Promise<void> {
   built.app.log.info({ signal }, "Shutting down");
   try {
     await built.app.close();
+    serverLock.release();
     process.exit(0);
   } catch (error) {
     built.app.log.error({ err: error }, "Shutdown failed");
+    serverLock.release();
     process.exit(1);
   }
 }

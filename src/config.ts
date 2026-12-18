@@ -12,6 +12,20 @@ export interface Config {
   moderationEnabled: boolean;
   strikeLimit: number;
   strikeWindowHours: number;
+  adminToken: string;
+  trustProxy: boolean;
+  perIpMaxConnections: number;
+  perIpSessionLimit: number;
+  perIpSessionWindowMs: number;
+  botCheckDifficulty: number;
+  autoPauseReports: number;
+  autoPauseWindowHours: number;
+  perIpRateMax: number;
+  perIpRateWindowMs: number;
+  reportCooldownMs: number;
+  writeQueueLimit: number;
+  recentPartnerWindowMs: number;
+  maxQueueSize: number;
 }
 
 const LOG_LEVELS = new Set(["fatal", "error", "warn", "info", "debug", "trace", "silent"]);
@@ -62,6 +76,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     logLevel,
     moderationEnabled: readBool(env, "MODERATION_ENABLED", true),
     strikeLimit: readInt(env, "STRIKE_LIMIT", 3, 1, 20),
-    strikeWindowHours: readInt(env, "STRIKE_WINDOW_HOURS", 24, 1, 720)
+    strikeWindowHours: readInt(env, "STRIKE_WINDOW_HOURS", 24, 1, 720),
+    adminToken: env.ADMIN_TOKEN?.trim() || "",
+    trustProxy: readBool(env, "TRUST_PROXY", false),
+    perIpMaxConnections: readInt(env, "PER_IP_MAX_CONNECTIONS", 20, 1, 10_000),
+    perIpSessionLimit: readInt(env, "PER_IP_SESSION_LIMIT", 30, 1, 10_000),
+    perIpSessionWindowMs: readInt(env, "PER_IP_SESSION_WINDOW_MS", 60_000, 1000, 3_600_000),
+    botCheckDifficulty: readInt(env, "BOT_CHECK_DIFFICULTY", 2, 0, 6),
+    autoPauseReports: readInt(env, "AUTO_PAUSE_REPORTS", 3, 0, 20),
+    autoPauseWindowHours: readInt(env, "AUTO_PAUSE_WINDOW_HOURS", 24, 1, 168),
+    perIpRateMax: readInt(env, "PER_IP_RATE_MAX", 60, 1, 100_000),
+    perIpRateWindowMs: readInt(env, "PER_IP_RATE_WINDOW_MS", 10_000, 100, 600_000),
+    reportCooldownMs: readInt(env, "REPORT_COOLDOWN_MS", 5_000, 0, 600_000),
+    writeQueueLimit: readInt(env, "WRITE_QUEUE_LIMIT", 500, 1, 10_000),
+    recentPartnerWindowMs: readInt(env, "RECENT_PARTNER_WINDOW_MS", 600_000, 0, 86_400_000),
+    maxQueueSize: readInt(env, "MAX_QUEUE_SIZE", 2_000, 1, 100_000)
   };
 }

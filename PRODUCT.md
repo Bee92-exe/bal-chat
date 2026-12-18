@@ -18,16 +18,18 @@ People who want a short, honest conversation with someone new and do not want to
 - Show clearly what is happening: idle, looking, connected, they stepped away, they left, reconnecting.
 - Keep the page usable with a keyboard and screen reader.
 - Filter harmful text in English, Banglish, and Bangla, pause repeat rule breakers, and give both people a way to report or block.
+- Offer comfort features without accounts: a friends list tied to a browser seat, private chat invites from the friends list, undo for removing a friend, a backup code to move the seat, signing out other devices, local chat saving on the device, sound and theme settings, browser notifications, and shareable safety pages.
 
 ## Constraints
 
-- No user accounts. A random session token lives in the tab's `sessionStorage`.
+- No user accounts. A random session token lives in the tab's `sessionStorage`. A seat token in `localStorage` holds friends and backup codes across tabs.
 - No copied code, text, logo, or images from any other product.
 - Single machine, single server process, SQLite, Docker. Node.js 22 or newer.
 - Plain TypeScript page built by Vite. No frontend framework and no runtime UI library.
 - MIT license for the project code.
 - Default retention: ended chats are deleted after 24 hours.
-- Moderation rules, reports, blocking, timed pauses, and appeals are in Phase 2. Admin screens to read reports and review appeals are Phase 4. Keep the app behind TLS and add operations tools before a wide public launch.
+- Moderation rules, reports, blocking, timed pauses, and appeals are in Phase 2. Strikes, pauses, and blocks belong to the seat, so a new tab cannot clear them.
+- The admin page reads reports and appeals and changes live moderation settings. It needs `ADMIN_TOKEN`. Per-IP connection and new-session limits are on. Keep the app behind TLS and add the remaining operations tools before a wide public launch.
 - No claim that messages are end-to-end encrypted. Traffic is plain JSON over WebSocket and needs TLS at the proxy for public use.
 
 ## Product principles

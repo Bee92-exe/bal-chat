@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import WebSocket from "ws";
 import { buildApp, type BuiltApp } from "../src/app.js";
+import { solveBotCheck } from "../src/bot-check.js";
 import type { Config } from "../src/config.js";
 import type { ClientMessage, ServerMessage } from "../src/protocol.js";
 
@@ -30,6 +31,20 @@ export async function startTestServer(overrides: Partial<Config> = {}): Promise<
     moderationEnabled: true,
     strikeLimit: 3,
     strikeWindowHours: 24,
+    adminToken: "",
+    trustProxy: false,
+    perIpMaxConnections: 1000,
+    perIpSessionLimit: 1000,
+    perIpSessionWindowMs: 60_000,
+    botCheckDifficulty: 2,
+    autoPauseReports: 3,
+    autoPauseWindowHours: 24,
+    perIpRateMax: 100_000,
+    perIpRateWindowMs: 10_000,
+    reportCooldownMs: 0,
+    writeQueueLimit: 500,
+    recentPartnerWindowMs: 600_000,
+    maxQueueSize: 100_000,
     ...overrides
   };
 
@@ -58,6 +73,10 @@ interface Waiter {
   resolve: (message: ServerMessage) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+}
+
+export function solvePow(challenge: string, difficulty: number): string {
+  return solveBotCheck(challenge, difficulty);
 }
 
 export function sleep(ms: number): Promise<void> {
@@ -149,9 +168,45 @@ export class TestClient {
     });
   }
 
-  async hello(token?: string): Promise<MessageOf<"ready">> {
-    this.send(token ? { type: "hello", token } : { type: "hello" });
-    return this.next("ready");
+  nextAny(
+    types: ServerMessage["type"][],
+    timeoutMs = 2000
+  ): Promise<ServerMessage> {
+    const index = this.inbox.findIndex((message) => types.includes(message.type));
+    if (index >= 0) {
+      const [message] = this.inbox.splice(index, 1);
+      return Promise.resolve(message!);
+    }
+    return new Promise((resolve, reject) => {
+      const waiter: Waiter = {
+        pred: (message) => types.includes(message.type),
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          const at = this.waiters.indexOf(waiter);
+          if (at >= 0) this.waiters.splice(at, 1);
+          reject(new Error(`Timed out waiting for server message: ${types.join(", ")}`));
+        }, timeoutMs)
+      };
+      this.waiters.push(waiter);
+    });
+  }
+
+  async hello(token?: string, seatToken?: string): Promise<MessageOf<"ready">> {
+    const base = {
+      type: "hello" as const,
+      ...(token ? { token } : {}),
+      ...(seatToken ? { seatToken } : {})
+    };
+    this.send(base);
+    const first = await this.nextAny(["ready", "challenge"]);
+    if (first.type === "ready") return first;
+    if (first.type === "challenge") {
+      const pow = solvePow(first.challenge, first.difficulty);
+      this.send({ ...base, pow });
+      return this.next("ready");
+    }
+    throw new Error(`Unexpected reply to hello: ${first.type}`);
   }
 
   async expectNo(type: ServerMessage["type"], waitMs = 80): Promise<void> {

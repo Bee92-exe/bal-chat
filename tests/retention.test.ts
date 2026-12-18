@@ -48,9 +48,9 @@ describe("retention cleanup", () => {
     const now = Date.now();
     const { session } = server.store.createSession(now);
     // Expired 25 days ago: outside chat retention, inside the escalation lookback.
-    server.store.createBan(session.id, "abuse", now - 25 * DAY + 30 * 60 * 1000, now - 25 * DAY);
+    server.store.createBan(session.id, session.id, "abuse", now - 25 * DAY + 30 * 60 * 1000, now - 25 * DAY);
     // Expired 31 days ago: outside the escalation lookback.
-    server.store.createBan(session.id, "abuse", now - 31 * DAY, now - 31 * DAY - 60_000);
+    server.store.createBan(session.id, session.id, "abuse", now - 31 * DAY, now - 31 * DAY - 60_000);
 
     server.store.cleanup(now - 24 * HOUR);
 

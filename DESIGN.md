@@ -50,15 +50,25 @@ No hue gradients, colored shadows, glow, or gradients on text.
 
 ## States and components
 
-- **Idle:** empty-seat kicker, large serif "Ready when you are.", one primary button, live online count.
+- **Idle:** empty-seat kicker, large serif "Ready when you are.", one primary button, live online count. When a friend sends a chat invite, a paper-light invite panel sits above the button with the friend label and **Join chat** / **Decline**.
 - **Searching:** the thread animates as short dashes reaching toward the other node; "Looking for someone."; one secondary cancel button. No fake progress bar because wait time is unknown.
 - **Chat:** header with partner state dot, "Stranger", state text, and a quiet two-step End chat button. Incoming bubbles are paper with a hairline border. Outgoing bubbles are deep green with cream text. Each own message shows Sending…, Sent, or Not sent + Retry.
 - **Partner away / reconnect:** a single tinted banner explains the state. The composer is disabled with a reason in its placeholder. When the grace period ends, the banner offers "Find someone new".
 - **End confirmation:** the first click arms the button ("Click again to end") for 3 seconds. No native confirm dialog.
-- **Network:** a compact status pill in the header; "Paused" if another tab took over the session, with a "Use this tab" banner action.
+- **Network:** a compact status pill in the header; "Paused" if another tab took over the session, with a "Use this tab" banner action. "Wait" if the per-IP new-session limit was hit, with a wait notice and a "Try again" action.
 - **Safety controls:** quiet Report and Block buttons sit beside End chat in the chat header and use the same two-step confirm for Block. Report opens a native `<dialog>` with a category select, an optional short note, and Cancel / Send report. Blocked or filtered messages leave the thread and show the server's reason in the composer notice.
 - **Paused seat:** the idle screen swaps its headline for a paper-light panel with the pause end time, one short appeal field, and a "Send appeal" button. A sent appeal shows "Appeal sent. We will look at it." The panel uses the same wordmark and type scale as the idle screen; no new color is added.
 - **Notice on idle:** report and block confirmations use the same accent-wash notice box above the action area so the user sees why the table is empty again.
+- **Header tools:** quiet Friends and Settings buttons sit in the header. Friends shows a small count when the list is not empty.
+- **Friends dialog:** uses the same dialog surface as Report. Incoming requests show Accept and Decline. Friends show Online now or Offline; online friends get an Invite button, and every friend gets Remove. Removing a friend shows an Undo bar for 8 seconds in the same accent wash. Outgoing requests show Waiting for a reply.
+- **Settings dialog:** theme select (Light paper, Dusk, Match this device), sound and notification checkboxes, local chat saving, backup code create and restore, **Sign out other devices**, and saved chats with Clear saved chats.
+- **Dusk theme:** the same palette roles flip to a deep green-black paper with cream ink and the same vermilion accent. It is set with `data-theme="dusk"` on the root element.
+- **Safety pages:** `/safety` and `/safety/privacy` share a single narrow paper page: brand header, simple nav, serif headline, and bordered cards. They load the same bundled Fraunces and Instrument Sans files as the chat page. They work without JavaScript.
+- **Admin page:** `/admin` reuses the same paper palette, serif headings, bordered cards, and bundled fonts. It is a plain tool page: token field, live counts, moderation settings, appeal list with Lift pause and Dismiss, and report list.
+
+## Quiet defaults
+
+- Sound, notifications, and local chat saving are off until the user turns them on. The Dusk theme follows the device only if chosen.
 
 ## Motion
 

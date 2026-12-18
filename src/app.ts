@@ -1,13 +1,16 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { resolve } from "node:path";
 import fastifyStatic from "@fastify/static";
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { WebSocketServer, type WebSocket } from "ws";
+import { ADMIN_HTML, ADMIN_SCRIPT, ADMIN_STYLES } from "./admin-pages.js";
 import { ChatService, type Connection, type ConnectionState } from "./chat-service.js";
 import { loadConfig, type Config } from "./config.js";
 import { MAX_RAW_MESSAGE_LENGTH, PROTOCOL_VERSION, type ServerMessage } from "./protocol.js";
+import { AdaptiveLimiter, TokenBucket } from "./rate-limit.js";
+import { SAFETY_PAGES, SAFETY_STYLES } from "./safety-pages.js";
 import { Store } from "./store.js";
 
 export const APP_NAME = "BAL-Chat";
@@ -57,6 +60,44 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       enabled: config.moderationEnabled,
       strikeLimit: config.strikeLimit,
       strikeWindowHours: config.strikeWindowHours
+    },
+    perIpSessionLimit: config.perIpSessionLimit,
+    perIpSessionWindowMs: config.perIpSessionWindowMs,
+    botCheckDifficulty: config.botCheckDifficulty,
+    autoPauseReports: config.autoPauseReports,
+    autoPauseWindowHours: config.autoPauseWindowHours,
+    reportCooldownMs: config.reportCooldownMs,
+    writeQueueLimit: config.writeQueueLimit,
+    recentPartnerWindowMs: config.recentPartnerWindowMs,
+    maxQueueSize: config.maxQueueSize
+  });
+
+  const clientIp = (request: IncomingMessage): string => {
+    if (config.trustProxy) {
+      const forwarded = request.headers["x-forwarded-for"];
+      const first = (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(",")[0]?.trim();
+      if (first) return first;
+    }
+    return request.socket.remoteAddress ?? "unknown";
+  };
+
+  app.addHook("onReady", async () => {
+    // Bound slow HTTP requests. Upgraded sockets have their own heartbeat.
+    app.server.requestTimeout = 20_000;
+    app.server.headersTimeout = 15_000;
+    app.server.keepAliveTimeout = 5_000;
+  });
+
+  // Defensive edge: cap HTTP traffic per IP before route work starts.
+  const httpLimiter = new AdaptiveLimiter();
+  app.addHook("onRequest", async (request, reply) => {
+    if (!request.url.startsWith("/api/") && !request.url.startsWith("/admin")) return;
+    const result = httpLimiter.take(`http:${clientIp(request.raw)}`, { max: 120, windowMs: 10_000 });
+    if (!result.allowed) {
+      reply
+        .code(429)
+        .header("Retry-After", String(Math.max(1, Math.ceil(result.retryAfterMs / 1000))));
+      return reply.send({ error: "Too many requests. Slow down." });
     }
   });
 
@@ -91,6 +132,192 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     retentionHours: config.retentionHours
   }));
 
+  // Shareable safety and privacy pages. They need no JavaScript and stay under the page CSP.
+  app.get("/safety", async (_request, reply) => {
+    reply.type("text/html; charset=utf-8");
+    return SAFETY_PAGES.safety;
+  });
+  app.get("/safety/privacy", async (_request, reply) => {
+    reply.type("text/html; charset=utf-8");
+    return SAFETY_PAGES.privacy;
+  });
+  app.get("/safety/style.css", async (_request, reply) => {
+    reply.type("text/css; charset=utf-8");
+    return SAFETY_STYLES;
+  });
+
+  // --- Admin page and API (Phase 4) -----------------------------------------
+  const adminPageAllowed = (reply: FastifyReply): boolean => {
+    if (config.adminToken) return true;
+    reply.code(404).send({ error: "Admin tools are off. Set ADMIN_TOKEN to turn them on." });
+    return false;
+  };
+  app.get("/admin", async (_request, reply) => {
+    if (!adminPageAllowed(reply)) return reply;
+    reply.type("text/html; charset=utf-8");
+    return ADMIN_HTML;
+  });
+  app.get("/admin/admin.js", async (_request, reply) => {
+    if (!adminPageAllowed(reply)) return reply;
+    reply.type("text/javascript; charset=utf-8");
+    return ADMIN_SCRIPT;
+  });
+  app.get("/admin/style.css", async (_request, reply) => {
+    if (!adminPageAllowed(reply)) return reply;
+    reply.type("text/css; charset=utf-8");
+    return ADMIN_STYLES;
+  });
+
+  const adminAllowed = (request: FastifyRequest, reply: FastifyReply): boolean => {
+    if (!config.adminToken) {
+      reply.code(404).send({ error: "Admin tools are off. Set ADMIN_TOKEN to turn them on." });
+      return false;
+    }
+    const header = request.headers.authorization ?? "";
+    const given = header.startsWith("Bearer ") ? header.slice(7) : "";
+    const expected = config.adminToken;
+    const givenBuffer = Buffer.from(given, "utf8");
+    const expectedBuffer = Buffer.from(expected, "utf8");
+    const ok =
+      givenBuffer.length === expectedBuffer.length && timingSafeEqual(givenBuffer, expectedBuffer);
+    if (!ok) {
+      reply.code(401).send({ error: "Unauthorized" });
+      return false;
+    }
+    return true;
+  };
+
+  const boolOff = (value: string | undefined): boolean =>
+    value !== undefined && ["false", "0", "off", "no"].includes(value.trim().toLowerCase());
+  const readStoredBool = (value: string | undefined, fallback: boolean): boolean =>
+    value === undefined ? fallback : !boolOff(value);
+  const readStoredInt = (
+    value: string | undefined,
+    min: number,
+    max: number,
+    fallback: number
+  ): number => {
+    if (value === undefined) return fallback;
+    const parsed = Number(value);
+    return Number.isInteger(parsed) && parsed >= min && parsed <= max ? parsed : fallback;
+  };
+
+  app.get("/api/admin/overview", async (request, reply) => {
+    if (!adminAllowed(request, reply)) return reply;
+    const stored = store.getSettings();
+    return {
+      ...service.getLiveStats(),
+      pausedSeats: store.countActiveBans(),
+      queuePaused: service.isQueuePaused(),
+      settings: {
+        moderationEnabled: readStoredBool(stored.moderation_enabled, config.moderationEnabled),
+        strikeLimit: readStoredInt(stored.strike_limit, 1, 20, config.strikeLimit),
+        strikeWindowHours: readStoredInt(stored.strike_window_hours, 1, 720, config.strikeWindowHours),
+        queuePaused: service.isQueuePaused(),
+        autoPauseReports: readStoredInt(stored.auto_pause_reports, 0, 20, config.autoPauseReports),
+        autoPauseWindowHours: readStoredInt(stored.auto_pause_window_hours, 1, 168, config.autoPauseWindowHours),
+        rateLimitMax: readStoredInt(stored.rate_limit_max, 1, 1000, config.rateLimitMax),
+        rateLimitWindowMs: readStoredInt(stored.rate_limit_window_ms, 1000, 600_000, config.rateLimitWindowMs)
+      },
+      metrics: store.getMetrics(7),
+      audit: store.getAudit(50)
+    };
+  });
+
+  app.get("/api/admin/reports", async (request, reply) => {
+    if (!adminAllowed(request, reply)) return reply;
+    return { reports: store.getReports() };
+  });
+
+  app.get("/api/admin/appeals", async (request, reply) => {
+    if (!adminAllowed(request, reply)) return reply;
+    return { appeals: store.getAppeals() };
+  });
+
+  app.post("/api/admin/appeals/:id", async (request, reply) => {
+    if (!adminAllowed(request, reply)) return reply;
+    const params = request.params as { id?: string };
+    const body = (request.body ?? {}) as { action?: unknown };
+    if (!params.id || (body.action !== "lift" && body.action !== "dismiss")) {
+      return reply.code(400).send({ error: "action must be lift or dismiss." });
+    }
+    const result = store.resolveAppeal(params.id, body.action);
+    if (!result) return reply.code(404).send({ error: "Appeal not found." });
+    store.addAudit("admin", body.action === "lift" ? "appeal.lift" : "appeal.dismiss", {
+      appealId: params.id,
+      banId: result.banId,
+      seatId: result.seatId
+    });
+    if (body.action === "lift" && result.seatId) service.notifySeatUnbanned(result.seatId);
+    return { ok: true };
+  });
+
+  app.post("/api/admin/settings", async (request, reply) => {
+    if (!adminAllowed(request, reply)) return reply;
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    const updates: Record<string, string> = {};
+
+    if (body.moderation_enabled !== undefined) {
+      if (typeof body.moderation_enabled !== "boolean") {
+        return reply.code(400).send({ error: "moderation_enabled must be true or false." });
+      }
+      updates.moderation_enabled = body.moderation_enabled ? "true" : "false";
+    }
+    if (body.strike_limit !== undefined) {
+      if (!Number.isInteger(body.strike_limit) || (body.strike_limit as number) < 1 || (body.strike_limit as number) > 20) {
+        return reply.code(400).send({ error: "strike_limit must be a whole number from 1 to 20." });
+      }
+      updates.strike_limit = String(body.strike_limit);
+    }
+    if (body.strike_window_hours !== undefined) {
+      if (
+        !Number.isInteger(body.strike_window_hours) ||
+        (body.strike_window_hours as number) < 1 ||
+        (body.strike_window_hours as number) > 720
+      ) {
+        return reply.code(400).send({ error: "strike_window_hours must be a whole number from 1 to 720." });
+      }
+      updates.strike_window_hours = String(body.strike_window_hours);
+    }
+    if (body.queue_paused !== undefined) {
+      if (typeof body.queue_paused !== "boolean") {
+        return reply.code(400).send({ error: "queue_paused must be true or false." });
+      }
+      updates.queue_paused = body.queue_paused ? "true" : "false";
+    }
+    if (body.auto_pause_reports !== undefined) {
+      if (!Number.isInteger(body.auto_pause_reports) || (body.auto_pause_reports as number) < 0 || (body.auto_pause_reports as number) > 20) {
+        return reply.code(400).send({ error: "auto_pause_reports must be a whole number from 0 to 20." });
+      }
+      updates.auto_pause_reports = String(body.auto_pause_reports);
+    }
+    if (body.auto_pause_window_hours !== undefined) {
+      if (!Number.isInteger(body.auto_pause_window_hours) || (body.auto_pause_window_hours as number) < 1 || (body.auto_pause_window_hours as number) > 168) {
+        return reply.code(400).send({ error: "auto_pause_window_hours must be a whole number from 1 to 168." });
+      }
+      updates.auto_pause_window_hours = String(body.auto_pause_window_hours);
+    }
+    if (body.rate_limit_max !== undefined) {
+      if (!Number.isInteger(body.rate_limit_max) || (body.rate_limit_max as number) < 1 || (body.rate_limit_max as number) > 1000) {
+        return reply.code(400).send({ error: "rate_limit_max must be a whole number from 1 to 1000." });
+      }
+      updates.rate_limit_max = String(body.rate_limit_max);
+    }
+    if (body.rate_limit_window_ms !== undefined) {
+      if (!Number.isInteger(body.rate_limit_window_ms) || (body.rate_limit_window_ms as number) < 1000 || (body.rate_limit_window_ms as number) > 600000) {
+        return reply.code(400).send({ error: "rate_limit_window_ms must be a whole number from 1000 to 600000." });
+      }
+      updates.rate_limit_window_ms = String(body.rate_limit_window_ms);
+    }
+    if (Object.keys(updates).length === 0) {
+      return reply.code(400).send({ error: "Send at least one setting." });
+    }
+    for (const [key, value] of Object.entries(updates)) store.setSetting(key, value);
+    if (updates.queue_paused === "true") service.pauseQueue();
+    store.addAudit("admin", "settings.update", updates);
+    return { ok: true, settings: updates };
+  });
+
   const publicDir = resolve(config.publicDir);
   if (existsSync(publicDir)) {
     await app.register(fastifyStatic, {
@@ -103,7 +330,15 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   // --- WebSocket endpoint: /ws ---------------------------------------------
   const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
   const alive = new WeakMap<WebSocket, boolean>();
+  const ipConnections = new Map<string, number>();
+  const ipAttemptBuckets = new Map<string, TokenBucket>();
   let heartbeat: ReturnType<typeof setInterval> | undefined;
+
+  const releaseIp = (ip: string): void => {
+    const count = (ipConnections.get(ip) ?? 1) - 1;
+    if (count <= 0) ipConnections.delete(ip);
+    else ipConnections.set(ip, count);
+  };
 
   const sendSocket = (ws: WebSocket, payload: ServerMessage): boolean => {
     if (ws.readyState !== ws.OPEN) return false;
@@ -128,6 +363,44 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       return;
     }
 
+    // Per-IP connection cap. Behind a proxy, set TRUST_PROXY so the real client address is used.
+    const ip = clientIp(request);
+
+    // Per-IP upgrade flood control: a small token bucket per address.
+    const now = Date.now();
+    let attempts = ipAttemptBuckets.get(ip);
+    if (!attempts) {
+      attempts = new TokenBucket(
+        config.perIpRateMax,
+        config.perIpRateMax / config.perIpRateWindowMs,
+        now
+      );
+      ipAttemptBuckets.set(ip, attempts);
+      if (ipAttemptBuckets.size > 5000) {
+        for (const [key, bucket] of ipAttemptBuckets) {
+          if (bucket.idleFor(now) > 10 * 60 * 1000) ipAttemptBuckets.delete(key);
+        }
+        // Hard cap: drop the oldest keys if many addresses stay active.
+        for (const key of ipAttemptBuckets.keys()) {
+          if (ipAttemptBuckets.size <= 5000) break;
+          ipAttemptBuckets.delete(key);
+        }
+      }
+    }
+    if (!attempts.take(now)) {
+      app.log.warn({ ip }, "ws upgrade rate limited");
+      socket.write("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
+    if ((ipConnections.get(ip) ?? 0) >= config.perIpMaxConnections) {
+      app.log.warn({ ip }, "ws connection cap reached");
+      socket.write("HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
     // Browsers always send Origin. Reject a page from another site that opens our socket.
     const origin = request.headers.origin;
     if (origin) {
@@ -138,23 +411,38 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
         originHost = "";
       }
       if (!originHost || originHost !== request.headers.host) {
+        app.log.warn({ ip }, "ws origin rejected");
         socket.destroy();
         return;
       }
     }
 
+    ipConnections.set(ip, (ipConnections.get(ip) ?? 0) + 1);
+    let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      releaseIp(ip);
+    };
+    // handleUpgrade destroys the socket without calling the callback when the
+    // handshake is invalid (for example, no Sec-WebSocket-Key). Listening on the
+    // raw socket too makes sure a failed handshake gives its slot back.
+    socket.once("close", release);
+
     wss.handleUpgrade(request, socket, head, (ws) => {
+      ws.once("close", release);
       wss.emit("connection", ws, request);
     });
   };
   app.server.on("upgrade", upgradeHandler);
 
-  wss.on("connection", (ws: WebSocket) => {
+  wss.on("connection", (ws: WebSocket, request: IncomingMessage) => {
     alive.set(ws, true);
     ws.on("pong", () => alive.set(ws, true));
 
     const connection: Connection = {
       id: randomUUID(),
+      ip: clientIp(request),
       send: (payload) => sendSocket(ws, payload),
       close: (code, reason) => {
         try {

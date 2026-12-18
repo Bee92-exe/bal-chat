@@ -1,9 +1,14 @@
+import { createHash, randomBytes, randomInt } from "node:crypto";
+import { verifyBotCheck } from "./bot-check.js";
 import { moderateText, type ModerationSettings } from "./moderation.js";
+import { AdaptiveLimiter, TokenBucket } from "./rate-limit.js";
 import {
   PROTOCOL_VERSION,
   parseClientMessage,
   type ClientMessage,
   type ErrorCode,
+  type FriendRequestView,
+  type FriendView,
   type LeftReason,
   type MessageView,
   type ServerMessage
@@ -12,6 +17,7 @@ import type { MessageRecord, Store } from "./store.js";
 
 export interface Connection {
   id: string;
+  ip: string;
   send(message: ServerMessage): boolean;
   close(code: number, reason: string): void;
 }
@@ -20,6 +26,13 @@ export interface ConnectionState {
   readonly id: string;
   readonly conn: Connection;
   sessionId: string | null;
+  /** Pending bot-check challenge for a new session on this socket. */
+  challenge: string | null;
+  challengeDifficulty: number;
+  challengeIssuedAt: number;
+  /** Raw frame bucket per socket, to stop floods before parsing. */
+  frameBucket: TokenBucket;
+  closing: boolean;
 }
 
 export interface ChatServiceOptions {
@@ -28,20 +41,31 @@ export interface ChatServiceOptions {
   rateLimitWindowMs: number;
   rateLimitMax: number;
   moderation: ModerationSettings;
+  perIpSessionLimit: number;
+  perIpSessionWindowMs: number;
+  botCheckDifficulty: number;
+  autoPauseReports: number;
+  autoPauseWindowHours: number;
+  reportCooldownMs: number;
+  writeQueueLimit: number;
+  recentPartnerWindowMs: number;
+  maxQueueSize: number;
 }
 
 interface SessionState {
   id: string;
+  seatId: string;
+  seatToken: string;
   conn: Connection | null;
   chatId: string | null;
   inQueue: boolean;
   graceTimer: ReturnType<typeof setTimeout> | null;
   idleTimer: ReturnType<typeof setTimeout> | null;
-  rateWindow: number[];
   ban: { id: string; until: number; reason: string } | null;
   lastChat: {
     chatId: string;
     partnerId: string;
+    partnerSeatId: string | null;
     endedAt: number;
     acted: "blocked" | "reported" | null;
   } | null;
@@ -51,6 +75,9 @@ interface ChatState {
   id: string;
   a: string;
   b: string;
+  /** Seat ids captured when the chat starts, so later seat changes do not rewrite history. */
+  aSeat: string | null;
+  bSeat: string | null;
   present: Map<string, boolean>;
   away: Set<string>;
 }
@@ -62,16 +89,68 @@ const HOUR_MS = 60 * 60 * 1000;
 const BAN_STEPS_MS = [30 * 60 * 1000, 24 * HOUR_MS, 7 * 24 * HOUR_MS];
 const BAN_LOOKBACK_MS = 30 * 24 * HOUR_MS;
 const SAFETY_WINDOW_MS = 5 * 60 * 1000;
+const CODE_FAILURE_LIMIT = 5;
+const CODE_FAILURE_WINDOW_MS = 60 * 1000;
+const CHALLENGE_TTL_MS = 2 * 60 * 1000;
+const POW_COST_WINDOW_MS = 5 * 60 * 1000;
+const FRAME_BUCKET_CAPACITY = 300;
+const FRAME_REFILL_PER_MS = 0.15;
+const MAX_MATCH_SCAN = 100;
+const MAX_PAIR_CHECKS = 1000;
+const COOLDOWN_MAP_LIMIT = 5000;
+
+interface PendingWrite {
+  chatId: string;
+  sessionId: string;
+  clientMsgId: string;
+  text: string;
+  now: number;
+  waiters: SessionState[];
+}
+// No I, O, 0, or 1, so a code is easy to read aloud or type.
+const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+function hashCode(code: string): string {
+  return createHash("sha256").update(code).digest("hex");
+}
+
+function normalizeBackupCode(input: string): string {
+  return input.toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+
+function makeBackupCode(): string {
+  let raw = "";
+  for (let i = 0; i < 16; i += 1) raw += CODE_ALPHABET[randomInt(CODE_ALPHABET.length)];
+  return `${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}-${raw.slice(12, 16)}`;
+}
+
+function seatLabel(seatId: string): string {
+  return `Stranger ${seatId.replace(/-/g, "").slice(0, 4).toUpperCase()}`;
+}
 
 function otherMember(chat: ChatState, sessionId: string): string {
   return chat.a === sessionId ? chat.b : chat.a;
+}
+
+function seatForMember(chat: ChatState, sessionId: string): string | null {
+  return chat.a === sessionId ? chat.aSeat : chat.bSeat;
 }
 
 export class ChatService {
   private readonly sessions = new Map<string, SessionState>();
   private readonly chats = new Map<string, ChatState>();
   private readonly connections = new Map<string, ConnectionState>();
+  private readonly ipSessionWindows = new Map<string, number[]>();
+  private readonly messageLimiter = new AdaptiveLimiter();
+  private readonly powFailures = new Map<string, { count: number; last: number }>();
+  private readonly reportCooldowns = new Map<string, number>();
+  // Backup-code failure state lives outside SessionState so a short reconnect cannot clear a lock.
+  private readonly codeLocks = new Map<string, { failures: number; resetAt: number; last: number }>();
+  private lastIpWindowSweep = 0;
   private queue: string[] = [];
+  private readonly pendingWrites: PendingWrite[] = [];
+  private readonly pendingWriteKeys = new Map<string, PendingWrite>();
+  private writeFlushHandle: ReturnType<typeof setImmediate> | null = null;
   private closed = false;
 
   constructor(
@@ -80,13 +159,35 @@ export class ChatService {
   ) {}
 
   attach(conn: Connection): ConnectionState {
-    const state: ConnectionState = { id: conn.id, conn, sessionId: null };
+    const state: ConnectionState = {
+      id: conn.id,
+      conn,
+      sessionId: null,
+      challenge: null,
+      challengeDifficulty: 0,
+      challengeIssuedAt: 0,
+      frameBucket: new TokenBucket(FRAME_BUCKET_CAPACITY, FRAME_REFILL_PER_MS),
+      closing: false
+    };
     this.connections.set(state.id, state);
     return state;
   }
 
   handleRaw(state: ConnectionState, raw: string): void {
-    if (this.closed) return;
+    if (this.closed || state.closing) return;
+
+    // A flood of tiny frames is dropped before JSON parsing or any database work.
+    if (!state.frameBucket.take()) {
+      state.closing = true;
+      this.incrementMetricSafely("frame_floods");
+      state.conn.send({
+        type: "error",
+        code: "rate_limited",
+        message: "Too many messages. Slow down."
+      });
+      state.conn.close(4029, "rate_limited");
+      return;
+    }
 
     const parsed = parseClientMessage(raw);
     if (!parsed.ok) {
@@ -101,7 +202,7 @@ export class ChatService {
         this.sendError(state, "not_ready", "Send hello first.");
         return;
       }
-      this.handleHello(state, message.token);
+      this.handleHello(state, message.token, message.seatToken, message.pow);
       return;
     }
 
@@ -138,6 +239,33 @@ export class ChatService {
       case "appeal":
         this.handleAppeal(session, message.text);
         break;
+      case "backup_code_create":
+        this.handleBackupCodeCreate(session);
+        break;
+      case "backup_redeem":
+        this.handleBackupRedeem(session, message.code);
+        break;
+      case "friend_request":
+        this.handleFriendRequest(session, message.chatId);
+        break;
+      case "friend_respond":
+        this.handleFriendRespond(session, message.seatId, message.accept);
+        break;
+      case "friend_remove":
+        this.handleFriendRemove(session, message.seatId);
+        break;
+      case "friend_restore":
+        this.handleFriendRestore(session, message.seatId);
+        break;
+      case "friend_invite":
+        this.handleFriendInvite(session, message.seatId);
+        break;
+      case "friend_invite_respond":
+        this.handleFriendInviteRespond(session, message.seatId, message.accept);
+        break;
+      case "seat_logout_others":
+        this.handleLogoutOtherDevices(session);
+        break;
       case "ping":
         this.send(session, { type: "pong", t: message.t });
         break;
@@ -157,10 +285,11 @@ export class ChatService {
 
     session.conn = null;
     this.store.touchSession(session.id);
+    this.notifyFriendsOfSeat(session.seatId);
 
     if (session.inQueue) {
       session.inQueue = false;
-      this.queue = this.queue.filter((id) => id !== session.id);
+      this.removeFromQueue(session.id);
     }
 
     if (session.chatId) {
@@ -207,6 +336,8 @@ export class ChatService {
   shutdown(): void {
     if (this.closed) return;
     this.closed = true;
+    // Write any queued messages before the sockets go away.
+    this.flushWrites();
 
     for (const session of this.sessions.values()) {
       this.clearGraceTimer(session);
@@ -224,23 +355,137 @@ export class ChatService {
     this.connections.clear();
   }
 
-  private handleHello(state: ConnectionState, token: string | undefined): void {
-    let session: SessionState | undefined;
-    let tokenOut = "";
+  private removeFromQueue(sessionId: string): void {
+    this.queue = this.queue.filter((id) => id !== sessionId);
+  }
 
-    if (token) {
-      const record = this.store.findSessionByToken(token);
-      if (record) {
-        session = this.ensureSession(record.id);
-        tokenOut = token;
+  private powCostForIp(ip: string, now: number): number {
+    const entry = this.powFailures.get(ip);
+    if (!entry) return 0;
+    if (now - entry.last > POW_COST_WINDOW_MS) {
+      this.powFailures.delete(ip);
+      return 0;
+    }
+    return Math.min(3, Math.floor(entry.count / 2));
+  }
+
+  private prunePowFailures(now: number): void {
+    if (this.powFailures.size < COOLDOWN_MAP_LIMIT) return;
+    for (const [ip, entry] of this.powFailures) {
+      if (now - entry.last > POW_COST_WINDOW_MS) this.powFailures.delete(ip);
+    }
+  }
+
+  private notePowFailure(ip: string, now: number): void {
+    this.prunePowFailures(now);
+    const entry = this.powFailures.get(ip);
+    // A failure after a quiet window starts a fresh count instead of restoring the old penalty.
+    const fresh = entry && now - entry.last <= POW_COST_WINDOW_MS ? entry : undefined;
+    if (entry && !fresh) this.powFailures.delete(ip);
+    const count = (fresh?.count ?? 0) + 1;
+    this.powFailures.set(ip, { count, last: now });
+    // One metric row per failure burst, not one per wrong answer.
+    if (count === 1) this.incrementMetricSafely("bot_check_failed", 1, now);
+  }
+
+  private allowNewSessionFromIp(ip: string, now = Date.now()): boolean {
+    const windowStart = now - this.options.perIpSessionWindowMs;
+    // Evict expired windows for other IPs at most once a minute, not on every attempt.
+    if (this.ipSessionWindows.size > 500 && now - this.lastIpWindowSweep >= 60_000) {
+      this.lastIpWindowSweep = now;
+      for (const [key, times] of this.ipSessionWindows) {
+        const live = times.filter((at) => at > windowStart);
+        if (live.length === 0) this.ipSessionWindows.delete(key);
+        else this.ipSessionWindows.set(key, live);
       }
     }
-
-    if (!session) {
-      const created = this.store.createSession();
-      session = this.ensureSession(created.session.id);
-      tokenOut = created.token;
+    const recent = (this.ipSessionWindows.get(ip) ?? []).filter((at) => at > windowStart);
+    if (recent.length >= this.options.perIpSessionLimit) {
+      this.ipSessionWindows.set(ip, recent);
+      return false;
     }
+    recent.push(now);
+    this.ipSessionWindows.set(ip, recent);
+    return true;
+  }
+
+  private handleHello(
+    state: ConnectionState,
+    token: string | undefined,
+    seatToken: string | undefined,
+    pow: string | undefined
+  ): void {
+    let sessionId: string;
+    let tokenOut = "";
+
+    const existing = token ? this.store.findSessionByToken(token) : undefined;
+    if (existing) {
+      sessionId = existing.id;
+      tokenOut = token!;
+    } else {
+      // Bot check: a new session must answer the challenge before the server creates a seat.
+      // Each wrong answer raises the cost for that IP for a few minutes.
+      const baseDifficulty = this.options.botCheckDifficulty;
+      if (baseDifficulty > 0) {
+        const now = Date.now();
+        const challenge = state.challenge;
+        const fresh = now - state.challengeIssuedAt <= CHALLENGE_TTL_MS;
+        const valid =
+          Boolean(challenge) &&
+          fresh &&
+          typeof pow === "string" &&
+          verifyBotCheck(challenge!, pow, state.challengeDifficulty);
+        if (!valid) {
+          if (challenge) this.notePowFailure(state.conn.ip, now);
+          const cost = this.powCostForIp(state.conn.ip, now);
+          const next = randomBytes(18).toString("base64url");
+          const difficulty = Math.min(6, Math.max(1, baseDifficulty) + cost);
+          state.challenge = next;
+          state.challengeDifficulty = difficulty;
+          state.challengeIssuedAt = now;
+          state.conn.send({ type: "challenge", challenge: next, difficulty });
+          return;
+        }
+        state.challenge = null;
+        state.challengeIssuedAt = 0;
+        this.powFailures.delete(state.conn.ip);
+      }
+      if (!this.allowNewSessionFromIp(state.conn.ip)) {
+        this.sendError(state, "rate_limited", "Too many new sessions from this network. Wait a minute and try again.");
+        state.conn.close(4029, "rate_limited");
+        return;
+      }
+      const created = this.store.createSession();
+      sessionId = created.session.id;
+      tokenOut = created.token;
+      this.incrementMetricSafely("sessions");
+    }
+
+    // The seat is the browser's long-lived identity. A new seat keeps no friends or backup code.
+    let seat = seatToken ? this.store.findSeatByToken(seatToken) : undefined;
+    let seatTokenOut = seatToken ?? "";
+    const existingSeatId = existing ? (this.store.getSession(existing.id)?.seatId ?? null) : null;
+    if (!seat && existingSeatId) {
+      // A reconnect without local storage still stays on the session's seat.
+      const sessionSeat = this.store.getSeat(existingSeatId);
+      if (sessionSeat) {
+        seat = sessionSeat;
+        seatTokenOut = this.store.addSeatToken(sessionSeat.id);
+      }
+    }
+    if (!seat) {
+      const createdSeat = this.store.createSeat();
+      seat = createdSeat.seat;
+      seatTokenOut = createdSeat.token;
+    }
+
+    const session = this.sessions.get(sessionId) ?? this.ensureSession(sessionId, seat.id);
+    if (session.seatId !== seat.id) {
+      // The client restored a seat from a backup code, or its browser storage was cleared.
+      session.seatId = seat.id;
+      session.lastChat = null;
+    }
+    this.store.setSessionSeat(session.id, seat.id, seatTokenOut);
 
     // A second socket for the same session takes over. The old socket can no longer act.
     if (session.conn && session.conn.id !== state.conn.id) {
@@ -256,14 +501,16 @@ export class ChatService {
     // A new socket always starts outside the search queue.
     if (session.inQueue) {
       session.inQueue = false;
-      this.queue = this.queue.filter((id) => id !== session.id);
+      this.removeFromQueue(session.id);
     }
 
     state.sessionId = session.id;
     session.conn = state.conn;
+    session.seatToken = seatTokenOut;
     this.store.touchSession(session.id);
+    this.store.touchSeat(seat.id);
 
-    const ban = this.store.getActiveBan(session.id);
+    const ban = this.store.getActiveBan(seat.id);
     session.ban = ban ? { id: ban.id, until: ban.expiresAt, reason: ban.reason } : null;
 
     let activeChat: ChatState | undefined;
@@ -271,16 +518,24 @@ export class ChatService {
       activeChat = this.chats.get(session.chatId);
       if (!activeChat) session.chatId = null;
     }
+    // A paused seat cannot stay in a chat, even if the pause started while it was offline.
+    if (session.ban && activeChat) {
+      this.endChat(activeChat, "left", session.id, "you_left", false);
+      activeChat = undefined;
+    }
 
     this.send(session, {
       type: "ready",
       protocol: PROTOCOL_VERSION,
       token: tokenOut,
       sessionId: session.id,
+      seatToken: seatTokenOut,
       activeChat: Boolean(activeChat),
       ...(session.ban ? { bannedUntil: session.ban.until } : {})
     });
     this.broadcastOnline();
+    this.sendFriends(session);
+    this.notifyFriendsOfSeat(session.seatId);
 
     if (activeChat) {
       this.resumeChat(session, activeChat);
@@ -309,10 +564,47 @@ export class ChatService {
     });
   }
 
+  /** Live setting: matching is paused while this returns true. */
+  isQueuePaused(): boolean {
+    const value = this.store.getSettings().queue_paused;
+    if (value === undefined) return false;
+    return !["false", "0", "off", "no"].includes(value.trim().toLowerCase());
+  }
+
+  /** Empty the waiting queue when an admin pauses matching. */
+  pauseQueue(): void {
+    const waiting = [...this.queue];
+    this.queue = [];
+    for (const id of waiting) {
+      const session = this.sessions.get(id);
+      if (!session) continue;
+      session.inQueue = false;
+      this.send(session, { type: "idle" });
+    }
+  }
+
   private handleFind(session: SessionState): void {
     if (this.isBanned(session)) {
       this.sendErrorToSession(session, "banned", "Your seat is paused. You can send an appeal from the idle screen.");
       return;
+    }
+    if (this.isQueuePaused()) {
+      this.sendErrorToSession(session, "queue_paused", "Matching is paused right now. Try again soon.");
+      return;
+    }
+    const now = Date.now();
+    const cooldownUntil = this.reportCooldowns.get(session.seatId);
+    if (cooldownUntil !== undefined) {
+      if (now < cooldownUntil) {
+        const wait = Math.max(1, Math.ceil((cooldownUntil - now) / 1000));
+        this.sendErrorToSession(
+          session,
+          "rate_limited",
+          `Take a short pause before you search again. Try in ${wait} second${wait === 1 ? "" : "s"}.`
+        );
+        return;
+      }
+      this.reportCooldowns.delete(session.seatId);
     }
 
     if (session.chatId && this.chats.has(session.chatId)) {
@@ -322,6 +614,14 @@ export class ChatService {
     session.chatId = null;
 
     if (!session.inQueue) {
+      if (this.queue.length >= this.options.maxQueueSize) {
+        this.sendErrorToSession(
+          session,
+          "server_busy",
+          "The waiting queue is full. Try again in a moment."
+        );
+        return;
+      }
       session.inQueue = true;
       this.queue.push(session.id);
     }
@@ -333,11 +633,16 @@ export class ChatService {
   private handleCancelFind(session: SessionState): void {
     if (session.inQueue) {
       session.inQueue = false;
-      this.queue = this.queue.filter((id) => id !== session.id);
+      this.removeFromQueue(session.id);
     }
     this.send(session, { type: "idle" });
   }
 
+  /**
+   * Pair the oldest waiting people first. Two seats that blocked each other or
+   * are the same seat never pair. A pair that shared a recent chat is skipped
+   * while another partner is waiting, so people meet someone new first.
+   */
   private tryMatch(): void {
     this.queue = this.queue.filter((id) => {
       const session = this.sessions.get(id);
@@ -346,16 +651,41 @@ export class ChatService {
         session!.inQueue &&
         Boolean(session!.conn) &&
         (!session!.chatId || !this.chats.has(session!.chatId));
-      if (!valid && session) session.inQueue = false;
+      if (!valid) {
+        if (session) session.inQueue = false;
+      }
       return valid;
     });
 
+    const now = Date.now();
+    const recentSince = now - this.options.recentPartnerWindowMs;
+
     while (this.queue.length >= 2) {
-      // Find the first waiting pair that has not blocked each other.
       let pair: [number, number] | null = null;
-      for (let i = 0; i < this.queue.length && !pair; i += 1) {
-        for (let j = i + 1; j < this.queue.length; j += 1) {
-          if (!this.store.isBlockedEither(this.queue[i]!, this.queue[j]!)) {
+      const seatOf = (id: string): string | null => this.sessions.get(id)?.seatId ?? null;
+      const scan = Math.min(this.queue.length, MAX_MATCH_SCAN);
+
+      // Pass 0 skips recent partners. Pass 1 allows them so the queue never stalls.
+      // Each pass gets its own pair-check budget, and same-seat pairs cost nothing.
+      for (let pass = 0; pass < 2 && !pair; pass += 1) {
+        let checks = 0;
+        for (let i = 0; i < scan && !pair; i += 1) {
+          const aId = this.queue[i]!;
+          const aSeat = seatOf(aId);
+          for (let j = i + 1; j < this.queue.length; j += 1) {
+            const bId = this.queue[j]!;
+            const bSeat = seatOf(bId);
+            if (!aSeat || !bSeat || aSeat === bSeat) continue;
+            if (checks >= MAX_PAIR_CHECKS) break;
+            checks += 1;
+            if (this.store.isBlockedEither(aId, bId)) continue;
+            if (
+              pass === 0 &&
+              this.options.recentPartnerWindowMs > 0 &&
+              this.store.hasRecentChatBetweenSeats(aSeat, bSeat, recentSince)
+            ) {
+              continue;
+            }
             pair = [i, j];
             break;
           }
@@ -363,43 +693,67 @@ export class ChatService {
       }
       if (!pair) break;
 
-      const bId = this.queue.splice(pair[1], 1)[0]!;
-      const aId = this.queue.splice(pair[0], 1)[0]!;
+      const [firstIndex, secondIndex] = pair;
+      const bId = this.queue.splice(secondIndex, 1)[0]!;
+      const aId = this.queue.splice(firstIndex, 1)[0]!;
 
       const a = this.sessions.get(aId);
       const b = this.sessions.get(bId);
       if (!a || !b || !a.conn || !b.conn) {
-        if (a?.conn && a.inQueue) this.queue.unshift(a.id);
-        if (b?.conn && b.inQueue) this.queue.unshift(b.id);
+        // Put each valid person back at their old place, oldest first.
+        const keepA = Boolean(a?.conn && a.inQueue);
+        const keepB = Boolean(b?.conn && b.inQueue);
+        if (keepA && keepB) {
+          this.queue.splice(Math.min(firstIndex, this.queue.length), 0, a!.id);
+          this.queue.splice(Math.min(secondIndex, this.queue.length), 0, b!.id);
+        } else if (keepA) {
+          this.queue.splice(Math.min(firstIndex, this.queue.length), 0, a!.id);
+        } else if (keepB) {
+          this.queue.splice(Math.max(0, Math.min(secondIndex - 1, this.queue.length)), 0, b!.id);
+        }
         continue;
       }
 
       a.inQueue = false;
       b.inQueue = false;
 
-      const now = Date.now();
-      const record = this.store.createChat(a.id, b.id, now);
-      const chat: ChatState = {
-        id: record.id,
-        a: a.id,
-        b: b.id,
-        present: new Map([
-          [a.id, true],
-          [b.id, true]
-        ]),
-        away: new Set()
-      };
-      this.chats.set(chat.id, chat);
-      a.chatId = chat.id;
-      b.chatId = chat.id;
-      a.lastChat = null;
-      b.lastChat = null;
-      this.clearIdleTimer(a);
-      this.clearIdleTimer(b);
-
-      this.send(a, { type: "matched", chatId: chat.id, role: "a", partner: PARTNER });
-      this.send(b, { type: "matched", chatId: chat.id, role: "b", partner: PARTNER });
+      this.startChat(a, b);
     }
+  }
+
+  private startChat(a: SessionState, b: SessionState): ChatState {
+    for (const member of [a, b]) {
+      if (member.inQueue) {
+        member.inQueue = false;
+        this.removeFromQueue(member.id);
+      }
+    }
+
+    const now = Date.now();
+    const record = this.store.createChat(a.id, b.id, a.seatId, b.seatId, now);
+    const chat: ChatState = {
+      id: record.id,
+      a: a.id,
+      b: b.id,
+      aSeat: record.aSeat,
+      bSeat: record.bSeat,
+      present: new Map([
+        [a.id, true],
+        [b.id, true]
+      ]),
+      away: new Set()
+    };
+    this.chats.set(chat.id, chat);
+    a.chatId = chat.id;
+    b.chatId = chat.id;
+    a.lastChat = null;
+    b.lastChat = null;
+    this.clearIdleTimer(a);
+    this.clearIdleTimer(b);
+
+    this.send(a, { type: "matched", chatId: chat.id, role: "a", partner: PARTNER });
+    this.send(b, { type: "matched", chatId: chat.id, role: "b", partner: PARTNER });
+    return chat;
   }
 
   private handleSend(session: SessionState, message: Extract<ClientMessage, { type: "send" }>): void {
@@ -462,52 +816,142 @@ export class ChatService {
 
     if (this.checkContent(session, text, message.clientMsgId)) return;
 
+    const key = `${session.id}:${message.clientMsgId}`;
+    const pending = this.pendingWriteKeys.get(key);
+    if (pending) {
+      if (!pending.waiters.includes(session)) pending.waiters.push(session);
+      return;
+    }
+
     const now = Date.now();
-    session.rateWindow = session.rateWindow.filter((at) => now - at < this.options.rateLimitWindowMs);
-    if (session.rateWindow.length >= this.options.rateLimitMax) {
+    const limit = this.messageLimiter.take(`seat:${session.seatId}`, this.effectiveRateLimit(), now);
+    if (!limit.allowed) {
+      // Count the first hit only, so a flood does not add database work.
+      if (limit.heat === 1) this.incrementMetricSafely("rate_limited", 1, now);
+      const wait = Math.max(1, Math.ceil(limit.retryAfterMs / 1000));
       this.sendErrorToSession(
         session,
         "rate_limited",
-        "You are sending messages too fast. Wait a moment and try again.",
+        `You are sending messages too fast. Wait ${wait} second${wait === 1 ? "" : "s"} and try again.`,
         message.clientMsgId
       );
       return;
     }
-    session.rateWindow.push(now);
 
-    const { message: saved, duplicate } = this.store.insertMessage(
-      chat.id,
-      session.id,
-      message.clientMsgId,
-      text,
-      now
-    );
+    // Backpressure: a full queue flushes now before it takes another message.
+    if (this.pendingWrites.length >= this.options.writeQueueLimit) this.flushWrites();
 
-    const partnerId = otherMember(chat, session.id);
-    const partner = this.sessions.get(partnerId);
-    const partnerPresent = chat.present.get(partnerId) === true && Boolean(partner?.conn);
-
-    this.send(session, {
-      type: "ack",
+    const entry: PendingWrite = {
+      chatId: chat.id,
+      sessionId: session.id,
       clientMsgId: message.clientMsgId,
-      messageId: saved.id,
-      seq: saved.seq,
-      createdAt: saved.createdAt,
-      duplicate,
-      delivered: partnerPresent
-    });
+      text,
+      now,
+      waiters: [session]
+    };
+    this.pendingWrites.push(entry);
+    this.pendingWriteKeys.set(key, entry);
+    this.scheduleWriteFlush();
+  }
 
-    if (!duplicate && partnerPresent && partner) {
-      this.send(partner, {
-        type: "message",
-        message: {
-          id: saved.id,
-          seq: saved.seq,
-          text: saved.body,
-          from: "them",
-          createdAt: saved.createdAt
+  private scheduleWriteFlush(): void {
+    if (this.writeFlushHandle) return;
+    this.writeFlushHandle = setImmediate(() => {
+      this.writeFlushHandle = null;
+      this.flushWrites();
+    });
+  }
+
+  /**
+   * Write all queued messages in one SQLite transaction, then send acks and
+   * partner deliveries. A sender retry with the same clientMsgId stays safe.
+   */
+  private flushWrites(): void {
+    if (this.writeFlushHandle) {
+      clearImmediate(this.writeFlushHandle);
+      this.writeFlushHandle = null;
+    }
+    if (this.pendingWrites.length === 0) return;
+
+    const batch = this.pendingWrites.splice(0, this.pendingWrites.length);
+    for (const entry of batch) this.pendingWriteKeys.delete(`${entry.sessionId}:${entry.clientMsgId}`);
+
+    let results: Array<{ message: MessageRecord; duplicate: boolean }>;
+    try {
+      results = this.store.insertMessagesBatch(
+        batch.map((entry) => ({
+          chatId: entry.chatId,
+          senderSession: entry.sessionId,
+          clientMsgId: entry.clientMsgId,
+          body: entry.text,
+          now: entry.now
+        }))
+      );
+    } catch {
+      // The store did not save this batch. Tell senders to retry with the same id.
+      for (const entry of batch) {
+        for (const waiter of entry.waiters) {
+          this.sendErrorToSession(
+            waiter,
+            "server_busy",
+            "The server is busy. Try again in a moment.",
+            entry.clientMsgId
+          );
         }
+      }
+      return;
+    }
+
+    this.incrementMetricSafely("write_batches");
+    let fresh = 0;
+    for (let i = 0; i < batch.length; i += 1) {
+      const entry = batch[i]!;
+      const result = results[i]!;
+      const saved = result.message;
+      const duplicate = result.duplicate;
+      if (!duplicate) fresh += 1;
+
+      const chat = this.chats.get(entry.chatId);
+      const partnerId = chat ? otherMember(chat, entry.sessionId) : null;
+      const partner = partnerId ? this.sessions.get(partnerId) : undefined;
+      const partnerPresent = Boolean(
+        chat && partner && chat.present.get(partner.id) === true && partner.conn
+      );
+
+      entry.waiters.forEach((waiter, index) => {
+        this.send(waiter, {
+          type: "ack",
+          clientMsgId: entry.clientMsgId,
+          messageId: saved.id,
+          seq: saved.seq,
+          createdAt: saved.createdAt,
+          duplicate: duplicate || index > 0,
+          delivered: partnerPresent
+        });
       });
+
+      if (!duplicate && partnerPresent && partner) {
+        this.send(partner, {
+          type: "message",
+          message: {
+            id: saved.id,
+            seq: saved.seq,
+            text: saved.body,
+            from: "them",
+            createdAt: saved.createdAt
+          }
+        });
+      }
+    }
+    if (fresh > 0) this.incrementMetricSafely("messages", fresh);
+  }
+
+  /** Metrics must never break message delivery after a committed batch. */
+  private incrementMetricSafely(name: string, amount = 1, now = Date.now()): void {
+    try {
+      this.store.incrementMetric(name, amount, now);
+    } catch {
+      // Counters are best effort; the chat itself already committed.
     }
   }
 
@@ -531,24 +975,23 @@ export class ChatService {
       return true;
     }
 
-    this.store.addStrike(session.id, hit.tier, hit.category, now);
+    this.store.addStrike(session.id, session.seatId, hit.tier, hit.category, now);
     const since = now - settings.strikeWindowHours * HOUR_MS;
-    const strikes = this.store.countStrikesSince(session.id, since);
+    const strikes = this.store.countStrikesSince(session.seatId, since);
 
     if (hit.tier === 3 || strikes >= settings.strikeLimit) {
-      const until = this.banSession(session, hit.category, now);
+      const ban = this.createSeatBan(session, hit.category, now);
       this.rejectContent(
         session,
         clientMsgId,
-        `That message broke a safety rule and was not sent. Your seat is paused until ${new Date(until).toISOString()}.`,
+        `That message broke a safety rule and was not sent. Your seat is paused until ${new Date(ban.expiresAt).toISOString()}.`,
         now
       );
-      this.send(session, {
-        type: "banned",
-        until,
-        reason: hit.category,
-        message: "Your seat is paused after breaking a safety rule. You can send an appeal from the idle screen."
-      });
+      this.pauseSeat(
+        session.seatId,
+        ban,
+        "Your seat is paused after breaking a safety rule. You can send an appeal from the idle screen."
+      );
       return true;
     }
 
@@ -563,7 +1006,36 @@ export class ChatService {
 
   private rejectContent(session: SessionState, clientMsgId: string, message: string, now: number): void {
     this.store.insertBlockedMessage(session.id, clientMsgId, message, now);
+    this.incrementMetricSafely("blocked_messages", 1, now);
     this.sendErrorToSession(session, "blocked_content", message, clientMsgId);
+  }
+
+  /** Live speed controls from the settings table, falling back to env defaults. */
+  private effectiveRateLimit(): { max: number; windowMs: number } {
+    const stored = this.store.getSettings();
+    const max = Number(stored.rate_limit_max);
+    const windowMs = Number(stored.rate_limit_window_ms);
+    return {
+      max: Number.isInteger(max) && max >= 1 && max <= 1000 ? max : this.options.rateLimitMax,
+      windowMs:
+        Number.isInteger(windowMs) && windowMs >= 1000 && windowMs <= 600_000
+          ? windowMs
+          : this.options.rateLimitWindowMs
+    };
+  }
+
+  private effectiveAutoPause(): { reports: number; windowHours: number } {
+    const stored = this.store.getSettings();
+    const reports = Number(stored.auto_pause_reports);
+    const hours = Number(stored.auto_pause_window_hours);
+    return {
+      reports:
+        stored.auto_pause_reports !== undefined && Number.isInteger(reports) && reports >= 0 && reports <= 20
+          ? reports
+          : this.options.autoPauseReports,
+      windowHours:
+        Number.isInteger(hours) && hours >= 1 && hours <= 168 ? hours : this.options.autoPauseWindowHours
+    };
   }
 
   private moderationSettings(): ModerationSettings {
@@ -584,24 +1056,77 @@ export class ChatService {
     };
   }
 
-  private banSession(session: SessionState, reason: string, now: number): number {
-    const priorBans = this.store.countBansSince(session.id, now - BAN_LOOKBACK_MS);
+  private createSeatBan(
+    session: SessionState,
+    reason: string,
+    now: number
+  ): { id: string; sessionId: string; reason: string; createdAt: number; expiresAt: number } {
+    const priorBans = this.store.countBansSince(session.seatId, now - BAN_LOOKBACK_MS);
     const duration = BAN_STEPS_MS[Math.min(priorBans, BAN_STEPS_MS.length - 1)]!;
-    const expiresAt = now + duration;
-    const ban = this.store.createBan(session.id, reason, expiresAt, now);
-    session.ban = { id: ban.id, until: ban.expiresAt, reason: ban.reason };
+    const ban = this.store.createBan(session.id, session.seatId, reason, now + duration, now);
+    this.incrementMetricSafely("bans", 1, now);
+    return ban;
+  }
 
-    const chat = session.chatId ? this.chats.get(session.chatId) : undefined;
-    if (chat) this.endChat(chat, "left", session.id, "you_left", false);
+  /**
+   * Apply a pause to every live tab of a seat: cache the ban, leave the queue,
+   * end any active chat, and tell each connected tab it is paused.
+   */
+  private pauseSeat(
+    seatId: string,
+    ban: { id: string; expiresAt: number; reason: string },
+    message: string,
+    announceOnly?: SessionState
+  ): void {
+    this.flushWrites();
+    for (const session of this.sessions.values()) {
+      if (session.seatId !== seatId) continue;
+      session.ban = { id: ban.id, until: ban.expiresAt, reason: ban.reason };
+      if (session.inQueue) {
+        session.inQueue = false;
+        this.removeFromQueue(session.id);
+      }
+      const chat = session.chatId ? this.chats.get(session.chatId) : undefined;
+      if (chat) this.endChat(chat, "left", session.id, "you_left", false);
+      if (session.conn && (!announceOnly || session === announceOnly)) {
+        this.send(session, { type: "banned", until: ban.expiresAt, reason: ban.reason, message });
+      }
+    }
+  }
 
-    return expiresAt;
+  private banSession(session: SessionState, reason: string, now: number): number {
+    const ban = this.createSeatBan(session, reason, now);
+    this.pauseSeat(
+      session.seatId,
+      ban,
+      "Your seat is paused after breaking a safety rule. You can send an appeal from the idle screen."
+    );
+    return ban.expiresAt;
   }
 
   private isBanned(session: SessionState, now = Date.now()): boolean {
-    if (!session.ban) return false;
-    if (session.ban.until > now) return true;
-    session.ban = null;
-    return false;
+    // Read the stored pause on every check, so every tab and an admin lift are seen at once.
+    const active = this.store.getActiveBan(session.seatId, now);
+    if (!active) {
+      session.ban = null;
+      return false;
+    }
+    session.ban = { id: active.id, until: active.expiresAt, reason: active.reason };
+    return true;
+  }
+
+  /** Tell paused sockets on a seat when an admin lifts their pause. */
+  notifySeatUnbanned(seatId: string): void {
+    for (const session of this.sessions.values()) {
+      if (!session.conn || session.seatId !== seatId) continue;
+      if (this.store.getActiveBan(seatId)) continue;
+      session.ban = null;
+      this.send(session, { type: "unbanned" });
+    }
+  }
+
+  getLiveStats(): { online: number; waiting: number; activeChats: number } {
+    return { online: this.getOnlineCount(), waiting: this.queue.length, activeChats: this.chats.size };
   }
 
   private handleTyping(session: SessionState, on: boolean): void {
@@ -614,6 +1139,39 @@ export class ChatService {
     }
   }
 
+  /** Auto rule: pause a seat after reports from enough different seats inside the window. */
+  private maybeAutoPause(partnerSessionId: string, partnerSeatId: string): void {
+    const { reports, windowHours } = this.effectiveAutoPause();
+    if (reports <= 0) return;
+    const now = Date.now();
+    if (this.store.getActiveBan(partnerSeatId, now)) return;
+    const count = this.store.countReportsAgainstSeatSince(partnerSeatId, now - windowHours * HOUR_MS);
+    if (count < reports) return;
+
+    const target = this.sessions.get(partnerSessionId);
+    let until: number;
+    if (target) {
+      until = this.banSession(target, "auto_reports", now);
+    } else {
+      const priorBans = this.store.countBansSince(partnerSeatId, now - BAN_LOOKBACK_MS);
+      const duration = BAN_STEPS_MS[Math.min(priorBans, BAN_STEPS_MS.length - 1)]!;
+      const ban = this.store.createBan(partnerSessionId, partnerSeatId, "auto_reports", now + duration, now);
+      this.incrementMetricSafely("bans", 1, now);
+      until = ban.expiresAt;
+      this.pauseSeat(
+        partnerSeatId,
+        ban,
+        "This seat is paused after several reports. You can send an appeal from the idle screen."
+      );
+    }
+    this.store.addAudit("system", "auto_pause", {
+      seatId: partnerSeatId,
+      reports: count,
+      windowHours,
+      until
+    });
+  }
+
   private handleLeave(session: SessionState): void {
     const chat = session.chatId ? this.chats.get(session.chatId) : undefined;
     if (!chat) {
@@ -621,6 +1179,8 @@ export class ChatService {
       return;
     }
 
+    // A message queued just before leave must be written and delivered while the chat is still open.
+    this.flushWrites();
     this.endChat(chat, "left", session.id);
   }
 
@@ -633,7 +1193,12 @@ export class ChatService {
       return;
     }
 
+    this.flushWrites();
+    this.store.addSeatBlock(session.seatId, target.partnerSeatId);
     this.store.addBlock(session.id, target.partnerId);
+    this.store.deleteFriendInvitesBetween(session.seatId, target.partnerSeatId);
+    this.sendFriendsToSeat(session.seatId);
+    this.sendFriendsToSeat(target.partnerSeatId);
     if (target.chat) {
       this.endChat(target.chat, "left", session.id, "blocked");
       return;
@@ -656,25 +1221,44 @@ export class ChatService {
       return;
     }
 
+    // A message queued just before report must be written and delivered while the chat is still open.
+    this.flushWrites();
     this.store.addReportWithBlock(
       {
         chatId: target.chatId,
         reporterSession: session.id,
         reportedSession: target.partnerId,
+        reporterSeat: session.seatId,
+        reportedSeat: target.partnerSeatId,
         category: message.category,
         note: message.note.replace(/\r\n/g, "\n").trim()
       },
       session.id,
       target.partnerId
     );
+    this.incrementMetricSafely("reports");
+    this.store.deleteFriendInvitesBetween(session.seatId, target.partnerSeatId);
+    this.sendFriendsToSeat(session.seatId);
+    this.sendFriendsToSeat(target.partnerSeatId);
+    if (this.options.reportCooldownMs > 0) {
+      if (this.reportCooldowns.size >= COOLDOWN_MAP_LIMIT) {
+        const now = Date.now();
+        for (const [seatId, until] of this.reportCooldowns) {
+          if (until <= now) this.reportCooldowns.delete(seatId);
+        }
+      }
+      this.reportCooldowns.set(session.seatId, Date.now() + this.options.reportCooldownMs);
+    }
     if (target.chat) {
       this.endChat(target.chat, "left", session.id, "reported");
+      this.maybeAutoPause(target.partnerId, target.partnerSeatId);
       return;
     }
     if (session.lastChat && session.lastChat.chatId === target.chatId) {
       session.lastChat.acted = "reported";
     }
     this.send(session, { type: "left", reason: "reported" });
+    this.maybeAutoPause(target.partnerId, target.partnerSeatId);
   }
 
   /**
@@ -688,15 +1272,26 @@ export class ChatService {
   ): {
     chatId: string;
     partnerId: string;
+    partnerSeatId: string;
     chat: ChatState | undefined;
     acted: "blocked" | "reported" | null;
   } | null {
+    const partnerSeatIdFor = (partnerSessionId: string): string | null =>
+      this.sessions.get(partnerSessionId)?.seatId ?? this.store.getSession(partnerSessionId)?.seatId ?? null;
+
     const active = session.chatId ? this.chats.get(session.chatId) : undefined;
     if (active) {
       if (active.id === chatId) {
+        const partnerId = otherMember(active, session.id);
+        const partnerSeatId = seatForMember(active, partnerId) ?? partnerSeatIdFor(partnerId);
+        if (!partnerSeatId) {
+          this.sendErrorToSession(session, "friend_error", "That person is no longer available.");
+          return null;
+        }
         return {
           chatId: active.id,
-          partnerId: otherMember(active, session.id),
+          partnerId,
+          partnerSeatId,
           chat: active,
           acted: null
         };
@@ -716,11 +1311,346 @@ export class ChatService {
         this.sendErrorToSession(session, "stale_chat", "That chat ended too long ago to report or block from it.");
         return null;
       }
-      return { chatId: last.chatId, partnerId: last.partnerId, chat: undefined, acted: last.acted };
+      const partnerSeatId = last.partnerSeatId ?? partnerSeatIdFor(last.partnerId);
+      if (!partnerSeatId) {
+        this.sendErrorToSession(session, "friend_error", "That person is no longer available.");
+        return null;
+      }
+      return {
+        chatId: last.chatId,
+        partnerId: last.partnerId,
+        partnerSeatId,
+        chat: undefined,
+        acted: last.acted
+      };
     }
 
     this.sendErrorToSession(session, "not_in_chat", "You are not in a chat.");
     return null;
+  }
+
+  // --- Comfort: backup code and friends -------------------------------------
+
+  private handleBackupCodeCreate(session: SessionState): void {
+    const code = makeBackupCode();
+    this.store.setBackupCode(session.seatId, hashCode(normalizeBackupCode(code)));
+    this.send(session, { type: "backup_code", code });
+  }
+
+  private pruneCodeLocks(now: number): void {
+    if (this.codeLocks.size < 1000) return;
+    for (const [sessionId, entry] of this.codeLocks) {
+      if ((entry.resetAt > 0 && now >= entry.resetAt) || now - entry.last > CODE_FAILURE_WINDOW_MS * 2) {
+        this.codeLocks.delete(sessionId);
+      }
+    }
+  }
+
+  private handleBackupRedeem(session: SessionState, input: string): void {
+    const now = Date.now();
+    const lock = this.codeLocks.get(session.id) ?? { failures: 0, resetAt: 0, last: now };
+    // Only clear the failure count when a lock was set and has now expired.
+    if (lock.resetAt > 0 && now >= lock.resetAt) {
+      lock.failures = 0;
+      lock.resetAt = 0;
+    }
+    if (lock.failures >= CODE_FAILURE_LIMIT && now < lock.resetAt) {
+      this.sendErrorToSession(session, "bad_code", "Too many tries. Wait a minute and try again.");
+      return;
+    }
+
+    const normalized = normalizeBackupCode(input);
+    const seat = normalized.length === 16 ? this.store.findSeatByBackupCodeHash(hashCode(normalized)) : undefined;
+    if (!seat) {
+      lock.failures += 1;
+      lock.last = now;
+      if (lock.failures >= CODE_FAILURE_LIMIT) {
+        lock.resetAt = now + CODE_FAILURE_WINDOW_MS;
+      }
+      this.pruneCodeLocks(now);
+      this.codeLocks.set(session.id, lock);
+      this.sendErrorToSession(session, "bad_code", "That backup code was not found. Check it and try again.");
+      return;
+    }
+
+    this.codeLocks.delete(session.id);
+    const oldSeatId = session.seatId;
+    const changedSeat = oldSeatId !== seat.id;
+    // Recovering the seat this tab is already on keeps its token, so other tabs
+    // on the same browser stay bound to the same credential.
+    let seatToken = session.seatToken;
+    if (changedSeat || !seatToken) {
+      seatToken = this.store.addSeatToken(seat.id);
+      session.seatToken = seatToken;
+    }
+    session.seatId = seat.id;
+    if (changedSeat) session.lastChat = null;
+    this.store.setSessionSeat(session.id, seat.id, seatToken);
+    this.store.touchSeat(seat.id);
+
+    const activeBan = this.store.getActiveBan(seat.id, now);
+    session.ban = activeBan
+      ? { id: activeBan.id, until: activeBan.expiresAt, reason: activeBan.reason }
+      : null;
+    this.send(session, {
+      type: "seat_restored",
+      seatToken,
+      ...(activeBan ? { bannedUntil: activeBan.expiresAt } : {})
+    });
+    if (changedSeat) {
+      this.notifyFriendsOfSeat(oldSeatId);
+      // A restored seat may already be paused. Apply that pause to this tab now.
+      if (activeBan) {
+        this.pauseSeat(
+          seat.id,
+          activeBan,
+          "Your seat is paused after breaking a safety rule. You can send an appeal from the idle screen.",
+          session
+        );
+      }
+    }
+    this.notifyFriendsOfSeat(seat.id);
+  }
+
+  private handleFriendRequest(session: SessionState, chatId: string): void {
+    const target = this.resolveSafetyTarget(session, chatId);
+    if (!target) return;
+    if (target.acted) {
+      this.sendErrorToSession(session, "friend_error", "You blocked or reported this person.");
+      return;
+    }
+
+    const partnerSeatId = target.partnerSeatId;
+    if (partnerSeatId === session.seatId) {
+      this.sendErrorToSession(session, "friend_error", "You cannot add this person.");
+      return;
+    }
+    if (this.store.areFriends(session.seatId, partnerSeatId)) {
+      this.sendErrorToSession(session, "friend_error", "You are already friends with this person.");
+      return;
+    }
+
+    // If they already asked us, accept instead of keeping two open requests.
+    if (this.store.hasFriendRequest(partnerSeatId, session.seatId)) {
+      this.store.addFriendship(session.seatId, partnerSeatId);
+      this.store.deleteFriendRequestsBetween(session.seatId, partnerSeatId);
+    } else {
+      this.store.addFriendRequest(session.seatId, partnerSeatId);
+    }
+
+    this.sendFriends(session);
+    this.notifyFriendsOfSeat(session.seatId);
+    this.notifyFriendsOfSeat(partnerSeatId);
+  }
+
+  private handleFriendRespond(session: SessionState, fromSeatId: string, accept: boolean): void {
+    if (!this.store.hasFriendRequest(fromSeatId, session.seatId)) {
+      this.sendErrorToSession(session, "friend_error", "That request is no longer open.");
+      return;
+    }
+
+    if (accept) {
+      this.store.addFriendship(fromSeatId, session.seatId);
+    }
+    this.store.deleteFriendRequest(fromSeatId, session.seatId);
+    this.sendFriendsToSeat(session.seatId);
+    this.sendFriendsToSeat(fromSeatId);
+  }
+
+  private handleFriendRemove(session: SessionState, seatId: string): void {
+    const wasFriend = this.store.areFriends(session.seatId, seatId);
+    this.store.removeFriendship(session.seatId, seatId);
+    this.store.deleteFriendRequestsBetween(session.seatId, seatId);
+    this.store.deleteFriendInvitesBetween(session.seatId, seatId);
+    if (wasFriend) this.store.recordFriendRemoval(session.seatId, seatId);
+    this.sendFriendsToSeat(session.seatId);
+    this.sendFriendsToSeat(seatId);
+  }
+
+  private handleFriendRestore(session: SessionState, seatId: string): void {
+    if (seatId === session.seatId) return;
+    if (this.store.areFriends(session.seatId, seatId)) {
+      this.sendFriends(session);
+      return;
+    }
+    if (this.store.isSeatBlockedEither(session.seatId, seatId)) {
+      this.sendErrorToSession(session, "friend_error", "You blocked or reported this person.");
+      return;
+    }
+    if (!this.store.getRecentFriendRemoval(session.seatId, seatId, Date.now() - 60_000)) {
+      this.sendErrorToSession(session, "friend_error", "There is nothing to undo.");
+      return;
+    }
+
+    this.store.addFriendship(session.seatId, seatId);
+    this.store.clearFriendRemovals(session.seatId, seatId);
+    this.sendFriendsToSeat(session.seatId);
+    this.sendFriendsToSeat(seatId);
+  }
+
+  private connectedSessionForSeat(seatId: string): SessionState | undefined {
+    for (const session of this.sessions.values()) {
+      if (session.conn && session.seatId === seatId) return session;
+    }
+    return undefined;
+  }
+
+  private sendToSeat(seatId: string, message: ServerMessage): void {
+    for (const session of this.sessions.values()) {
+      if (session.conn && session.seatId === seatId) this.send(session, message);
+    }
+  }
+
+  private handleFriendInvite(session: SessionState, seatId: string): void {
+    if (seatId === session.seatId || !this.store.areFriends(session.seatId, seatId)) {
+      this.sendErrorToSession(session, "friend_error", "You can only invite a friend.");
+      return;
+    }
+    if (this.store.isSeatBlockedEither(session.seatId, seatId)) {
+      this.sendErrorToSession(session, "friend_error", "You blocked or reported this person.");
+      return;
+    }
+    if (this.isBanned(session)) {
+      this.sendErrorToSession(session, "friend_error", "Your seat is paused.");
+      return;
+    }
+    if (session.chatId && this.chats.has(session.chatId)) {
+      this.sendErrorToSession(session, "friend_error", "Finish this chat before you invite someone.");
+      return;
+    }
+    if (!this.connectedSessionForSeat(seatId)) {
+      this.sendErrorToSession(session, "friend_error", "That friend is offline right now.");
+      return;
+    }
+    if (this.store.getActiveBan(seatId)) {
+      this.sendErrorToSession(session, "friend_error", "That friend is busy right now.");
+      return;
+    }
+
+    // Record the tab that sent the invite, so acceptance resolves to that tab.
+    this.store.addFriendInvite(session.seatId, seatId, session.id);
+    this.sendFriendsToSeat(seatId);
+  }
+
+  private handleFriendInviteRespond(session: SessionState, fromSeatId: string, accept: boolean): void {
+    const invite = this.store.getFriendInvite(fromSeatId, session.seatId);
+    if (!invite) {
+      this.sendErrorToSession(session, "friend_error", "That invite is no longer open.");
+      return;
+    }
+
+    if (!accept) {
+      this.store.deleteFriendInvite(fromSeatId, session.seatId);
+      this.sendToSeat(fromSeatId, {
+        type: "invite_answered",
+        seatId: session.seatId,
+        label: seatLabel(session.seatId),
+        accepted: false
+      });
+      this.sendFriendsToSeat(session.seatId);
+      return;
+    }
+
+    if (this.isBanned(session)) {
+      this.sendErrorToSession(session, "friend_error", "Your seat is paused.");
+      return;
+    }
+    if (session.chatId && this.chats.has(session.chatId)) {
+      this.sendErrorToSession(session, "friend_error", "You are already in a chat.");
+      return;
+    }
+    if (this.store.isSeatBlockedEither(fromSeatId, session.seatId)) {
+      // A block or report landed after the invite was sent. Drop the stale invite.
+      this.store.deleteFriendInvite(fromSeatId, session.seatId);
+      this.sendErrorToSession(session, "friend_error", "You blocked or reported this person.");
+      this.sendFriendsToSeat(session.seatId);
+      this.sendFriendsToSeat(fromSeatId);
+      return;
+    }
+
+    const inviter = invite.fromSession
+      ? this.sessions.get(invite.fromSession)
+      : this.connectedSessionForSeat(fromSeatId);
+    if (
+      !inviter ||
+      inviter.seatId !== fromSeatId ||
+      !inviter.conn ||
+      this.connections.get(inviter.conn.id)?.closing ||
+      (inviter.chatId && this.chats.has(inviter.chatId)) ||
+      this.isBanned(inviter)
+    ) {
+      // The invite cannot be used now. Drop it so it does not stay on screen.
+      this.store.deleteFriendInvite(fromSeatId, session.seatId);
+      this.sendErrorToSession(session, "friend_error", "That friend is busy right now.");
+      this.sendFriendsToSeat(session.seatId);
+      this.sendFriendsToSeat(fromSeatId);
+      return;
+    }
+
+    this.store.deleteFriendInvite(fromSeatId, session.seatId);
+    this.startChat(inviter, session);
+    this.sendFriendsToSeat(session.seatId);
+  }
+
+  private handleLogoutOtherDevices(session: SessionState): void {
+    this.store.revokeOtherSeatTokens(session.seatId, session.seatToken);
+    // Live sockets on other devices lose the seat now. They reconnect on a fresh seat.
+    for (const other of this.sessions.values()) {
+      if (other.id === session.id || other.seatId !== session.seatId) continue;
+      if (other.seatToken === session.seatToken) continue; // another tab on this device
+      const otherState = other.conn ? this.connections.get(other.conn.id) : undefined;
+      if (otherState) otherState.closing = true;
+      other.conn?.close(4003, "seat_signed_out");
+    }
+    this.send(session, { type: "seat_logout_done" });
+  }
+
+  private buildFriendsMessage(seatId: string): Extract<ServerMessage, { type: "friends" }> {
+    const onlineSeats = new Set<string>();
+    for (const session of this.sessions.values()) {
+      if (session.conn) onlineSeats.add(session.seatId);
+    }
+
+    const friends: FriendView[] = this.store.getFriendSeatIds(seatId).map((id) => ({
+      seatId: id,
+      label: seatLabel(id),
+      online: onlineSeats.has(id)
+    }));
+    const incoming: FriendRequestView[] = this.store
+      .getIncomingFriendRequests(seatId)
+      .map((id) => ({ seatId: id, label: seatLabel(id) }));
+    const outgoing: FriendRequestView[] = this.store
+      .getOutgoingFriendRequests(seatId)
+      .map((id) => ({ seatId: id, label: seatLabel(id) }));
+    const invites: FriendRequestView[] = this.store
+      .getIncomingFriendInvites(seatId)
+      .map((id) => ({ seatId: id, label: seatLabel(id) }));
+
+    return { type: "friends", friends, incoming, outgoing, invites };
+  }
+
+  private sendFriends(session: SessionState): void {
+    this.send(session, this.buildFriendsMessage(session.seatId));
+  }
+
+  /** Push the latest friend list to every live socket of one seat. */
+  private sendFriendsToSeat(seatId: string): void {
+    for (const session of this.sessions.values()) {
+      if (session.conn && session.seatId === seatId) this.sendFriends(session);
+    }
+  }
+
+  /** Refresh friend online state on live sockets whose list touches this seat. */
+  private notifyFriendsOfSeat(seatId: string): void {
+    for (const session of this.sessions.values()) {
+      if (!session.conn) continue;
+      if (
+        session.seatId === seatId ||
+        this.store.getFriendSeatIds(session.seatId).includes(seatId)
+      ) {
+        this.sendFriends(session);
+      }
+    }
   }
 
   private handleAppeal(session: SessionState, text: string): void {
@@ -738,6 +1668,7 @@ export class ChatService {
     const ban = session.ban!;
     if (!this.store.getOpenAppeal(ban.id)) {
       this.store.createAppeal(ban.id, session.id, cleaned);
+      this.incrementMetricSafely("appeals");
     }
     this.send(session, { type: "appeal_received" });
   }
@@ -779,6 +1710,7 @@ export class ChatService {
       session.lastChat = {
         chatId: chat.id,
         partnerId: otherMember(chat, id),
+        partnerSeatId: seatForMember(chat, otherMember(chat, id)),
         endedAt,
         acted
       };
@@ -811,17 +1743,18 @@ export class ChatService {
     };
   }
 
-  private ensureSession(id: string): SessionState {
+  private ensureSession(id: string, seatId: string): SessionState {
     let session = this.sessions.get(id);
     if (!session) {
       session = {
         id,
+        seatId,
+        seatToken: "",
         conn: null,
         chatId: null,
         inQueue: false,
         graceTimer: null,
         idleTimer: null,
-        rateWindow: [],
         ban: null,
         lastChat: null
       };

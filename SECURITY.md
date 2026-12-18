@@ -59,6 +59,7 @@ The server and the web page in this repository. Examples of issues that matter h
 - A first assessment within 7 working days, including whether the report is accepted and a rough fix plan.
 - A fix or mitigation for accepted reports as soon as practical, depending on severity. You are credited in the advisory unless you ask not to be.
 - Please give a reasonable window to ship a fix before publishing details.
+- If a report is out of scope, you will get a short note explaining why.
 
 ## Safe harbor
 

@@ -215,8 +215,10 @@ docker run -d --name bal-chat -p 127.0.0.1:3000:3000 -v bal-chat-data:/app/data 
 
 ```text
 bal-chat/
+├─ .coderabbit.yaml               CodeRabbit review settings
 ├─ .github/
 │  ├─ workflows/ci.yml            CI: typecheck, tests, build
+│  ├─ workflows/review-fallback.yml  Ask Devin Review when CodeRabbit skips
 │  ├─ CODEOWNERS                  Owner review on every file
 │  ├─ dependabot.yml              Grouped weekly dependency updates
 │  ├─ pull_request_template.md
@@ -261,7 +263,7 @@ BAL-Chat is MIT licensed and built to be forked. To run your own copy under your
 
 ## Contributing
 
-Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) before you start and follow the [Code of Conduct](CODE_OF_CONDUCT.md). Every pull request runs typecheck, tests, build, CodeQL, and CodeRabbit, and needs the owner's review with all threads resolved before merge.
+Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) before you start and follow the [Code of Conduct](CODE_OF_CONDUCT.md). Every pull request runs typecheck, tests, build, CodeQL, and CodeRabbit (with Devin Review stepping in when CodeRabbit skips), and needs the owner's review with all threads resolved before merge.
 
 Do not report security problems in a public issue. Follow [SECURITY.md](SECURITY.md) and use GitHub's private vulnerability reporting.
 

@@ -1,0 +1,95 @@
+name: Review fallback
+
+# CodeRabbit skips automatic reviews on small OSS repositories and asks for a
+# manual `@coderabbitai review` comment instead. When its check finishes without
+# a review, ask Devin Review to take over so every pull request still gets an
+# automated review.
+#
+# Needs the Devin GitHub App installed on this repository and the repository
+# connected in Devin. If Devin is already reviewing the commit on its own, this
+# workflow does nothing.
+
+on:
+  check_run:
+    types: [completed]
+
+# Only the comment endpoint is needed. No code from the pull request is checked
+# out or run here.
+permissions:
+  contents: read
+  checks: read
+  pull-requests: write
+
+concurrency:
+  group: review-fallback-${{ github.event.check_run.pull_requests[0].number || github.event.check_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  devin:
+    name: Devin fallback
+    if: >-
+      github.event.check_run.name == 'CodeRabbit' &&
+      github.event.check_run.app.slug == 'coderabbitai' &&
+      github.event.check_run.conclusion != 'success' &&
+      github.event.check_run.pull_requests[0] != null
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Ask Devin Review to take over
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.check_run.pull_requests[0].number }}
+          SHA: ${{ github.event.check_run.head_sha }}
+        run: |
+          set -euo pipefail
+
+          state=$(gh pr view "$PR" --repo "$REPO" --json state --jq '.state')
+          if [ "$state" != "OPEN" ]; then
+            echo "PR #$PR is $state; nothing to do."
+            exit 0
+          fi
+
+          devin_active() {
+            # A Devin Review commit status or a devin-ai-integration check suite
+            # means Devin already picked up this commit.
+            if gh api "repos/$REPO/commits/$SHA/status" \
+              --jq '[.statuses[].context] | any(. == "Devin Review")' | grep -qx true; then
+              return 0
+            fi
+            if gh api "repos/$REPO/commits/$SHA/check-suites" \
+              --jq '[.check_suites[].app.slug] | any(. == "devin-ai-integration")' | grep -qx true; then
+              return 0
+            fi
+            return 1
+          }
+
+          # Devin usually starts when the pull request opens. Give it a minute
+          # before stepping in so the two do not both review the same commit.
+          for _ in 1 2 3 4 5 6; do
+            if devin_active; then
+              echo "Devin Review is already on $SHA; nothing to do."
+              exit 0
+            fi
+            sleep 10
+          done
+
+          # One request per head commit: skip if the bot already asked for this
+          # exact commit.
+          commit_date=$(gh api "repos/$REPO/commits/$SHA" --jq '.commit.committer.date')
+          already=$(gh api "repos/$REPO/issues/$PR/comments?per_page=100" --paginate \
+            | jq -s -r --arg since "$commit_date" '
+                [ .[][]
+                  | select(
+                      .user.login == "github-actions[bot]"
+                      and (.body | contains("/devin review"))
+                      and .created_at >= $since
+                    )
+                ] | length')
+          if [ "$already" != "0" ]; then
+            echo "Already asked Devin Review for $SHA; nothing to do."
+            exit 0
+          fi
+
+          gh pr comment "$PR" --repo "$REPO" --body "/devin review"
+          echo "Asked Devin Review to review PR #$PR at $SHA."

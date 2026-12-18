@@ -18,7 +18,7 @@ This folder holds Phase 0 (foundations), Phase 1 (core random-chat MVP), and Pha
 - **Report and block.** Both buttons sit in the chat header. Report stores a category and optional note, ends the chat, and blocks the pair from matching again. Block ends the chat and does the same. The page shows a clear notice after each.
 - **Live moderation settings.** Rows in the `settings` table (`moderation_enabled`, `strike_limit`, `strike_window_hours`) override the environment defaults without a restart.
 - **Hardening basics.** Strict message parsing, frame size limit, per-session message rate limit, origin check on WebSocket upgrades, security headers, WebSocket heartbeat, and graceful shutdown.
-- **Tests, CI, Docker.** 36 tests cover matching, protocol, reconnect, duplicate retries, safety rules, pauses, appeals, reports, blocks, and the origin check. GitHub Actions runs typecheck, tests, and build. A multi-stage Dockerfile and Compose file build one service.
+- **Tests, CI, Docker.** 46 tests cover matching, protocol, reconnect, duplicate retries, safety rules, pauses, appeals, reports, blocks, retention, and the origin check. GitHub Actions runs typecheck, tests, and build. A multi-stage Dockerfile and Compose file build one service.
 
 ## Not in this build
 
@@ -92,8 +92,8 @@ Endpoint: `/ws`. Every frame is a JSON object with a `type`. A frame must be val
 | `send` | `clientMsgId`, `text` | Stores and sends one message. `clientMsgId` is 8–64 chars of `A-Z a-z 0-9 _ -`. |
 | `typing` | `on` | Sends typing state to the partner. |
 | `leave` | — | Ends the current chat for both people. |
-| `block` | — | Ends the chat and stops this session from matching with the partner again. |
-| `report` | `category`, `note?` | Stores a report, ends the chat, and blocks the pair. `category` is `harassment`, `sexual`, `threats`, `spam`, or `other`. `note` is up to 500 characters. |
+| `block` | `chatId` | Ends the chat and stops this session from matching with the partner again. `chatId` must match the chat the page is showing. |
+| `report` | `chatId`, `category`, `note?` | Stores a report, ends the chat, and blocks the pair. `chatId` must match the chat the page is showing. `category` is `harassment`, `sexual`, `threats`, `spam`, or `other`. `note` is up to 500 characters. |
 | `appeal` | `text` | Sends one appeal for the current pause. `text` is 1 to 500 characters. |
 | `ping` | `t` | Liveness check. Server answers with `pong` and the same `t`. |
 
@@ -120,7 +120,7 @@ Endpoint: `/ws`. Every frame is a JSON object with a `type`. A frame must be val
 
 ### Error codes
 
-`bad_json`, `bad_message`, `unknown_type`, `not_ready`, `already_hello`, `already_in_chat`, `not_in_chat`, `empty_message`, `message_too_long`, `rate_limited`, `blocked_content`, `banned`, `bad_appeal`, `not_banned`.
+`bad_json`, `bad_message`, `unknown_type`, `not_ready`, `already_hello`, `already_in_chat`, `not_in_chat`, `empty_message`, `message_too_long`, `rate_limited`, `blocked_content`, `banned`, `bad_appeal`, `not_banned`, `stale_chat`.
 
 ## Reconnect behavior
 
@@ -141,7 +141,7 @@ The server checks for an existing `(sender session, clientMsgId)` before chat st
 - Retry: return `ack` with the original `messageId`, `seq`, and `createdAt`, plus `duplicate: true`. Nothing new is stored or forwarded.
 - A database unique key on `(sender_session, client_msg_id)` backs this up.
 
-A failed message shows **Not sent** with a **Retry** button while the chat is still active.
+A failed message shows **Not sent** with a **Retry** button while the chat is still active. A message blocked by the safety rules keeps its `clientMsgId`: a retry returns the same notice without adding another strike.
 
 ## Safety and moderation
 
@@ -156,16 +156,17 @@ Rules run on the server in `src/moderation.ts` before a message is stored. Text 
 - A paused seat cannot search or send. The chat ends and the partner gets `partner_left` with reason `left`.
 - Pause length uses the number of pauses in the last 30 days: first 30 minutes, second 24 hours, third and later 7 days.
 - A paused seat sends an `appeal` with 1 to 500 characters. One open appeal is kept per pause. Admin review is Phase 4.
-- `report` stores `chat_id`, reporter, reported session, category, and trimmed note. It then adds a block and ends the chat. Reports are kept for 30 days.
+- `report` stores `chat_id`, reporter, reported session, category, and trimmed note. It then adds a block and ends the chat. The report and block are written in one transaction. Reports are kept for 30 days.
 - `block` adds a row in `blocks`. Matching never pairs two sessions when either one blocked the other.
-- Live settings live in the `settings` table. Example: `UPDATE settings SET value = '2' WHERE key = 'strike_limit';` takes effect on the next message. Use `moderation_enabled` (`true` or `false`), `strike_limit` (1 to 20), and `strike_window_hours` (1 to 720).
+- `report` and `block` stay available for five minutes after a chat ends, so the person still at the table can act on the chat that just closed. Each action carries the `chatId` the page is showing; an old dialog aimed at a different or expired chat gets `stale_chat` and changes nothing.
+- Live settings live in the `settings` table. Example: `INSERT INTO settings (key, value) VALUES ('strike_limit', '2') ON CONFLICT(key) DO UPDATE SET value = excluded.value;` takes effect on the next message. Use `moderation_enabled` (`true` or `false`), `strike_limit` (1 to 20), and `strike_window_hours` (1 to 720).
 - Limits to know: a new tab makes a new session, so a pause tied to a session does not follow a person to a new tab. Per-IP limits are Phase 5. The rules are simple lists and can miss cases or catch harmless text; reports cover the gap.
 
 ## Storage and privacy
 
 - Session tokens are random 256-bit values. The database stores only their SHA-256 hash.
 - Message rows live in the SQLite file until the chat ends and the retention window passes. Delete or protect `data/bal-chat.db` as private data.
-- Ended chats are removed on startup and once per hour after that. Active chats from a crash are marked ended at startup and then age out normally. Strikes, pauses, appeals, and blocks go with their session when it is removed. Reports stay for 30 days.
+- Ended chats are removed on startup and once per hour after that. Active chats from a crash are marked ended at startup and then age out normally. Strikes, pauses, appeals, and blocks go with their session when it is removed. Reports stay for 30 days, and expired pauses are kept for 30 days to back the pause escalation window. Cleanup never removes a session that still has a live socket.
 - Messages are sent over the WebSocket in plain JSON. Put the app behind HTTPS (a reverse proxy with TLS) before you open it to the internet, so browsers use `wss://`.
 - Moderation is a first guard, not a full review team. Read reports and review appeals by hand until Phase 4 adds admin tools.
 
@@ -177,7 +178,7 @@ See [Safety and moderation](#safety-and-moderation). The plan for this phase is 
 
 ```bash
 npm run typecheck   # server, tests, and web type check
-npm test            # 36 integration tests against a real HTTP + WebSocket server and temp SQLite
+npm test            # 46 integration tests against a real HTTP + WebSocket server and temp SQLite
 npm run build       # compiles the server and builds the page into web/dist
 ```
 
@@ -189,8 +190,9 @@ The tests use real sockets and a temporary database. They do not mock the chat s
 | `tests/protocol.test.ts` | Bad JSON, hello first, second hello, unknown type, ping/pong, text and id validation, sending without a chat, rate limit |
 | `tests/reconnect.test.ts` | Resume and replay, partner away/back, grace timeout and re-match, socket takeover |
 | `tests/duplicate-retry.test.ts` | Retry before reconnect, retry after reconnect, retry of a message stored while the partner was away |
-| `tests/moderation.test.ts` | Contact blocking, warnings and pauses, Bangla and Banglish rules, severe threats, live settings, appeals, reports, blocks, blocked rematch |
-| `tests/app.test.ts` | Health route, public config, security headers, WebSocket origin check |
+| `tests/moderation.test.ts` | Contact blocking, warnings and pauses, Bangla and Banglish rules, severe threats, live settings, appeals, reports, blocks, blocked rematch, report and block after a partner leaves, stale-chat rejection, retry idempotency |
+| `tests/retention.test.ts` | Report retention, pause history retention, live sessions excluded from cleanup |
+| `tests/app.test.ts` | Health route, public config, security headers, WebSocket origin check, prompt shutdown with open sockets, session state eviction |
 
 ## Docker
 

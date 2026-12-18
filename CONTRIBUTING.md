@@ -26,7 +26,7 @@ npm install
 npm run dev        # page on http://127.0.0.1:5173, server on http://127.0.0.1:3000
 ```
 
-Copy `.env.example` to `.env` to change settings locally.
+Copy `.env.example` to `.env` to change settings locally. The Vite dev server proxies `/api` and `/ws` to the port in `PORT` (default `3000`), so the dev page follows a changed port.
 
 To try a chat on one computer, open the page in two separate browser profiles, or in a normal window and a private window.
 

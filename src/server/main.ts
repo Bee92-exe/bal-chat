@@ -10,7 +10,10 @@ built.app.log.info({ version: APP_VERSION }, `${APP_NAME} is listening on http:/
 
 function cleanup(): void {
   try {
-    const removed = built.store.cleanup(Date.now() - config.retentionHours * 60 * 60 * 1000);
+    const removed = built.store.cleanup(
+      Date.now() - config.retentionHours * 60 * 60 * 1000,
+      built.service.getConnectedSessionIds()
+    );
     if (removed > 0) {
       built.app.log.info({ removed }, "Removed chats past the retention window");
     }

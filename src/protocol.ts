@@ -15,8 +15,8 @@ export type ClientMessage =
   | { type: "send"; clientMsgId: string; text: string }
   | { type: "typing"; on: boolean }
   | { type: "leave" }
-  | { type: "block" }
-  | { type: "report"; category: ReportCategory; note: string }
+  | { type: "block"; chatId: string }
+  | { type: "report"; chatId: string; category: ReportCategory; note: string }
   | { type: "appeal"; text: string }
   | { type: "ping"; t: number };
 
@@ -43,7 +43,8 @@ export type ErrorCode =
   | "blocked_content"
   | "banned"
   | "bad_appeal"
-  | "not_banned";
+  | "not_banned"
+  | "stale_chat";
 
 export type ServerMessage =
   | {
@@ -126,8 +127,13 @@ export function parseClientMessage(raw: string): ParseResult {
     case "find":
     case "cancel_find":
     case "leave":
-    case "block":
       return { ok: true, message: { type: data.type } };
+    case "block": {
+      if (typeof data.chatId !== "string" || data.chatId.length === 0 || data.chatId.length > 64) {
+        return fail("bad_message", "block.chatId must be a short string.");
+      }
+      return { ok: true, message: { type: "block", chatId: data.chatId } };
+    }
     case "send": {
       if (typeof data.clientMsgId !== "string" || !CLIENT_MESSAGE_ID_PATTERN.test(data.clientMsgId)) {
         return fail("bad_message", "send.clientMsgId must be 8 to 64 letters, numbers, _ or -.");
@@ -144,6 +150,9 @@ export function parseClientMessage(raw: string): ParseResult {
       return { ok: true, message: { type: "typing", on: data.on } };
     }
     case "report": {
+      if (typeof data.chatId !== "string" || data.chatId.length === 0 || data.chatId.length > 64) {
+        return fail("bad_message", "report.chatId must be a short string.");
+      }
       if (
         typeof data.category !== "string" ||
         !(REPORT_CATEGORIES as readonly string[]).includes(data.category)
@@ -159,7 +168,12 @@ export function parseClientMessage(raw: string): ParseResult {
       }
       return {
         ok: true,
-        message: { type: "report", category: data.category as ReportCategory, note }
+        message: {
+          type: "report",
+          chatId: data.chatId,
+          category: data.category as ReportCategory,
+          note
+        }
       };
     }
     case "appeal": {

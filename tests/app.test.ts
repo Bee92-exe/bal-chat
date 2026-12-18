@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
-import { connectClient, startTestServer, type TestClient, type TestServer } from "./helpers.js";
+import {
+  TestClient,
+  connectClient,
+  sleep,
+  startTestServer,
+  type TestServer
+} from "./helpers.js";
 
 describe("HTTP app", () => {
   let server: TestServer;
@@ -31,12 +37,14 @@ describe("HTTP app", () => {
     const body = (await response.json()) as {
       protocol: number;
       maxMessageLength: number;
+      maxRawMessageLength: number;
       reconnectGraceMs: number;
       retentionHours: number;
     };
     expect(body).toEqual({
       protocol: 1,
       maxMessageLength: 500,
+      maxRawMessageLength: 16 * 1024,
       reconnectGraceMs: 1500,
       retentionHours: 24
     });
@@ -66,5 +74,38 @@ describe("HTTP app", () => {
 
     const { client } = await connectClient(server, clients);
     expect(client.ws.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it("closes promptly while a WebSocket client is still connected", async () => {
+    await connectClient(server, clients);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const closed = await Promise.race([
+      server.close().then(() => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), 1500);
+      })
+    ]);
+    if (timer) clearTimeout(timer);
+    expect(closed).toBe(true);
+  });
+
+  it("reclaims in-memory session state after a socket disconnects", async () => {
+    const fast = await startTestServer({ reconnectGraceMs: 150, rateLimitWindowMs: 100 });
+    try {
+      const first = await TestClient.connect(fast.wsUrl);
+      const ready = await first.hello();
+      await first.close();
+      await sleep(500);
+
+      const sessions = (fast.service as unknown as { sessions: Map<string, unknown> }).sessions;
+      expect(sessions.size).toBe(0);
+
+      const again = await TestClient.connect(fast.wsUrl);
+      const secondReady = await again.hello(ready.token);
+      expect(secondReady.sessionId).toBe(ready.sessionId);
+      await again.close();
+    } finally {
+      await fast.close();
+    }
   });
 });

@@ -7,7 +7,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { WebSocketServer, type WebSocket } from "ws";
 import { ChatService, type Connection, type ConnectionState } from "./chat-service.js";
 import { loadConfig, type Config } from "./config.js";
-import { PROTOCOL_VERSION, type ServerMessage } from "./protocol.js";
+import { MAX_RAW_MESSAGE_LENGTH, PROTOCOL_VERSION, type ServerMessage } from "./protocol.js";
 import { Store } from "./store.js";
 
 export const APP_NAME = "BAL-Chat";
@@ -86,6 +86,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   app.get("/api/config", async () => ({
     protocol: PROTOCOL_VERSION,
     maxMessageLength: config.messageMaxLength,
+    maxRawMessageLength: MAX_RAW_MESSAGE_LENGTH,
     reconnectGraceMs: config.reconnectGraceMs,
     retentionHours: config.retentionHours
   }));
@@ -200,8 +201,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   }, 30_000);
   heartbeat.unref?.();
 
-  app.addHook("onClose", async () => {
-    if (heartbeat) clearInterval(heartbeat);
+  // preClose runs before Fastify waits for open connections. Upgraded
+  // WebSockets are not tracked by the HTTP server, so they must be ended here
+  // or app.close() would wait on them forever.
+  app.addHook("preClose", async () => {
+    if (heartbeat) {
+      clearInterval(heartbeat);
+      heartbeat = undefined;
+    }
     app.server.off("upgrade", upgradeHandler);
     for (const ws of wss.clients) {
       try {
@@ -210,7 +217,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
         // Already closed.
       }
     }
+    wss.close();
     service.shutdown();
+  });
+
+  app.addHook("onClose", async () => {
     app.server.closeAllConnections?.();
     store.close();
   });

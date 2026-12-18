@@ -187,12 +187,12 @@ describe("safety and moderation", () => {
   });
 
   it("stores a report, ends the chat, and stops the two people from meeting again", async () => {
-    const { a, b, aReady, bReady } = await matchPair(server, clients);
+    const { a, b, aReady, bReady, aMatched } = await matchPair(server, clients);
 
     b.send({ type: "send", clientMsgId: "report-message", text: "Something rude" });
     await a.next("message");
 
-    a.send({ type: "report", category: "harassment", note: "  They were rude  " });
+    a.send({ type: "report", chatId: aMatched.chatId, category: "harassment", note: "  They were rude  " });
     const left = await a.next("left");
     expect(left.reason).toBe("reported");
 
@@ -220,17 +220,17 @@ describe("safety and moderation", () => {
   });
 
   it("rejects a report with an unknown category", async () => {
-    const { a } = await matchPair(server, clients);
+    const { a, aMatched } = await matchPair(server, clients);
 
-    a.send({ type: "report", category: "dance", note: "" });
+    a.send({ type: "report", chatId: aMatched.chatId, category: "dance", note: "" });
     const error = await a.next("error");
     expect(error.code).toBe("bad_message");
   });
 
   it("ends the chat on block, keeps the pair apart, and still matches each with someone new", async () => {
-    const { a, b, aReady, bReady } = await matchPair(server, clients);
+    const { a, b, aReady, bReady, aMatched } = await matchPair(server, clients);
 
-    a.send({ type: "block" });
+    a.send({ type: "block", chatId: aMatched.chatId });
     const left = await a.next("left");
     expect(left.reason).toBe("blocked");
     const partnerLeft = await b.next("partner_left");
@@ -265,10 +265,104 @@ describe("safety and moderation", () => {
   it("rejects block and report when the sender is not in a chat", async () => {
     const { client } = await connectClient(server, clients);
 
-    client.send({ type: "block" });
+    client.send({ type: "block", chatId: "no-chat" });
     expect((await client.next("error")).code).toBe("not_in_chat");
 
-    client.send({ type: "report", category: "spam", note: "" });
+    client.send({ type: "report", chatId: "no-chat", category: "spam", note: "" });
     expect((await client.next("error")).code).toBe("not_in_chat");
+  });
+
+  it("lets the remaining person report after the partner leaves", async () => {
+    const { a, b, aReady, bReady, aMatched } = await matchPair(server, clients);
+
+    b.send({ type: "leave" });
+    await b.next("left");
+    await a.next("partner_left");
+
+    a.send({ type: "report", chatId: aMatched.chatId, category: "harassment", note: "left right after" });
+    const left = await a.next("left");
+    expect(left.reason).toBe("reported");
+
+    const reports = server.store.db
+      .prepare("SELECT chat_id, reported_session, note FROM reports")
+      .all() as Array<Record<string, string>>;
+    expect(reports).toEqual([
+      { chat_id: aMatched.chatId, reported_session: bReady.sessionId, note: "left right after" }
+    ]);
+    expect(server.store.isBlockedEither(aReady.sessionId, bReady.sessionId)).toBe(true);
+  });
+
+  it("lets the remaining person block after the partner leaves", async () => {
+    const { a, b, aReady, bReady, aMatched } = await matchPair(server, clients);
+
+    b.send({ type: "leave" });
+    await b.next("left");
+    await a.next("partner_left");
+
+    a.send({ type: "block", chatId: aMatched.chatId });
+    const left = await a.next("left");
+    expect(left.reason).toBe("blocked");
+    expect(server.store.isBlockedEither(aReady.sessionId, bReady.sessionId)).toBe(true);
+  });
+
+  it("rejects a report aimed at an older chat after matching someone new", async () => {
+    const { a, b, aMatched } = await matchPair(server, clients);
+
+    b.send({ type: "leave" });
+    await b.next("left");
+    await a.next("partner_left");
+
+    const other = await connectClient(server, clients);
+    a.send({ type: "find" });
+    await a.next("searching");
+    other.client.send({ type: "find" });
+    const [aNext, otherMatched] = await Promise.all([a.next("matched"), other.client.next("matched")]);
+    expect(aNext.chatId).toBe(otherMatched.chatId);
+
+    a.send({ type: "report", chatId: aMatched.chatId, category: "spam", note: "wrong chat" });
+    const error = await a.next("error");
+    expect(error.code).toBe("stale_chat");
+    await other.client.expectNo("partner_left", 100);
+
+    const reports = server.store.db
+      .prepare("SELECT COUNT(*) AS count FROM reports WHERE note = ?")
+      .get("wrong chat") as { count: number };
+    expect(reports.count).toBe(0);
+  });
+
+  it("does not add another strike when a blocked message is retried with the same id", async () => {
+    const { a } = await matchPair(server, clients);
+
+    a.send({ type: "send", clientMsgId: "abuse-retry-1", text: "you are stupid" });
+    const first = await a.next("error", (message) => message.clientMsgId === "abuse-retry-1");
+    expect(first.code).toBe("blocked_content");
+    expect(first.message).toContain("Warning 1 of 3");
+
+    a.send({ type: "send", clientMsgId: "abuse-retry-1", text: "you are stupid" });
+    const second = await a.next("error", (message) => message.clientMsgId === "abuse-retry-1");
+    expect(second.code).toBe("blocked_content");
+    expect(second.message).toBe(first.message);
+
+    const strikes = server.store.db
+      .prepare("SELECT COUNT(*) AS count FROM strikes")
+      .get() as { count: number };
+    expect(strikes.count).toBe(1);
+  });
+
+  it("acknowledges an accepted retry even after the seat is paused", async () => {
+    const { a } = await matchPair(server, clients);
+
+    a.send({ type: "send", clientMsgId: "clean-retry-1", text: "Nice to meet you" });
+    const ack = await a.next("ack");
+    expect(ack.duplicate).toBe(false);
+
+    a.send({ type: "send", clientMsgId: "severe-retry-1", text: "kill yourself" });
+    await a.next("error", (message) => message.clientMsgId === "severe-retry-1");
+    await a.next("banned");
+
+    a.send({ type: "send", clientMsgId: "clean-retry-1", text: "Nice to meet you" });
+    const retried = await a.next("ack");
+    expect(retried.duplicate).toBe(true);
+    expect(retried.messageId).toBe(ack.messageId);
   });
 });

@@ -36,8 +36,15 @@ interface SessionState {
   chatId: string | null;
   inQueue: boolean;
   graceTimer: ReturnType<typeof setTimeout> | null;
+  idleTimer: ReturnType<typeof setTimeout> | null;
   rateWindow: number[];
   ban: { id: string; until: number; reason: string } | null;
+  lastChat: {
+    chatId: string;
+    partnerId: string;
+    endedAt: number;
+    acted: "blocked" | "reported" | null;
+  } | null;
 }
 
 interface ChatState {
@@ -54,6 +61,7 @@ const APPEAL_MAX_LENGTH = 500;
 const HOUR_MS = 60 * 60 * 1000;
 const BAN_STEPS_MS = [30 * 60 * 1000, 24 * HOUR_MS, 7 * 24 * HOUR_MS];
 const BAN_LOOKBACK_MS = 30 * 24 * HOUR_MS;
+const SAFETY_WINDOW_MS = 5 * 60 * 1000;
 
 function otherMember(chat: ChatState, sessionId: string): string {
   return chat.a === sessionId ? chat.b : chat.a;
@@ -122,7 +130,7 @@ export class ChatService {
         this.handleLeave(session);
         break;
       case "block":
-        this.handleBlock(session);
+        this.handleBlock(session, message);
         break;
       case "report":
         this.handleReport(session, message);
@@ -175,6 +183,7 @@ export class ChatService {
       }
     }
 
+    this.scheduleIdleEviction(session);
     this.broadcastOnline();
   }
 
@@ -186,12 +195,22 @@ export class ChatService {
     return count;
   }
 
+  /** Sessions with a live socket. Retention cleanup must never delete these rows. */
+  getConnectedSessionIds(): string[] {
+    const ids: string[] = [];
+    for (const session of this.sessions.values()) {
+      if (session.conn) ids.push(session.id);
+    }
+    return ids;
+  }
+
   shutdown(): void {
     if (this.closed) return;
     this.closed = true;
 
     for (const session of this.sessions.values()) {
       this.clearGraceTimer(session);
+      this.clearIdleTimer(session);
       session.conn = null;
       session.chatId = null;
       session.inQueue = false;
@@ -232,6 +251,7 @@ export class ChatService {
     }
 
     this.clearGraceTimer(session);
+    this.clearIdleTimer(session);
 
     // A new socket always starts outside the search queue.
     if (session.inQueue) {
@@ -372,6 +392,10 @@ export class ChatService {
       this.chats.set(chat.id, chat);
       a.chatId = chat.id;
       b.chatId = chat.id;
+      a.lastChat = null;
+      b.lastChat = null;
+      this.clearIdleTimer(a);
+      this.clearIdleTimer(b);
 
       this.send(a, { type: "matched", chatId: chat.id, role: "a", partner: PARTNER });
       this.send(b, { type: "matched", chatId: chat.id, role: "b", partner: PARTNER });
@@ -379,17 +403,7 @@ export class ChatService {
   }
 
   private handleSend(session: SessionState, message: Extract<ClientMessage, { type: "send" }>): void {
-    if (this.isBanned(session)) {
-      this.sendErrorToSession(
-        session,
-        "banned",
-        "Your seat is paused. You can send an appeal from the idle screen.",
-        message.clientMsgId
-      );
-      return;
-    }
-
-    // Retries are checked before chat state and rate limits, so a lost ack can always be recovered.
+    // Retries are checked before the ban, chat state, and rate limits, so a lost ack can always be recovered.
     const existing = this.store.findMessageByClientId(session.id, message.clientMsgId);
     if (existing) {
       const chat = this.chats.get(existing.chatId);
@@ -405,6 +419,23 @@ export class ChatService {
         duplicate: true,
         delivered
       });
+      return;
+    }
+
+    // A retry of a blocked message replays the same reply without adding another strike.
+    const blocked = this.store.findBlockedMessage(session.id, message.clientMsgId);
+    if (blocked) {
+      this.sendErrorToSession(session, "blocked_content", blocked.message, message.clientMsgId);
+      return;
+    }
+
+    if (this.isBanned(session)) {
+      this.sendErrorToSession(
+        session,
+        "banned",
+        "Your seat is paused. You can send an appeal from the idle screen.",
+        message.clientMsgId
+      );
       return;
     }
 
@@ -491,11 +522,11 @@ export class ChatService {
     const now = Date.now();
 
     if (hit.tier === 1) {
-      this.sendErrorToSession(
+      this.rejectContent(
         session,
-        "blocked_content",
+        clientMsgId,
         "For everyone's safety, phone numbers, email addresses, links, and social handles stay out of chat. Your message was not sent.",
-        clientMsgId
+        now
       );
       return true;
     }
@@ -506,11 +537,11 @@ export class ChatService {
 
     if (hit.tier === 3 || strikes >= settings.strikeLimit) {
       const until = this.banSession(session, hit.category, now);
-      this.sendErrorToSession(
+      this.rejectContent(
         session,
-        "blocked_content",
+        clientMsgId,
         `That message broke a safety rule and was not sent. Your seat is paused until ${new Date(until).toISOString()}.`,
-        clientMsgId
+        now
       );
       this.send(session, {
         type: "banned",
@@ -521,13 +552,18 @@ export class ChatService {
       return true;
     }
 
-    this.sendErrorToSession(
+    this.rejectContent(
       session,
-      "blocked_content",
+      clientMsgId,
       `That message breaks our kindness rule and was not sent. Warning ${strikes} of ${settings.strikeLimit}. Repeated breaks can pause your seat.`,
-      clientMsgId
+      now
     );
     return true;
+  }
+
+  private rejectContent(session: SessionState, clientMsgId: string, message: string, now: number): void {
+    this.store.insertBlockedMessage(session.id, clientMsgId, message, now);
+    this.sendErrorToSession(session, "blocked_content", message, clientMsgId);
   }
 
   private moderationSettings(): ModerationSettings {
@@ -588,38 +624,103 @@ export class ChatService {
     this.endChat(chat, "left", session.id);
   }
 
-  private handleBlock(session: SessionState): void {
-    const chat = session.chatId ? this.chats.get(session.chatId) : undefined;
-    if (!chat) {
-      this.sendErrorToSession(session, "not_in_chat", "You are not in a chat.");
+  private handleBlock(session: SessionState, message: Extract<ClientMessage, { type: "block" }>): void {
+    const target = this.resolveSafetyTarget(session, message.chatId);
+    if (!target) return;
+
+    if (target.acted) {
+      this.send(session, { type: "left", reason: target.acted });
       return;
     }
 
-    const partnerId = otherMember(chat, session.id);
-    this.store.addBlock(session.id, partnerId);
-    this.endChat(chat, "left", session.id, "blocked");
+    this.store.addBlock(session.id, target.partnerId);
+    if (target.chat) {
+      this.endChat(target.chat, "left", session.id, "blocked");
+      return;
+    }
+    if (session.lastChat && session.lastChat.chatId === target.chatId) {
+      session.lastChat.acted = "blocked";
+    }
+    this.send(session, { type: "left", reason: "blocked" });
   }
 
   private handleReport(
     session: SessionState,
     message: Extract<ClientMessage, { type: "report" }>
   ): void {
-    const chat = session.chatId ? this.chats.get(session.chatId) : undefined;
-    if (!chat) {
-      this.sendErrorToSession(session, "not_in_chat", "You are not in a chat.");
+    const target = this.resolveSafetyTarget(session, message.chatId);
+    if (!target) return;
+
+    if (target.acted) {
+      this.send(session, { type: "left", reason: target.acted });
       return;
     }
 
-    const partnerId = otherMember(chat, session.id);
-    this.store.addReport({
-      chatId: chat.id,
-      reporterSession: session.id,
-      reportedSession: partnerId,
-      category: message.category,
-      note: message.note.replace(/\r\n/g, "\n").trim()
-    });
-    this.store.addBlock(session.id, partnerId);
-    this.endChat(chat, "left", session.id, "reported");
+    this.store.addReportWithBlock(
+      {
+        chatId: target.chatId,
+        reporterSession: session.id,
+        reportedSession: target.partnerId,
+        category: message.category,
+        note: message.note.replace(/\r\n/g, "\n").trim()
+      },
+      session.id,
+      target.partnerId
+    );
+    if (target.chat) {
+      this.endChat(target.chat, "left", session.id, "reported");
+      return;
+    }
+    if (session.lastChat && session.lastChat.chatId === target.chatId) {
+      session.lastChat.acted = "reported";
+    }
+    this.send(session, { type: "left", reason: "reported" });
+  }
+
+  /**
+   * Find the chat a report or block refers to. The client sends the chat id it
+   * is showing, so an old dialog can never act on a newer chat. A chat that
+   * just ended stays available for a short safety window.
+   */
+  private resolveSafetyTarget(
+    session: SessionState,
+    chatId: string
+  ): {
+    chatId: string;
+    partnerId: string;
+    chat: ChatState | undefined;
+    acted: "blocked" | "reported" | null;
+  } | null {
+    const active = session.chatId ? this.chats.get(session.chatId) : undefined;
+    if (active) {
+      if (active.id === chatId) {
+        return {
+          chatId: active.id,
+          partnerId: otherMember(active, session.id),
+          chat: active,
+          acted: null
+        };
+      }
+      this.sendErrorToSession(session, "stale_chat", "That chat has already ended.");
+      return null;
+    }
+
+    const last = session.lastChat;
+    if (last) {
+      if (last.chatId !== chatId) {
+        this.sendErrorToSession(session, "stale_chat", "That chat is no longer open.");
+        return null;
+      }
+      if (Date.now() - last.endedAt > SAFETY_WINDOW_MS) {
+        session.lastChat = null;
+        this.sendErrorToSession(session, "stale_chat", "That chat ended too long ago to report or block from it.");
+        return null;
+      }
+      return { chatId: last.chatId, partnerId: last.partnerId, chat: undefined, acted: last.acted };
+    }
+
+    this.sendErrorToSession(session, "not_in_chat", "You are not in a chat.");
+    return null;
   }
 
   private handleAppeal(session: SessionState, text: string): void {
@@ -660,12 +761,28 @@ export class ChatService {
   ): void {
     if (!this.chats.delete(chat.id)) return;
     this.store.endChat(chat.id, reason);
+    const endedAt = Date.now();
 
     for (const id of [chat.a, chat.b]) {
       const session = this.sessions.get(id);
       if (!session) continue;
       this.clearGraceTimer(session);
       if (session.chatId === chat.id) session.chatId = null;
+      const acted: "blocked" | "reported" | null =
+        reason === "left" && actorId === id
+          ? leftReason === "blocked"
+            ? "blocked"
+            : leftReason === "reported"
+              ? "reported"
+              : null
+          : null;
+      session.lastChat = {
+        chatId: chat.id,
+        partnerId: otherMember(chat, id),
+        endedAt,
+        acted
+      };
+      this.scheduleIdleEviction(session);
     }
 
     if (reason === "left" && actorId) {
@@ -703,8 +820,10 @@ export class ChatService {
         chatId: null,
         inQueue: false,
         graceTimer: null,
+        idleTimer: null,
         rateWindow: [],
-        ban: null
+        ban: null,
+        lastChat: null
       };
       this.sessions.set(id, session);
     }
@@ -715,6 +834,42 @@ export class ChatService {
     if (session.graceTimer) {
       clearTimeout(session.graceTimer);
       session.graceTimer = null;
+    }
+  }
+
+  private idleSessionTtlMs(): number {
+    return Math.max(this.options.graceMs, this.options.rateLimitWindowMs);
+  }
+
+  /**
+   * Drop in-memory state for a disconnected session once neither the reconnect
+   * grace window nor the rate-limit window needs it. Ban state lives in SQLite
+   * and is reloaded on the next hello, so eviction loses nothing durable.
+   */
+  private scheduleIdleEviction(session: SessionState): void {
+    this.clearIdleTimer(session);
+    if (session.conn || session.inQueue || session.graceTimer) return;
+    if (session.chatId !== null && this.chats.has(session.chatId)) return;
+    session.idleTimer = setTimeout(() => {
+      session.idleTimer = null;
+      this.evictIdleSession(session.id);
+    }, this.idleSessionTtlMs());
+    session.idleTimer.unref?.();
+  }
+
+  private evictIdleSession(sessionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    if (session.conn || session.inQueue || session.graceTimer) return;
+    if (session.chatId !== null && this.chats.has(session.chatId)) return;
+    this.clearIdleTimer(session);
+    this.sessions.delete(sessionId);
+  }
+
+  private clearIdleTimer(session: SessionState): void {
+    if (session.idleTimer) {
+      clearTimeout(session.idleTimer);
+      session.idleTimer = null;
     }
   }
 

@@ -132,6 +132,14 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS blocked_messages (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  client_msg_id TEXT NOT NULL,
+  message TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (session_id, client_msg_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_chats_a ON chats(a_session, ended_at);
 CREATE INDEX IF NOT EXISTS idx_chats_b ON chats(b_session, ended_at);
 CREATE INDEX IF NOT EXISTS idx_chats_ended ON chats(ended_at);
@@ -143,6 +151,7 @@ CREATE INDEX IF NOT EXISTS idx_reports_created ON reports(created_at);
 `;
 
 const REPORT_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
+const BAN_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
 
 function hashToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
@@ -398,6 +407,26 @@ export class Store {
     return appeal;
   }
 
+  /**
+   * Remember a moderation rejection per (session, clientMsgId) so a retried
+   * blocked message replays the same reply instead of adding another strike.
+   */
+  insertBlockedMessage(sessionId: string, clientMsgId: string, message: string, now = Date.now()): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO blocked_messages (session_id, client_msg_id, message, created_at)
+         VALUES (?, ?, ?, ?)`
+      )
+      .run(sessionId, clientMsgId, message, now);
+  }
+
+  findBlockedMessage(sessionId: string, clientMsgId: string): { message: string } | undefined {
+    const row = this.db
+      .prepare("SELECT message FROM blocked_messages WHERE session_id = ? AND client_msg_id = ?")
+      .get(sessionId, clientMsgId) as { message: string } | undefined;
+    return row ? { message: row.message } : undefined;
+  }
+
   addBlock(blockerSession: string, blockedSession: string, now = Date.now()): void {
     if (blockerSession === blockedSession) return;
     this.db
@@ -439,6 +468,24 @@ export class Store {
     return record;
   }
 
+  /**
+   * Store the report and the block in one transaction, so a report can never
+   * exist without the no-rematch rule that goes with it.
+   */
+  addReportWithBlock(
+    report: Omit<ReportRecord, "id" | "createdAt">,
+    blockerSession: string,
+    blockedSession: string,
+    now = Date.now()
+  ): ReportRecord {
+    const run = this.db.transaction(() => {
+      const record = this.addReport(report, now);
+      this.addBlock(blockerSession, blockedSession, now);
+      return record;
+    });
+    return run();
+  }
+
   getSettings(): Record<string, string> {
     const rows = this.db.prepare("SELECT key, value FROM settings").all() as Array<{
       key: string;
@@ -456,20 +503,30 @@ export class Store {
       .run(key, value);
   }
 
-  /** Delete ended chats older than the cutoff, then stale sessions and their safety rows. Returns chats removed. */
-  cleanup(cutoff: number): number {
+  /**
+   * Delete ended chats older than the cutoff, then stale sessions and their safety rows.
+   * Reports and pause history use their own retention windows (30 days), and sessions
+   * with a live connection are never deleted. Returns chats removed.
+   */
+  cleanup(cutoff: number, liveSessionIds: readonly string[] = []): number {
+    const now = Date.now();
     const run = this.db.transaction(() => {
       const removed = this.db.prepare("DELETE FROM chats WHERE ended_at IS NOT NULL AND ended_at < ?").run(cutoff);
-      this.db.prepare("DELETE FROM bans WHERE expires_at < ?").run(cutoff);
-      this.db.prepare("DELETE FROM reports WHERE created_at < ?").run(Math.max(cutoff, Date.now() - REPORT_KEEP_MS));
+      // Pause history backs the 30-day escalation window, so keep expired pauses for that long.
+      this.db.prepare("DELETE FROM bans WHERE expires_at < ?").run(now - BAN_KEEP_MS);
+      this.db.prepare("DELETE FROM reports WHERE created_at < ?").run(now - REPORT_KEEP_MS);
+
+      const live = [...new Set(liveSessionIds)];
+      const liveClause = live.length > 0 ? `AND id NOT IN (${live.map(() => "?").join(", ")})` : "";
       this.db
         .prepare(
           `DELETE FROM sessions
            WHERE last_seen_at < ?
              AND id NOT IN (SELECT a_session FROM chats UNION SELECT b_session FROM chats)
-             AND id NOT IN (SELECT session_id FROM bans)`
+             AND id NOT IN (SELECT session_id FROM bans)
+             ${liveClause}`
         )
-        .run(cutoff);
+        .run(cutoff, ...live);
       return removed.changes;
     });
 

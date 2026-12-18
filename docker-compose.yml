@@ -1,0 +1,26 @@
+services:
+  bal-chat:
+    build: .
+    image: bal-chat:local
+    ports:
+      - "${BAL_CHAT_BIND:-127.0.0.1}:${BAL_CHAT_PORT:-3000}:3000"
+    environment:
+      HOST: 0.0.0.0
+      PORT: "3000"
+      DB_PATH: /app/data/bal-chat.db
+      PUBLIC_DIR: /app/web/dist
+      RECONNECT_GRACE_MS: "30000"
+      MESSAGE_MAX_LENGTH: "500"
+      RETENTION_HOURS: "24"
+      RATE_LIMIT_WINDOW_MS: "10000"
+      RATE_LIMIT_MAX: "20"
+      MODERATION_ENABLED: "true"
+      STRIKE_LIMIT: "3"
+      STRIKE_WINDOW_HOURS: "24"
+      LOG_LEVEL: info
+    volumes:
+      - bal-chat-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  bal-chat-data:

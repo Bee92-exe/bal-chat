@@ -396,12 +396,18 @@ const MAX_CHALLENGE_LENGTH = 128;
 const ZERO_PREFIXES = ["", "0", "00", "000", "0000", "00000", "000000"];
 
 // Find a nonce so the final digest starts with the needed hex zeros.
-async function solveChallenge(challenge: string, difficulty: number): Promise<string> {
+// Returns null when shouldStop asks to give up (the socket closed or was replaced).
+async function solveChallenge(
+  challenge: string,
+  difficulty: number,
+  shouldStop: () => boolean
+): Promise<string | null> {
   const level = Number.isInteger(difficulty)
     ? Math.max(0, Math.min(MAX_BOT_CHECK_DIFFICULTY, difficulty))
     : 0;
   const prefix = ZERO_PREFIXES[level] ?? "";
   for (let nonce = 0; ; nonce += 1) {
+    if (shouldStop()) return null;
     if ((await powDigestHex(challenge, String(nonce))).startsWith(prefix)) return String(nonce);
   }
 }
@@ -416,7 +422,12 @@ async function answerChallenge(challenge: string, difficulty: number): Promise<v
   ) {
     return;
   }
-  const pow = await solveChallenge(challenge, difficulty);
+  const pow = await solveChallenge(
+    challenge,
+    difficulty,
+    () => ws !== socket || socket.readyState !== WebSocket.OPEN
+  );
+  if (pow === null) return;
   if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
   sendHello(socket, pow);
 }
@@ -820,10 +831,15 @@ function onError(message: Extract<ServerMessage, { type: "error" }>): void {
   if (message.code === "bad_code" || message.code === "friend_error") {
     if (message.code === "bad_code") {
       refs.backupStatus.textContent = message.message;
-    } else if (refs.friendsDialog.open) {
-      refs.friendsNote.textContent = message.message;
     } else {
-      showNotice(message.message);
+      // The request was rejected, so let the button be used again.
+      friendRequestPending = false;
+      renderComposer();
+      if (refs.friendsDialog.open) {
+        refs.friendsNote.textContent = message.message;
+      } else {
+        showNotice(message.message);
+      }
     }
     return;
   }
@@ -1619,10 +1635,12 @@ function persistCurrentChat(ended: boolean): void {
     ended,
     messages
   };
-  const index = savedChats.findIndex((item) => item.chatId === state.chatId);
-  if (index >= 0) savedChats[index] = entry;
-  else savedChats.unshift(entry);
-  savedChats = savedChats.slice(0, SAVED_CHAT_LIMIT);
+  // Read the latest archive before writing, so another tab's saved chats are kept.
+  const latest = loadSavedChats();
+  const index = latest.findIndex((item) => item.chatId === state.chatId);
+  if (index >= 0) latest[index] = entry;
+  else latest.unshift(entry);
+  savedChats = latest.sort((left, right) => right.updatedAt - left.updatedAt).slice(0, SAVED_CHAT_LIMIT);
   writeStorage(SAVED_CHATS_KEY, JSON.stringify(savedChats));
   if (refs.settingsDialog.open) renderSavedChats();
 }
@@ -2004,6 +2022,12 @@ refs.messages.addEventListener("click", onMessagesClick);
 
 window.addEventListener("online", () => {
   if (!ws || ws.readyState === WebSocket.CLOSED) manualReconnect();
+});
+// Keep saved chats in step when another tab adds, changes, or clears them.
+window.addEventListener("storage", (event) => {
+  if (event.key !== null && event.key !== SAVED_CHATS_KEY) return;
+  savedChats = loadSavedChats();
+  if (refs.settingsDialog.open) renderSavedChats();
 });
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) resetTitleOnFocus();

@@ -27,20 +27,24 @@ describe("per-IP limits", () => {
     const second = await connectClient(server, clients);
     expect(first.ready.sessionId).not.toBe(second.ready.sessionId);
 
-    const blocked = await new Promise<boolean>((resolve) => {
+    const blocked = await new Promise<"blocked" | "opened" | "timeout">((resolve) => {
       const ws = new WebSocket(server!.wsUrl);
-      const timer = setTimeout(() => resolve(false), 1500);
-      const done = (): void => {
+      const timer = setTimeout(() => resolve("timeout"), 1500);
+      ws.once("error", () => {
         clearTimeout(timer);
-        resolve(true);
-      };
-      ws.on("error", done);
-      ws.on("close", done);
-      ws.on("open", () => {
+        resolve("blocked");
+      });
+      ws.once("close", () => {
+        clearTimeout(timer);
+        resolve("blocked");
+      });
+      ws.once("open", () => {
+        clearTimeout(timer);
         ws.close();
+        resolve("opened");
       });
     });
-    expect(blocked).toBe(true);
+    expect(blocked).toBe("blocked");
 
     // Closing one socket frees a slot for the same address.
     await first.client.close();

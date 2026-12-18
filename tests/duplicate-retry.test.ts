@@ -103,4 +103,16 @@ describe("duplicate-message retry", () => {
 
     await resumedB.client.expectNo("message", 120);
   });
+
+  it("delivers a queued message before a pipelined leave ends the chat", async () => {
+    const { a, b } = await matchPair(server, clients);
+
+    a.send({ type: "send", clientMsgId: "pipe-leave-1", text: "before I go" });
+    a.send({ type: "leave" });
+
+    const received = await b.next("message", (m) => m.message.text === "before I go");
+    expect(received.message.from).toBe("them");
+    const left = await b.next("partner_left");
+    expect(left.reason).toBe("left");
+  });
 });

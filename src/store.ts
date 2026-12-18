@@ -14,6 +14,8 @@ export interface ChatRecord {
   id: string;
   aSession: string;
   bSession: string;
+  aSeat: string | null;
+  bSeat: string | null;
   createdAt: number;
   endedAt: number | null;
   endReason: string | null;
@@ -54,6 +56,7 @@ export interface SeatRecord {
 
 export interface SessionRecordWithSeat extends SessionRecord {
   seatId: string | null;
+  seatTokenHash: string | null;
 }
 
 export interface ReportRecord {
@@ -61,6 +64,8 @@ export interface ReportRecord {
   chatId: string;
   reporterSession: string;
   reportedSession: string;
+  reporterSeat?: string;
+  reportedSeat?: string;
   category: string;
   note: string;
   createdAt: number;
@@ -102,6 +107,7 @@ CREATE TABLE IF NOT EXISTS friendships (
 CREATE TABLE IF NOT EXISTS friend_invites (
   from_seat TEXT NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
   to_seat TEXT NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
+  from_session TEXT,
   created_at INTEGER NOT NULL,
   PRIMARY KEY (from_seat, to_seat)
 );
@@ -117,6 +123,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
   token_hash TEXT NOT NULL UNIQUE,
   seat_id TEXT REFERENCES seats(id),
+  seat_token_hash TEXT,
   created_at INTEGER NOT NULL,
   last_seen_at INTEGER NOT NULL
 );
@@ -125,6 +132,8 @@ CREATE TABLE IF NOT EXISTS chats (
   id TEXT PRIMARY KEY,
   a_session TEXT NOT NULL REFERENCES sessions(id),
   b_session TEXT NOT NULL REFERENCES sessions(id),
+  a_seat TEXT,
+  b_seat TEXT,
   created_at INTEGER NOT NULL,
   ended_at INTEGER,
   end_reason TEXT
@@ -237,7 +246,6 @@ CREATE INDEX IF NOT EXISTS idx_friend_requests_to ON friend_requests(to_seat);
 CREATE INDEX IF NOT EXISTS idx_friendships_b ON friendships(b_seat);
 CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at);
 CREATE INDEX IF NOT EXISTS idx_reports_reported ON reports(reported_session, created_at);
-CREATE INDEX IF NOT EXISTS idx_reports_reported_seat ON reports(reported_seat, created_at);
 `;
 
 const REPORT_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
@@ -287,36 +295,79 @@ export class Store {
     this.db.pragma("foreign_keys = ON");
     this.db.exec(SCHEMA);
 
-    // Databases made before Phase 3 have a sessions table without seat_id.
-    const columns = this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>;
-    if (!columns.some((column) => column.name === "seat_id")) {
-      this.db.exec("ALTER TABLE sessions ADD COLUMN seat_id TEXT REFERENCES seats(id)");
-    }
-    // Safety rows follow the seat now, so pauses and blocks carry across tabs.
-    for (const table of ["strikes", "bans"]) {
-      const tableColumns = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
-      if (!tableColumns.some((column) => column.name === "seat_id")) {
-        this.db.exec(`ALTER TABLE ${table} ADD COLUMN seat_id TEXT`);
+    // Migrations run in one transaction so identity mapping and safety history stay in step.
+    const migrate = this.db.transaction(() => {
+      const hasColumn = (columns: Array<{ name: string }>, name: string): boolean =>
+        columns.some((column) => column.name === name);
+
+      // Databases made before Phase 3 have a sessions table without seat_id.
+      const sessionColumns = this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>;
+      if (!hasColumn(sessionColumns, "seat_id")) {
+        this.db.exec("ALTER TABLE sessions ADD COLUMN seat_id TEXT REFERENCES seats(id)");
+      }
+      if (!hasColumn(sessionColumns, "seat_token_hash")) {
+        this.db.exec("ALTER TABLE sessions ADD COLUMN seat_token_hash TEXT");
+      }
+
+      // Give every session without a seat its own seat before safety rows are backfilled,
+      // so old strikes, pauses, and reports follow the session token when it reconnects.
+      const seatless = this.db
+        .prepare("SELECT id, created_at, last_seen_at FROM sessions WHERE seat_id IS NULL")
+        .all() as Array<{ id: string; created_at: number; last_seen_at: number }>;
+      for (const row of seatless) {
+        const seatId = randomUUID();
+        this.db
+          .prepare("INSERT INTO seats (id, created_at, last_seen_at) VALUES (?, ?, ?)")
+          .run(seatId, row.created_at, row.last_seen_at);
+        this.db.prepare("UPDATE sessions SET seat_id = ? WHERE id = ?").run(seatId, row.id);
+      }
+
+      // Safety rows follow the seat now, so pauses and blocks carry across tabs.
+      for (const table of ["strikes", "bans"]) {
+        const tableColumns = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+        if (!hasColumn(tableColumns, "seat_id")) {
+          this.db.exec(`ALTER TABLE ${table} ADD COLUMN seat_id TEXT`);
+        }
         this.db.exec(
           `UPDATE ${table} SET seat_id = (SELECT seat_id FROM sessions WHERE sessions.id = ${table}.session_id) WHERE seat_id IS NULL`
         );
       }
-    }
-    // Reports remember seats, so auto-pause counts different seats, not sessions.
-    const reportColumns = this.db.prepare("PRAGMA table_info(reports)").all() as Array<{ name: string }>;
-    if (!reportColumns.some((column) => column.name === "reporter_seat")) {
-      this.db.exec("ALTER TABLE reports ADD COLUMN reporter_seat TEXT");
-    }
-    if (!reportColumns.some((column) => column.name === "reported_seat")) {
-      this.db.exec("ALTER TABLE reports ADD COLUMN reported_seat TEXT");
-    }
-    this.db.exec(
-      `UPDATE reports SET
-         reporter_seat = COALESCE((SELECT seat_id FROM sessions WHERE sessions.id = reports.reporter_session), reporter_session),
-         reported_seat = COALESCE((SELECT seat_id FROM sessions WHERE sessions.id = reports.reported_session), reported_session)
-       WHERE reporter_seat IS NULL OR reported_seat IS NULL`
-    );
-    this.db.exec("CREATE INDEX IF NOT EXISTS idx_reports_reported_seat ON reports(reported_seat, created_at)");
+
+      // Reports remember seats, so auto-pause counts different seats, not sessions.
+      const reportColumns = this.db.prepare("PRAGMA table_info(reports)").all() as Array<{ name: string }>;
+      if (!hasColumn(reportColumns, "reporter_seat")) {
+        this.db.exec("ALTER TABLE reports ADD COLUMN reporter_seat TEXT");
+      }
+      if (!hasColumn(reportColumns, "reported_seat")) {
+        this.db.exec("ALTER TABLE reports ADD COLUMN reported_seat TEXT");
+      }
+      this.db.exec(
+        `UPDATE reports SET
+           reporter_seat = COALESCE((SELECT seat_id FROM sessions WHERE sessions.id = reports.reporter_session), reporter_session),
+           reported_seat = COALESCE((SELECT seat_id FROM sessions WHERE sessions.id = reports.reported_session), reported_session)
+         WHERE reporter_seat IS NULL OR reported_seat IS NULL`
+      );
+      // The index needs reported_seat, so create it after the column migration above.
+      this.db.exec("CREATE INDEX IF NOT EXISTS idx_reports_reported_seat ON reports(reported_seat, created_at)");
+
+      // Chats remember the seats that took part, so a later seat change does not rewrite history.
+      const chatColumns = this.db.prepare("PRAGMA table_info(chats)").all() as Array<{ name: string }>;
+      if (!hasColumn(chatColumns, "a_seat")) this.db.exec("ALTER TABLE chats ADD COLUMN a_seat TEXT");
+      if (!hasColumn(chatColumns, "b_seat")) this.db.exec("ALTER TABLE chats ADD COLUMN b_seat TEXT");
+      this.db.exec(
+        `UPDATE chats SET
+           a_seat = COALESCE(a_seat, (SELECT seat_id FROM sessions WHERE sessions.id = chats.a_session)),
+           b_seat = COALESCE(b_seat, (SELECT seat_id FROM sessions WHERE sessions.id = chats.b_session))
+         WHERE a_seat IS NULL OR b_seat IS NULL`
+      );
+
+      // Invites remember the tab that sent them, so acceptance resolves to that tab.
+      const inviteColumns = this.db.prepare("PRAGMA table_info(friend_invites)").all() as Array<{ name: string }>;
+      if (!hasColumn(inviteColumns, "from_session")) {
+        this.db.exec("ALTER TABLE friend_invites ADD COLUMN from_session TEXT");
+      }
+    });
+    migrate();
   }
 
   createSession(now = Date.now()): { session: SessionRecord; token: string } {
@@ -348,14 +399,22 @@ export class Store {
 
   getSession(sessionId: string): SessionRecordWithSeat | undefined {
     const row = this.db
-      .prepare("SELECT id, token_hash, seat_id, created_at, last_seen_at FROM sessions WHERE id = ?")
+      .prepare(
+        "SELECT id, token_hash, seat_id, seat_token_hash, created_at, last_seen_at FROM sessions WHERE id = ?"
+      )
       .get(sessionId) as Record<string, unknown> | undefined;
     if (!row) return undefined;
-    return { ...toSession(row), seatId: (row.seat_id as string | null) ?? null };
+    return {
+      ...toSession(row),
+      seatId: (row.seat_id as string | null) ?? null,
+      seatTokenHash: (row.seat_token_hash as string | null) ?? null
+    };
   }
 
-  setSessionSeat(sessionId: string, seatId: string): void {
-    this.db.prepare("UPDATE sessions SET seat_id = ? WHERE id = ?").run(seatId, sessionId);
+  setSessionSeat(sessionId: string, seatId: string, seatToken?: string): void {
+    this.db
+      .prepare("UPDATE sessions SET seat_id = ?, seat_token_hash = ? WHERE id = ?")
+      .run(seatId, seatToken ? hashToken(seatToken) : null, sessionId);
   }
 
   // --- Comfort: seats, backup codes, friends --------------------------------
@@ -402,12 +461,26 @@ export class Store {
     this.db.prepare("UPDATE seats SET last_seen_at = ? WHERE id = ?").run(now, seatId);
   }
 
-  /** Remove every seat token except the one this device keeps. */
+  /**
+   * Remove every seat token except the one this device keeps, and revoke the seat
+   * from sessions bound to the removed tokens. A revoked session that reconnects
+   * starts on a fresh seat instead of receiving a new token for the old one.
+   */
   revokeOtherSeatTokens(seatId: string, keepToken: string): number {
-    const result = this.db
-      .prepare("DELETE FROM seat_tokens WHERE seat_id = ? AND token_hash != ?")
-      .run(seatId, hashToken(keepToken));
-    return result.changes;
+    const keepHash = hashToken(keepToken);
+    const run = this.db.transaction(() => {
+      const result = this.db
+        .prepare("DELETE FROM seat_tokens WHERE seat_id = ? AND token_hash != ?")
+        .run(seatId, keepHash);
+      this.db
+        .prepare(
+          `UPDATE sessions SET seat_id = NULL, seat_token_hash = NULL
+           WHERE seat_id = ? AND (seat_token_hash IS NULL OR seat_token_hash != ?)`
+        )
+        .run(seatId, keepHash);
+      return result.changes;
+    });
+    return run();
   }
 
   setBackupCode(seatId: string, codeHash: string, now = Date.now()): void {
@@ -498,11 +571,21 @@ export class Store {
       .run(first, second);
   }
 
-  addFriendInvite(fromSeat: string, toSeat: string, now = Date.now()): void {
+  addFriendInvite(fromSeat: string, toSeat: string, fromSession: string | null = null, now = Date.now()): void {
     if (fromSeat === toSeat) return;
     this.db
-      .prepare("INSERT OR IGNORE INTO friend_invites (from_seat, to_seat, created_at) VALUES (?, ?, ?)")
-      .run(fromSeat, toSeat, now);
+      .prepare(
+        `INSERT INTO friend_invites (from_seat, to_seat, from_session, created_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(from_seat, to_seat) DO UPDATE SET from_session = excluded.from_session, created_at = excluded.created_at`
+      )
+      .run(fromSeat, toSeat, fromSession, now);
+  }
+
+  getFriendInvite(fromSeat: string, toSeat: string): { fromSession: string | null } | undefined {
+    const row = this.db
+      .prepare("SELECT from_session FROM friend_invites WHERE from_seat = ? AND to_seat = ?")
+      .get(fromSeat, toSeat) as { from_session: string | null } | undefined;
+    return row ? { fromSession: row.from_session ?? null } : undefined;
   }
 
   hasFriendInvite(fromSeat: string, toSeat: string): boolean {
@@ -572,13 +655,13 @@ export class Store {
     return rows.map((row) => row.friend_id);
   }
 
-  createChat(aSession: string, bSession: string, now = Date.now()): ChatRecord {
+  createChat(aSession: string, bSession: string, aSeat: string | null = null, bSeat: string | null = null, now = Date.now()): ChatRecord {
     const id = randomUUID();
     this.db
-      .prepare("INSERT INTO chats (id, a_session, b_session, created_at) VALUES (?, ?, ?, ?)")
-      .run(id, aSession, bSession, now);
+      .prepare("INSERT INTO chats (id, a_session, b_session, a_seat, b_seat, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(id, aSession, bSession, aSeat, bSeat, now);
 
-    return { id, aSession, bSession, createdAt: now, endedAt: null, endReason: null };
+    return { id, aSession, bSession, aSeat, bSeat, createdAt: now, endedAt: null, endReason: null };
   }
 
   endChat(chatId: string, reason: string, now = Date.now()): void {
@@ -810,10 +893,6 @@ export class Store {
     this.db
       .prepare("INSERT OR IGNORE INTO blocks (blocker_session, blocked_session, created_at) VALUES (?, ?, ?)")
       .run(blockerSession, blockedSession, now);
-
-    const blockerSeat = this.getSeatIdForSession(blockerSession);
-    const blockedSeat = this.getSeatIdForSession(blockedSession);
-    if (blockerSeat && blockedSeat) this.addSeatBlock(blockerSeat, blockedSeat, now);
   }
 
   addSeatBlock(blockerSeat: string, blockedSeat: string, now = Date.now()): void {
@@ -867,10 +946,12 @@ export class Store {
     now = Date.now()
   ): ReportRecord {
     const record: ReportRecord = { id: randomUUID(), ...report, createdAt: now };
+    // Prefer the seats captured by the caller (the chat's seats). Older callers
+    // that pass only session ids fall back to the session's current seat.
     const reporterSeat =
-      this.getSeatIdForSession(record.reporterSession) ?? record.reporterSession;
+      record.reporterSeat ?? this.getSeatIdForSession(record.reporterSession) ?? record.reporterSession;
     const reportedSeat =
-      this.getSeatIdForSession(record.reportedSession) ?? record.reportedSession;
+      record.reportedSeat ?? this.getSeatIdForSession(record.reportedSession) ?? record.reportedSession;
     this.db
       .prepare(
         `INSERT INTO reports (id, chat_id, reporter_session, reported_session, reporter_seat, reported_seat, category, note, created_at)
@@ -903,6 +984,9 @@ export class Store {
     const run = this.db.transaction(() => {
       const record = this.addReport(report, now);
       this.addBlock(blockerSession, blockedSession, now);
+      const blockerSeat = record.reporterSeat ?? this.getSeatIdForSession(blockerSession);
+      const blockedSeat = record.reportedSeat ?? this.getSeatIdForSession(blockedSession);
+      if (blockerSeat && blockedSeat) this.addSeatBlock(blockerSeat, blockedSeat, now);
       return record;
     });
     return run();
@@ -1086,10 +1170,14 @@ export class Store {
       .prepare(
         `SELECT 1 AS hit
          FROM chats
-         JOIN sessions sa ON sa.id = chats.a_session
-         JOIN sessions sb ON sb.id = chats.b_session
          WHERE chats.created_at >= ?
-           AND ((sa.seat_id = ? AND sb.seat_id = ?) OR (sa.seat_id = ? AND sb.seat_id = ?))
+           AND (
+             (COALESCE(chats.a_seat, (SELECT seat_id FROM sessions WHERE sessions.id = chats.a_session)) = ?
+              AND COALESCE(chats.b_seat, (SELECT seat_id FROM sessions WHERE sessions.id = chats.b_session)) = ?)
+             OR
+             (COALESCE(chats.a_seat, (SELECT seat_id FROM sessions WHERE sessions.id = chats.a_session)) = ?
+              AND COALESCE(chats.b_seat, (SELECT seat_id FROM sessions WHERE sessions.id = chats.b_session)) = ?)
+           )
          LIMIT 1`
       )
       .get(since, aSeat, bSeat, bSeat, aSeat) as { hit: number } | undefined;

@@ -20,7 +20,7 @@ This folder holds Phase 0 (foundations), Phase 1 (core random-chat MVP), Phase 2
 - **Operations (Phase 4).** The admin page can pause and resume matching, set the auto-pause rule, and set live speed controls for messages. Every admin action and every auto-pause goes to a structured audit log. Metrics count sessions, messages, blocked messages, reports, appeals, and pauses per day.
 - **Friends list.** During a chat, press **Add friend** to send a request. The other person accepts or declines in the Friends panel. The list shows who is online. A notice tells you when a new request arrives while the panel is closed. Remove a friend at any time; an **Undo** button stays for 8 seconds.
 - **Private chat with a friend.** Press **Invite** next to an online friend. They see the invite on their idle screen and can join or decline. Joining opens a normal chat between the two of you.
-- **Seat and backup code.** Each browser gets a seat in local storage. Friends and backup codes belong to the seat, so a new tab keeps them. A backup code (16 letters and digits in four groups) opens the same seat on another device. Only the newest code works. **Sign out other devices** removes every other seat token; this device keeps its seat.
+- **Seat and backup code.** Each browser gets a seat in local storage. Friends and backup codes belong to the seat, so a new tab keeps them. A backup code (16 letters and digits in four groups) opens the same seat on another device. Only the newest code works. **Sign out other devices** removes every other seat token and disconnects other devices; they start on a fresh seat, while this device keeps its seat.
 - **Local chat saving.** Turn on **Save chats on this device** in Settings. Sent and received messages of each chat are kept in this browser (last 20 chats) and can be read or cleared in Settings. Nothing is uploaded.
 - **Sound and theme settings.** Choose Light paper, Dusk, or match this device. Turn on a soft sound for new messages.
 - **Browser notifications.** Turn on notifications in Settings to get a browser notice for messages that arrive while the tab is in the background.
@@ -31,7 +31,7 @@ This folder holds Phase 0 (foundations), Phase 1 (core random-chat MVP), Phase 2
 - **Backup, restore, and load test.** `npm run backup` copies the SQLite file while the server runs. `npm run restore -- <file>` puts a checked backup back while the server is stopped. `npm run loadtest -- ws://127.0.0.1:3000/ws` creates `PAIRS` pairs one at a time, then sends `MESSAGES` from every pair at the same time and prints throughput and latency. Set `BOTH_SIDES=1` to send from both people in each pair. Set `PRESSURE=1` to send all `MESSAGES` at once per sender and print rate-limit errors and retry wait seconds; keep `MESSAGES` below 290 so the socket frame limit does not close the client first. Set `QUIET_WAIT_MS=41000` to wait, then send a second burst from the same seats and report both phases. Set `ADMIN_TOKEN` to add server metrics from `/api/admin/overview` before and after the wait. Raise the per-IP limits on the test server so one machine can act as many users.
 - **Traffic and reliability.** Adaptive token buckets limit each seat's messages and each IP's WebSocket upgrades. A burst that hits the limit adds heat, which halves its bucket for a while. Each socket also has a raw frame bucket. One IP can open only so many HTTP API requests per window. Matching takes the oldest waiting people first, never pairs two tabs of one seat, and skips a recent partner while another person waits. A reporter waits `REPORT_COOLDOWN_MS` before searching again. Messages wait in a bounded write queue and are saved in one SQLite transaction per batch, with a forced flush when the queue is full.
 - **Hardening basics.** Strict message parsing, frame size limit, per-seat message rate limit, per-IP connection cap, upgrade rate, and new-session limit, proof-of-work bot check, origin check on WebSocket upgrades, security headers, HTTP timeouts, WebSocket heartbeat, and graceful shutdown.
-- **Tests, CI, Docker.** 86 tests cover matching, protocol, reconnect, duplicate retries, safety rules, pauses, appeals, reports, blocks, friends, invites, backup codes, safety pages, admin tools, operations, per-IP limits, bot check, metrics, backup, a small load run, retention, the origin check, seat-based auto-pause, adaptive flood control, fair matching, report cooldown, the queue cap, and the write queue. GitHub Actions runs typecheck, tests, and build. A multi-stage Dockerfile and Compose file build one service.
+- **Tests, CI, Docker.** 91 tests cover matching, protocol, reconnect, duplicate retries, safety rules, pauses, appeals, reports, blocks, friends, invites, backup codes, safety pages, admin tools, operations, per-IP limits, bot check, metrics, backup, a small load run, retention, legacy database migration, the origin check, seat-based auto-pause, adaptive flood control, fair matching, report cooldown, the queue cap, and the write queue. GitHub Actions runs typecheck, tests, and build. A multi-stage Dockerfile and Compose file build one service.
 
 ## Not in this build
 
@@ -126,7 +126,7 @@ client frame
 - **Bot check (`src/bot-check.ts`, `src/pow.ts`).** A new session must find a nonce whose memory-mixed answer starts with `BOT_CHECK_DIFFICULTY` hex zeros. Wrong answers from one IP raise that IP's difficulty for five minutes. The browser and the server import the same mix.
 - **Fair matching (`src/chat-service.ts`).** Oldest-first queue, no self or same-seat pairs, block check, recent-partner skip with a fallback pass, scan caps, and a queue cap.
 - **Moderation (`src/moderation.ts`).** Text is normalized first, then checked by three tiers: contact and spam, abuse, and severe threats. Strikes, pauses, and blocks belong to the seat.
-- **Durable write queue (`src/chat-service.ts`).** Messages wait in a bounded array (`WRITE_QUEUE_LIMIT`). A full queue flushes at once; otherwise one `setImmediate` callback saves the whole batch in one SQLite transaction, then sends acks and deliveries. Shutdown flushes before sockets close. A failed batch returns `server_busy` so the sender can retry with the same `clientMsgId`.
+- **Durable write queue (`src/chat-service.ts`).** Messages wait in a bounded array (`WRITE_QUEUE_LIMIT`). A full queue flushes at once; otherwise one `setImmediate` callback saves the whole batch in one SQLite transaction, then sends acks and deliveries. On shutdown, `preClose` terminates the WebSockets first and then calls `service.shutdown()`, which still writes queued messages to SQLite; those messages get no acks or live delivery. A failed batch returns `server_busy` so the sender can retry with the same `clientMsgId`.
 - **Operations (`src/app.ts`, `src/admin-pages.ts`).** `/admin` and `/api/admin/*` need `ADMIN_TOKEN`. Admin changes to moderation, queue pause, auto-pause, and speed limits are stored in `settings` and read live. Every admin action and auto-pause writes an `audit_log` row. Daily counters live in `daily_metrics`.
 - **Background jobs (`src/server/main.ts`).** Retention cleanup runs at startup and once per hour. Paused seats get `banned` on the socket, and an admin lift sends `unbanned`.
 
@@ -155,7 +155,7 @@ Endpoint: `/ws`. Every frame is a JSON object with a `type`. A frame must be val
 | `friend_restore` | `seatId` | Undoes a recent removal between the two seats. |
 | `friend_invite` | `seatId` | Invites an online friend to a private chat. |
 | `friend_invite_respond` | `seatId`, `accept` | Accepts or declines an invite from that friend. Accepting starts a chat for both. |
-| `seat_logout_others` | — | Removes every other seat token for this seat. This device keeps its token. |
+| `seat_logout_others` | — | Removes every other seat token for this seat and disconnects other devices' sockets (close code `4003`). This device keeps its token; other devices reconnect on a fresh seat. |
 | `ping` | `t` | Liveness check. Server answers with `pong` and the same `t`. |
 
 ### Server to client
@@ -181,7 +181,7 @@ Endpoint: `/ws`. Every frame is a JSON object with a `type`. A frame must be val
 | `seat_restored` | `seatToken` | Reply to `backup_redeem`. Store the new seat token in local storage. |
 | `friends` | `friends[]`, `incoming[]`, `outgoing[]`, `invites[]` | The current friends, pending requests, and incoming chat invites for this seat, with online state. Sent after `ready`, on changes, and when a friend comes online or goes offline. |
 | `invite_answered` | `seatId`, `label`, `accepted` | A friend declined your chat invite. An accepted invite sends `matched` instead. |
-| `seat_logout_done` | — | Reply to `seat_logout_others`. Other devices lose the seat on their next connect. |
+| `seat_logout_done` | — | Reply to `seat_logout_others`. Other devices lose the seat and reconnect on a fresh seat. |
 | `unbanned` | — | An admin lifted this seat's pause. The page clears the pause panel. |
 | `error` | `code`, `message`, `clientMsgId?` | Request failed. `clientMsgId` is present for send errors. |
 | `pong` | `t` | Reply to `ping`. |
@@ -259,7 +259,7 @@ API routes (all need `Authorization: Bearer <ADMIN_TOKEN>`): `GET /api/admin/ove
 - A seat keeps friend links and requests. Its rows go when the seat has been idle past the retention window and no session points to it.
 - Settings, saved chats, and the seat token live in the browser's local storage. The server never receives saved chats.
 - Message rows live in the SQLite file until the chat ends and the retention window passes. Delete or protect `data/bal-chat.db` as private data.
-- Ended chats are removed on startup and once per hour after that. Active chats from a crash are marked ended at startup and then age out normally. Strikes and pauses belong to the seat and keep the seat alive until the retention window passes. Reports stay for 30 days, and expired pauses are kept for 30 days to back the pause escalation window. Cleanup never removes a session that still has a live socket.
+- Ended chats are removed on startup and once per hour after that. Active chats from a crash are marked ended at startup and then age out normally. Reports stay for 30 days, and expired pauses are kept for 30 days to back the pause escalation window. Strike rows do not expire, and cleanup keeps any session or seat referenced by a strike, so that seat's tokens, friends, and backup codes can stay past the retention window. Cleanup never removes a session that still has a live socket.
 - Messages are sent over the WebSocket in plain JSON. Put the app behind HTTPS (a reverse proxy with TLS) before you open it to the internet, so browsers use `wss://`.
 - Moderation is a first guard, not a full review team. Read reports and review appeals by hand on the admin page.
 
@@ -271,7 +271,7 @@ See [Safety and moderation](#safety-and-moderation). The plan for this phase is 
 
 ```bash
 npm run typecheck   # server, tests, and web type check
-npm test            # 86 integration tests against a real HTTP + WebSocket server and temp SQLite
+npm test            # 91 integration tests against a real HTTP + WebSocket server and temp SQLite
 npm run build       # compiles the server and builds the page into web/dist
 ```
 
@@ -292,6 +292,7 @@ The tests use real sockets and a temporary database. They do not mock the chat s
 | `tests/ops.test.ts` | Queue pause and resume, auto-pause after reports, live speed controls, audit log, settings validation |
 | `tests/hardening.test.ts` | Bot-check challenge and wrong answer, check off at difficulty 0, metrics, database backup, several chats at once |
 | `tests/reliability.test.ts` | Seat-based auto-pause, adaptive message bucket, shared seat bucket, report cooldown, same-seat refusal, write queue burst, queue cap, bot-check cost after wrong answers |
+| `tests/migrations.test.ts` | Opening a legacy database assigns seats before backfilling strikes, pauses, reports, and chat seats |
 
 ## Docker
 

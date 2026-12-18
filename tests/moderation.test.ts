@@ -435,4 +435,26 @@ describe("safety and moderation", () => {
     expect(retried.duplicate).toBe(true);
     expect(retried.messageId).toBe(ack.messageId);
   });
+
+  it("pauses every live tab on the seat and clears its queue spot", async () => {
+    server.store.setSetting("strike_limit", "1");
+    const { a, b, aReady } = await matchPair(server, clients);
+
+    const otherTab = await SocketClient.connect(server.wsUrl);
+    clients.push(otherTab);
+    await otherTab.hello(undefined, aReady.seatToken);
+    otherTab.send({ type: "find" });
+    await otherTab.next("searching");
+
+    a.send({ type: "send", clientMsgId: "all-tabs-1", text: "you are stupid" });
+    await a.next("error");
+    await a.next("banned");
+    const otherBanned = await otherTab.next("banned");
+    expect(otherBanned.until).toBeGreaterThan(Date.now());
+    await b.next("partner_left");
+
+    otherTab.send({ type: "find" });
+    const findError = await otherTab.next("error");
+    expect(findError.code).toBe("banned");
+  });
 });

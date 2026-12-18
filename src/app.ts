@@ -168,9 +168,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     const header = request.headers.authorization ?? "";
     const given = header.startsWith("Bearer ") ? header.slice(7) : "";
     const expected = config.adminToken;
-    const sameLength = given.length === expected.length;
+    const givenBuffer = Buffer.from(given, "utf8");
+    const expectedBuffer = Buffer.from(expected, "utf8");
     const ok =
-      sameLength && timingSafeEqual(Buffer.from(given, "utf8"), Buffer.from(expected, "utf8"));
+      givenBuffer.length === expectedBuffer.length && timingSafeEqual(givenBuffer, expectedBuffer);
     if (!ok) {
       reply.code(401).send({ error: "Unauthorized" });
       return false;
@@ -415,6 +416,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       released = true;
       releaseIp(ip);
     };
+    // handleUpgrade destroys the socket without calling the callback when the
+    // handshake is invalid (for example, no Sec-WebSocket-Key). Listening on the
+    // raw socket too makes sure a failed handshake gives its slot back.
+    socket.once("close", release);
 
     wss.handleUpgrade(request, socket, head, (ws) => {
       ws.once("close", release);

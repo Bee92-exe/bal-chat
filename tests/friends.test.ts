@@ -258,6 +258,17 @@ describe("Phase 3 comfort features", () => {
     const empty = await stranger.next("friends");
     expect(empty.friends).toEqual([]);
 
+    // The other device is disconnected at once and its tab session token no longer opens the seat.
+    const closed = await other.client.waitClose();
+    expect(closed.code).toBe(4003);
+    const back = await TestClient.connect(server.wsUrl);
+    clients.push(back);
+    const backReady = await back.hello(other.ready.token, restored.seatToken);
+    expect(backReady.seatToken).not.toBe(restored.seatToken);
+    expect(backReady.seatToken).not.toBe(aReady.seatToken);
+    const backFriends = await back.next("friends");
+    expect(backFriends.friends).toEqual([]);
+
     // The device that asked keeps its seat and friends.
     const kept = await TestClient.connect(server.wsUrl);
     clients.push(kept);
@@ -265,5 +276,44 @@ describe("Phase 3 comfort features", () => {
     const keptFriends = await kept.next("friends", (m) => m.friends.length === 1);
     expect(keptFriends.friends[0]?.seatId).toBe(bSeat);
     expect(aSeat).not.toBe(bSeat);
+  });
+
+  it("locks backup code tries after five wrong codes", async () => {
+    const first = await connectClient(server, clients);
+    first.client.send({ type: "backup_code_create" });
+    const code = (await first.client.next("backup_code")).code;
+
+    const guesser = await connectClient(server, clients);
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      guesser.client.send({ type: "backup_redeem", code: "AAAA-BBBB-CCCC-DDDD" });
+      const bad = await guesser.client.next("error", (m) => m.code === "bad_code");
+      expect(bad.message).toContain("not found");
+    }
+
+    // Even the real code is refused while the one-minute lock is active.
+    guesser.client.send({ type: "backup_redeem", code });
+    const locked = await guesser.client.next("error", (m) => m.code === "bad_code");
+    expect(locked.message).toContain("Too many tries");
+  });
+
+  it("refuses private chat invites between blocked seats", async () => {
+    const { a, b, aMatched, aSeat, bSeat } = await becomeFriends();
+
+    a.send({ type: "friend_invite", seatId: bSeat });
+    await b.next("friends", (m) => m.invites.length === 1);
+
+    // A block after the invite removes it and stops new invites between the pair.
+    a.send({ type: "block", chatId: aMatched.chatId });
+    await a.next("left", (m) => m.reason === "blocked");
+    await b.next("friends", (m) => m.invites.length === 0);
+
+    b.send({ type: "friend_invite_respond", seatId: aSeat, accept: true });
+    const stale = await b.next("error", (m) => m.code === "friend_error");
+    expect(stale.message).toContain("no longer open");
+
+    a.send({ type: "friend_invite", seatId: bSeat });
+    const blocked = await a.next("error", (m) => m.code === "friend_error");
+    expect(blocked.message).toContain("blocked");
+    await a.expectNo("matched", 100);
   });
 });

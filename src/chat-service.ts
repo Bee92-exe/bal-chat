@@ -67,6 +67,7 @@ interface SessionState {
   lastChat: {
     chatId: string;
     partnerId: string;
+    partnerSeatId: string | null;
     endedAt: number;
     acted: "blocked" | "reported" | null;
   } | null;
@@ -76,6 +77,9 @@ interface ChatState {
   id: string;
   a: string;
   b: string;
+  /** Seat ids captured when the chat starts, so later seat changes do not rewrite history. */
+  aSeat: string | null;
+  bSeat: string | null;
   present: Map<string, boolean>;
   away: Set<string>;
 }
@@ -128,6 +132,10 @@ function seatLabel(seatId: string): string {
 
 function otherMember(chat: ChatState, sessionId: string): string {
   return chat.a === sessionId ? chat.b : chat.a;
+}
+
+function seatForMember(chat: ChatState, sessionId: string): string | null {
+  return chat.a === sessionId ? chat.aSeat : chat.bSeat;
 }
 
 export class ChatService {
@@ -370,7 +378,10 @@ export class ChatService {
   private notePowFailure(ip: string, now: number): void {
     this.prunePowFailures(now);
     const entry = this.powFailures.get(ip);
-    const count = (entry?.count ?? 0) + 1;
+    // A failure after a quiet window starts a fresh count instead of restoring the old penalty.
+    const fresh = entry && now - entry.last <= POW_COST_WINDOW_MS ? entry : undefined;
+    if (entry && !fresh) this.powFailures.delete(ip);
+    const count = (fresh?.count ?? 0) + 1;
     this.powFailures.set(ip, { count, last: now });
     // One metric row per failure burst, not one per wrong answer.
     if (count === 1) this.store.incrementMetric("bot_check_failed", 1, now);
@@ -378,6 +389,14 @@ export class ChatService {
 
   private allowNewSessionFromIp(ip: string, now = Date.now()): boolean {
     const windowStart = now - this.options.perIpSessionWindowMs;
+    // Evict expired windows for every IP, not only the one making this request.
+    if (this.ipSessionWindows.size > 500) {
+      for (const [key, times] of this.ipSessionWindows) {
+        const live = times.filter((at) => at > windowStart);
+        if (live.length === 0) this.ipSessionWindows.delete(key);
+        else this.ipSessionWindows.set(key, live);
+      }
+    }
     const recent = (this.ipSessionWindows.get(ip) ?? []).filter((at) => at > windowStart);
     if (recent.length >= this.options.perIpSessionLimit) {
       this.ipSessionWindows.set(ip, recent);
@@ -462,8 +481,9 @@ export class ChatService {
     if (session.seatId !== seat.id) {
       // The client restored a seat from a backup code, or its browser storage was cleared.
       session.seatId = seat.id;
+      session.lastChat = null;
     }
-    this.store.setSessionSeat(session.id, seat.id);
+    this.store.setSessionSeat(session.id, seat.id, seatTokenOut);
 
     // A second socket for the same session takes over. The old socket can no longer act.
     if (session.conn && session.conn.id !== state.conn.id) {
@@ -495,6 +515,11 @@ export class ChatService {
     if (session.chatId) {
       activeChat = this.chats.get(session.chatId);
       if (!activeChat) session.chatId = null;
+    }
+    // A paused seat cannot stay in a chat, even if the pause started while it was offline.
+    if (session.ban && activeChat) {
+      this.endChat(activeChat, "left", session.id, "you_left", false);
+      activeChat = undefined;
     }
 
     this.send(session, {
@@ -639,17 +664,18 @@ export class ChatService {
       const scan = Math.min(this.queue.length, MAX_MATCH_SCAN);
 
       // Pass 0 skips recent partners. Pass 1 allows them so the queue never stalls.
-      let checks = 0;
+      // Each pass gets its own pair-check budget, and same-seat pairs cost nothing.
       for (let pass = 0; pass < 2 && !pair; pass += 1) {
+        let checks = 0;
         for (let i = 0; i < scan && !pair; i += 1) {
           const aId = this.queue[i]!;
           const aSeat = seatOf(aId);
           for (let j = i + 1; j < this.queue.length; j += 1) {
-            if (checks >= MAX_PAIR_CHECKS) break;
-            checks += 1;
             const bId = this.queue[j]!;
             const bSeat = seatOf(bId);
             if (!aSeat || !bSeat || aSeat === bSeat) continue;
+            if (checks >= MAX_PAIR_CHECKS) break;
+            checks += 1;
             if (this.store.isBlockedEither(aId, bId)) continue;
             if (
               pass === 0 &&
@@ -702,11 +728,13 @@ export class ChatService {
     }
 
     const now = Date.now();
-    const record = this.store.createChat(a.id, b.id, now);
+    const record = this.store.createChat(a.id, b.id, a.seatId, b.seatId, now);
     const chat: ChatState = {
       id: record.id,
       a: a.id,
       b: b.id,
+      aSeat: record.aSeat,
+      bSeat: record.bSeat,
       present: new Map([
         [a.id, true],
         [b.id, true]
@@ -872,7 +900,7 @@ export class ChatService {
       return;
     }
 
-    this.store.incrementMetric("write_batches");
+    this.incrementMetricSafely("write_batches");
     let fresh = 0;
     for (let i = 0; i < batch.length; i += 1) {
       const entry = batch[i]!;
@@ -913,7 +941,16 @@ export class ChatService {
         });
       }
     }
-    if (fresh > 0) this.store.incrementMetric("messages", fresh);
+    if (fresh > 0) this.incrementMetricSafely("messages", fresh);
+  }
+
+  /** Metrics must never break message delivery after a committed batch. */
+  private incrementMetricSafely(name: string, amount = 1, now = Date.now()): void {
+    try {
+      this.store.incrementMetric(name, amount, now);
+    } catch {
+      // Counters are best effort; the chat itself already committed.
+    }
   }
 
   /** Returns true when the message was blocked (and reports the reason to the sender). */
@@ -941,19 +978,18 @@ export class ChatService {
     const strikes = this.store.countStrikesSince(session.seatId, since);
 
     if (hit.tier === 3 || strikes >= settings.strikeLimit) {
-      const until = this.banSession(session, hit.category, now);
+      const ban = this.createSeatBan(session, hit.category, now);
       this.rejectContent(
         session,
         clientMsgId,
-        `That message broke a safety rule and was not sent. Your seat is paused until ${new Date(until).toISOString()}.`,
+        `That message broke a safety rule and was not sent. Your seat is paused until ${new Date(ban.expiresAt).toISOString()}.`,
         now
       );
-      this.send(session, {
-        type: "banned",
-        until,
-        reason: hit.category,
-        message: "Your seat is paused after breaking a safety rule. You can send an appeal from the idle screen."
-      });
+      this.pauseSeat(
+        session.seatId,
+        ban,
+        "Your seat is paused after breaking a safety rule. You can send an appeal from the idle screen."
+      );
       return true;
     }
 
@@ -1018,30 +1054,63 @@ export class ChatService {
     };
   }
 
-  private banSession(session: SessionState, reason: string, now: number): number {
+  private createSeatBan(
+    session: SessionState,
+    reason: string,
+    now: number
+  ): { id: string; sessionId: string; reason: string; createdAt: number; expiresAt: number } {
     const priorBans = this.store.countBansSince(session.seatId, now - BAN_LOOKBACK_MS);
     const duration = BAN_STEPS_MS[Math.min(priorBans, BAN_STEPS_MS.length - 1)]!;
-    const expiresAt = now + duration;
-    const ban = this.store.createBan(session.id, session.seatId, reason, expiresAt, now);
-    session.ban = { id: ban.id, until: ban.expiresAt, reason: ban.reason };
+    const ban = this.store.createBan(session.id, session.seatId, reason, now + duration, now);
     this.store.incrementMetric("bans", 1, now);
+    return ban;
+  }
 
-    const chat = session.chatId ? this.chats.get(session.chatId) : undefined;
-    if (chat) this.endChat(chat, "left", session.id, "you_left", false);
+  /**
+   * Apply a pause to every live tab of a seat: cache the ban, leave the queue,
+   * end any active chat, and tell each connected tab it is paused.
+   */
+  private pauseSeat(
+    seatId: string,
+    ban: { id: string; expiresAt: number; reason: string },
+    message: string,
+    announceOnly?: SessionState
+  ): void {
+    this.flushWrites();
+    for (const session of this.sessions.values()) {
+      if (session.seatId !== seatId) continue;
+      session.ban = { id: ban.id, until: ban.expiresAt, reason: ban.reason };
+      if (session.inQueue) {
+        session.inQueue = false;
+        this.removeFromQueue(session.id);
+      }
+      const chat = session.chatId ? this.chats.get(session.chatId) : undefined;
+      if (chat) this.endChat(chat, "left", session.id, "you_left", false);
+      if (session.conn && (!announceOnly || session === announceOnly)) {
+        this.send(session, { type: "banned", until: ban.expiresAt, reason: ban.reason, message });
+      }
+    }
+  }
 
-    return expiresAt;
+  private banSession(session: SessionState, reason: string, now: number): number {
+    const ban = this.createSeatBan(session, reason, now);
+    this.pauseSeat(
+      session.seatId,
+      ban,
+      "Your seat is paused after breaking a safety rule. You can send an appeal from the idle screen."
+    );
+    return ban.expiresAt;
   }
 
   private isBanned(session: SessionState, now = Date.now()): boolean {
-    if (!session.ban) return false;
-    // An admin can lift a pause early. Re-check SQLite so the live socket sees it.
-    if (!this.store.getActiveBan(session.seatId, now)) {
+    // Read the stored pause on every check, so every tab and an admin lift are seen at once.
+    const active = this.store.getActiveBan(session.seatId, now);
+    if (!active) {
       session.ban = null;
       return false;
     }
-    if (session.ban.until > now) return true;
-    session.ban = null;
-    return false;
+    session.ban = { id: active.id, until: active.expiresAt, reason: active.reason };
+    return true;
   }
 
   /** Tell paused sockets on a seat when an admin lifts their pause. */
@@ -1084,9 +1153,14 @@ export class ChatService {
     } else {
       const priorBans = this.store.countBansSince(partnerSeatId, now - BAN_LOOKBACK_MS);
       const duration = BAN_STEPS_MS[Math.min(priorBans, BAN_STEPS_MS.length - 1)]!;
-      until = now + duration;
-      this.store.createBan(partnerSessionId, partnerSeatId, "auto_reports", until, now);
+      const ban = this.store.createBan(partnerSessionId, partnerSeatId, "auto_reports", now + duration, now);
       this.store.incrementMetric("bans", 1, now);
+      until = ban.expiresAt;
+      this.pauseSeat(
+        partnerSeatId,
+        ban,
+        "This seat is paused after several reports. You can send an appeal from the idle screen."
+      );
     }
     this.store.addAudit("system", "auto_pause", {
       seatId: partnerSeatId,
@@ -1094,14 +1168,6 @@ export class ChatService {
       windowHours,
       until
     });
-    if (target) {
-      this.send(target, {
-        type: "banned",
-        until,
-        reason: "auto_reports",
-        message: "This seat is paused after several reports. You can send an appeal from the idle screen."
-      });
-    }
   }
 
   private handleLeave(session: SessionState): void {
@@ -1111,6 +1177,8 @@ export class ChatService {
       return;
     }
 
+    // A message queued just before leave must be written and delivered while the chat is still open.
+    this.flushWrites();
     this.endChat(chat, "left", session.id);
   }
 
@@ -1123,8 +1191,12 @@ export class ChatService {
       return;
     }
 
+    this.flushWrites();
     this.store.addSeatBlock(session.seatId, target.partnerSeatId);
     this.store.addBlock(session.id, target.partnerId);
+    this.store.deleteFriendInvitesBetween(session.seatId, target.partnerSeatId);
+    this.sendFriendsToSeat(session.seatId);
+    this.sendFriendsToSeat(target.partnerSeatId);
     if (target.chat) {
       this.endChat(target.chat, "left", session.id, "blocked");
       return;
@@ -1147,11 +1219,15 @@ export class ChatService {
       return;
     }
 
+    // A message queued just before report must be written and delivered while the chat is still open.
+    this.flushWrites();
     this.store.addReportWithBlock(
       {
         chatId: target.chatId,
         reporterSession: session.id,
         reportedSession: target.partnerId,
+        reporterSeat: session.seatId,
+        reportedSeat: target.partnerSeatId,
         category: message.category,
         note: message.note.replace(/\r\n/g, "\n").trim()
       },
@@ -1159,6 +1235,9 @@ export class ChatService {
       target.partnerId
     );
     this.store.incrementMetric("reports");
+    this.store.deleteFriendInvitesBetween(session.seatId, target.partnerSeatId);
+    this.sendFriendsToSeat(session.seatId);
+    this.sendFriendsToSeat(target.partnerSeatId);
     if (this.options.reportCooldownMs > 0) {
       if (this.reportCooldowns.size >= COOLDOWN_MAP_LIMIT) {
         const now = Date.now();
@@ -1202,7 +1281,7 @@ export class ChatService {
     if (active) {
       if (active.id === chatId) {
         const partnerId = otherMember(active, session.id);
-        const partnerSeatId = partnerSeatIdFor(partnerId);
+        const partnerSeatId = seatForMember(active, partnerId) ?? partnerSeatIdFor(partnerId);
         if (!partnerSeatId) {
           this.sendErrorToSession(session, "friend_error", "That person is no longer available.");
           return null;
@@ -1230,7 +1309,7 @@ export class ChatService {
         this.sendErrorToSession(session, "stale_chat", "That chat ended too long ago to report or block from it.");
         return null;
       }
-      const partnerSeatId = partnerSeatIdFor(last.partnerId);
+      const partnerSeatId = last.partnerSeatId ?? partnerSeatIdFor(last.partnerId);
       if (!partnerSeatId) {
         this.sendErrorToSession(session, "friend_error", "That person is no longer available.");
         return null;
@@ -1258,13 +1337,14 @@ export class ChatService {
 
   private handleBackupRedeem(session: SessionState, input: string): void {
     const now = Date.now();
+    // Only clear the failure count when a lock was set and has now expired.
+    if (session.codeFailureResetAt > 0 && now >= session.codeFailureResetAt) {
+      session.codeFailures = 0;
+      session.codeFailureResetAt = 0;
+    }
     if (session.codeFailures >= CODE_FAILURE_LIMIT && now < session.codeFailureResetAt) {
       this.sendErrorToSession(session, "bad_code", "Too many tries. Wait a minute and try again.");
       return;
-    }
-    if (now >= session.codeFailureResetAt) {
-      session.codeFailures = 0;
-      session.codeFailureResetAt = 0;
     }
 
     const normalized = normalizeBackupCode(input);
@@ -1281,14 +1361,26 @@ export class ChatService {
     session.codeFailures = 0;
     session.codeFailureResetAt = 0;
     const oldSeatId = session.seatId;
-    session.seatId = seat.id;
-    this.store.setSessionSeat(session.id, seat.id);
-    this.store.touchSeat(seat.id);
     const seatToken = this.store.addSeatToken(seat.id);
+    session.seatId = seat.id;
     session.seatToken = seatToken;
+    if (oldSeatId !== seat.id) session.lastChat = null;
+    this.store.setSessionSeat(session.id, seat.id, seatToken);
+    this.store.touchSeat(seat.id);
 
     this.send(session, { type: "seat_restored", seatToken });
-    if (oldSeatId !== seat.id) this.notifyFriendsOfSeat(oldSeatId);
+    if (oldSeatId !== seat.id) {
+      this.notifyFriendsOfSeat(oldSeatId);
+      // A restored seat may already be paused. Apply that pause to this tab now.
+      if (this.isBanned(session) && session.ban) {
+        this.pauseSeat(
+          seat.id,
+          { id: session.ban.id, expiresAt: session.ban.until, reason: session.ban.reason },
+          "Your seat is paused after breaking a safety rule. You can send an appeal from the idle screen.",
+          session
+        );
+      }
+    }
     this.notifyFriendsOfSeat(seat.id);
   }
 
@@ -1386,6 +1478,10 @@ export class ChatService {
       this.sendErrorToSession(session, "friend_error", "You can only invite a friend.");
       return;
     }
+    if (this.store.isSeatBlockedEither(session.seatId, seatId)) {
+      this.sendErrorToSession(session, "friend_error", "You blocked or reported this person.");
+      return;
+    }
     if (this.isBanned(session)) {
       this.sendErrorToSession(session, "friend_error", "Your seat is paused.");
       return;
@@ -1403,12 +1499,14 @@ export class ChatService {
       return;
     }
 
-    this.store.addFriendInvite(session.seatId, seatId);
+    // Record the tab that sent the invite, so acceptance resolves to that tab.
+    this.store.addFriendInvite(session.seatId, seatId, session.id);
     this.sendFriendsToSeat(seatId);
   }
 
   private handleFriendInviteRespond(session: SessionState, fromSeatId: string, accept: boolean): void {
-    if (!this.store.hasFriendInvite(fromSeatId, session.seatId)) {
+    const invite = this.store.getFriendInvite(fromSeatId, session.seatId);
+    if (!invite) {
       this.sendErrorToSession(session, "friend_error", "That invite is no longer open.");
       return;
     }
@@ -1433,13 +1531,30 @@ export class ChatService {
       this.sendErrorToSession(session, "friend_error", "You are already in a chat.");
       return;
     }
+    if (this.store.isSeatBlockedEither(fromSeatId, session.seatId)) {
+      // A block or report landed after the invite was sent. Drop the stale invite.
+      this.store.deleteFriendInvite(fromSeatId, session.seatId);
+      this.sendErrorToSession(session, "friend_error", "You blocked or reported this person.");
+      this.sendFriendsToSeat(session.seatId);
+      this.sendFriendsToSeat(fromSeatId);
+      return;
+    }
 
-    const inviter = this.connectedSessionForSeat(fromSeatId);
-    if (!inviter || (inviter.chatId && this.chats.has(inviter.chatId)) || this.store.getActiveBan(fromSeatId)) {
+    const inviter = invite.fromSession
+      ? this.sessions.get(invite.fromSession)
+      : this.connectedSessionForSeat(fromSeatId);
+    if (
+      !inviter ||
+      inviter.seatId !== fromSeatId ||
+      !inviter.conn ||
+      (inviter.chatId && this.chats.has(inviter.chatId)) ||
+      this.isBanned(inviter)
+    ) {
       // The invite cannot be used now. Drop it so it does not stay on screen.
       this.store.deleteFriendInvite(fromSeatId, session.seatId);
       this.sendErrorToSession(session, "friend_error", "That friend is busy right now.");
       this.sendFriendsToSeat(session.seatId);
+      this.sendFriendsToSeat(fromSeatId);
       return;
     }
 
@@ -1450,6 +1565,14 @@ export class ChatService {
 
   private handleLogoutOtherDevices(session: SessionState): void {
     this.store.revokeOtherSeatTokens(session.seatId, session.seatToken);
+    // Live sockets on other devices lose the seat now. They reconnect on a fresh seat.
+    for (const other of this.sessions.values()) {
+      if (other.id === session.id || other.seatId !== session.seatId) continue;
+      if (other.seatToken === session.seatToken) continue; // another tab on this device
+      const otherState = other.conn ? this.connections.get(other.conn.id) : undefined;
+      if (otherState) otherState.closing = true;
+      other.conn?.close(4003, "seat_signed_out");
+    }
     this.send(session, { type: "seat_logout_done" });
   }
 
@@ -1558,6 +1681,7 @@ export class ChatService {
       session.lastChat = {
         chatId: chat.id,
         partnerId: otherMember(chat, id),
+        partnerSeatId: seatForMember(chat, otherMember(chat, id)),
         endedAt,
         acted
       };

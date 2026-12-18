@@ -1,8 +1,9 @@
 /**
  * Back up the SQLite database while the server is running.
  * Usage: npm run backup -- [target-file]
- * Source: DB_PATH from the environment, or ./data/bal-chat.db.
+ * Source: DB_PATH from the environment or .env, or ./data/bal-chat.db.
  */
+import "dotenv/config";
 import Database from "better-sqlite3";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";

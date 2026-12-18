@@ -1,11 +1,12 @@
 /**
  * Restore the SQLite database from a backup file. Stop the server first.
  * Usage: npm run restore -- <backup-file>
- * Target: DB_PATH from the environment, or ./data/bal-chat.db.
+ * Target: DB_PATH from the environment or .env, or ./data/bal-chat.db.
  */
+import "dotenv/config";
 import Database from "better-sqlite3";
-import { copyFileSync, existsSync, rmSync } from "node:fs";
-import { resolve } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 
 function main(): void {
   const sourceArg = process.argv[2];
@@ -34,11 +35,26 @@ function main(): void {
   }
 
   const target = resolve(process.env.DB_PATH?.trim() || "./data/bal-chat.db");
-  copyFileSync(source, target);
+  mkdirSync(dirname(target), { recursive: true });
+  // Stage the copy next to the target and swap it in only after the copy succeeds,
+  // so a failed copy never removes the database that is already on disk.
+  const staging = `${target}.restore-${process.pid}-${Date.now()}.tmp`;
+  try {
+    copyFileSync(source, staging);
+    renameSync(staging, target);
+  } catch (error) {
+    rmSync(staging, { force: true });
+    throw error;
+  }
   for (const suffix of ["-wal", "-shm"]) {
     if (existsSync(target + suffix)) rmSync(target + suffix, { force: true });
   }
   console.log(`Database restored from ${source} to ${target}`);
 }
 
-main();
+try {
+  main();
+} catch (error) {
+  console.error(error instanceof Error ? error.message : error);
+  process.exitCode = 1;
+}

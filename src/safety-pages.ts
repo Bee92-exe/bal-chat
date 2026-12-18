@@ -286,7 +286,7 @@ const privacyBody = `      <p class="kicker">Privacy</p>
           <li>Close the tab to drop the session. That ends any chat in it.</li>
           <li>Generate a new backup code to replace the old one.</li>
           <li>Remove friends, or restore a seat from a backup code on another device.</li>
-          <li>Clear saved chats and settings in the Settings panel.</li>
+          <li>Clear saved chats in the Settings panel.</li>
         </ul>
       </section>
 

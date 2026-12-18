@@ -27,6 +27,7 @@ const quietWaitMs = Number(process.env.QUIET_WAIT_MS ?? 0);
 const adminToken = process.env.ADMIN_TOKEN?.trim();
 const timeoutMs = Number(process.env.TIMEOUT_MS ?? 30_000);
 const runId = process.pid.toString(36);
+const MAX_BOT_CHECK_DIFFICULTY = 6;
 const sockets: WebSocket[] = [];
 
 class Inbox {
@@ -87,7 +88,7 @@ interface Client {
 }
 
 async function connect(): Promise<Client> {
-  const ws = new WebSocket(url);
+  const ws = new WebSocket(url, { handshakeTimeout: timeoutMs });
   sockets.push(ws);
   const inbox = new Inbox();
   ws.on("message", (data) => {
@@ -113,7 +114,19 @@ async function start(): Promise<Client> {
   client.ws.send(JSON.stringify(hello));
   const first = await client.inbox.waitAny(["ready", "challenge"], 1);
   if (first[0]?.type === "challenge") {
-    const pow = solveBotCheck(first[0].challenge as string, first[0].difficulty as number);
+    const challenge = first[0].challenge;
+    const difficulty = first[0].difficulty;
+    if (
+      typeof challenge !== "string" ||
+      challenge.length === 0 ||
+      challenge.length > 128 ||
+      !Number.isInteger(difficulty) ||
+      (difficulty as number) < 0 ||
+      (difficulty as number) > MAX_BOT_CHECK_DIFFICULTY
+    ) {
+      throw new Error("Server sent an invalid bot-check challenge.");
+    }
+    const pow = solveBotCheck(challenge, difficulty as number);
     client.ws.send(JSON.stringify({ ...hello, pow }));
     await client.inbox.waitFor("ready", 1);
   }
@@ -133,6 +146,17 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return (
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    host === "[::1]" ||
+    host.endsWith(".localhost")
+  );
+}
+
 async function readAdminMetrics(): Promise<Record<string, number> | null> {
   if (!adminToken) return null;
   let target = process.env.ADMIN_OVERVIEW_URL;
@@ -144,7 +168,17 @@ async function readAdminMetrics(): Promise<Record<string, number> | null> {
     parsed.hash = "";
     target = parsed.toString();
   }
-  const response = await fetch(target, { headers: { Authorization: `Bearer ${adminToken}` } });
+  const parsedTarget = new URL(target);
+  // Never send the admin token in clear text to a remote host.
+  if (parsedTarget.protocol !== "https:" && !isLoopbackHost(parsedTarget.hostname)) {
+    throw new Error(
+      "ADMIN_TOKEN is only sent over https:// to remote hosts. Use an https:// URL or a loopback address."
+    );
+  }
+  const response = await fetch(target, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+    signal: AbortSignal.timeout(timeoutMs)
+  });
   if (!response.ok) throw new Error(`Admin overview failed with status ${response.status}`);
   const data = (await response.json()) as { metrics?: { totals?: Record<string, number> } };
   return data.metrics?.totals ?? {};

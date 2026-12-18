@@ -32,8 +32,9 @@ memory, and SQLite keeps the data in one file that is easy to back up.
   queue is capped by `MAX_QUEUE_SIZE`; extra searchers get `server_busy`.
 - **Durable write queue**: messages wait in a bounded array (`WRITE_QUEUE_LIMIT`). A full queue
   flushes at once; otherwise one `setImmediate` callback writes the whole batch in one transaction,
-  then sends acks and deliveries. Shutdown flushes before sockets close. A failed batch returns
-  `server_busy` so the sender can retry with the same `clientMsgId`.
+  then sends acks and deliveries. On shutdown, `preClose` terminates the sockets first and then
+  `service.shutdown()` still writes queued messages to SQLite; those messages get no acks or live
+  delivery. A failed batch returns `server_busy` so the sender can retry with the same `clientMsgId`.
 - **Memory-mixed bot check** (`src/pow.ts`, `src/bot-check.ts`): a nonce must hash to a seed, expand
   the seed into a 256-word table with xorshift32, mix the table twice with data-dependent indexes,
   and fold it to a final hash with the needed leading zeros. A wrong answer adds IP cost: every two

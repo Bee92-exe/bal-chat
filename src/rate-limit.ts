@@ -73,6 +73,7 @@ export class AdaptiveLimiter {
   private readonly buckets = new Map<string, TokenBucket>();
   private readonly heat = new Map<string, { value: number; last: number }>();
   private readonly maxKeys: number;
+  private lastSweep = 0;
 
   constructor(maxKeys = 20_000) {
     this.maxKeys = maxKeys;
@@ -128,17 +129,22 @@ export class AdaptiveLimiter {
   private prune(now: number): void {
     if (this.buckets.size <= this.maxKeys) return;
     const staleAfter = 10 * 60 * 1000;
-    for (const [key, bucket] of this.buckets) {
-      if (bucket.idleFor(now) > staleAfter) {
-        this.buckets.delete(key);
-        this.heat.delete(key);
+    // Run the full stale-entry scan at most once a minute. Between scans the
+    // hard cap still holds by dropping the oldest key in constant time.
+    if (now - this.lastSweep >= 60_000) {
+      this.lastSweep = now;
+      for (const [key, bucket] of this.buckets) {
+        if (bucket.idleFor(now) > staleAfter) {
+          this.buckets.delete(key);
+          this.heat.delete(key);
+        }
       }
     }
-    // Hard cap: drop the oldest keys if many addresses stay active.
-    for (const key of this.buckets.keys()) {
-      if (this.buckets.size <= this.maxKeys) break;
-      this.buckets.delete(key);
-      this.heat.delete(key);
+    while (this.buckets.size > this.maxKeys) {
+      const oldest = this.buckets.keys().next();
+      if (oldest.done) break;
+      this.buckets.delete(oldest.value);
+      this.heat.delete(oldest.value);
     }
   }
 }

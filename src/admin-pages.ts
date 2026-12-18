@@ -168,7 +168,7 @@ export const ADMIN_HTML = `<!doctype html>
           </label>
           <label class="field">
             Speed window (seconds)
-            <input id="rateLimitWindowSec" type="number" min="1" max="600" />
+            <input id="rateLimitWindowSec" type="number" min="1" max="600" step="any" />
           </label>
           <button class="primary" id="saveSettingsBtn" type="button">Save settings</button>
         </div>
@@ -207,6 +207,7 @@ export const ADMIN_SCRIPT = `(function () {
   var reportsList = document.getElementById("reportsList");
   var metricsList = document.getElementById("metricsList");
   var auditList = document.getElementById("auditList");
+  var loadedSettings = null;
 
   try {
     var saved = sessionStorage.getItem(TOKEN_KEY);
@@ -369,7 +370,8 @@ export const ADMIN_SCRIPT = `(function () {
       document.getElementById("autoPauseReports").value = String(overview.settings.autoPauseReports);
       document.getElementById("autoPauseWindow").value = String(overview.settings.autoPauseWindowHours);
       document.getElementById("rateLimitMax").value = String(overview.settings.rateLimitMax);
-      document.getElementById("rateLimitWindowSec").value = String(Math.round(overview.settings.rateLimitWindowMs / 1000));
+      document.getElementById("rateLimitWindowSec").value = String(overview.settings.rateLimitWindowMs / 1000);
+      loadedSettings = overview.settings;
 
       renderAppeals(appeals.appeals);
       renderReports(reports.reports);
@@ -383,20 +385,30 @@ export const ADMIN_SCRIPT = `(function () {
   }
 
   async function saveSettings() {
+    var loaded = loadedSettings || {};
+    var body = {};
+    var modEnabled = document.getElementById("modEnabled").checked;
+    if (modEnabled !== Boolean(loaded.moderationEnabled)) body.moderation_enabled = modEnabled;
+    var strikeLimit = Number(document.getElementById("strikeLimit").value);
+    if (strikeLimit !== loaded.strikeLimit) body.strike_limit = strikeLimit;
+    var strikeWindow = Number(document.getElementById("strikeWindow").value);
+    if (strikeWindow !== loaded.strikeWindowHours) body.strike_window_hours = strikeWindow;
+    var queuePaused = document.getElementById("queuePaused").checked;
+    if (queuePaused !== Boolean(loaded.queuePaused)) body.queue_paused = queuePaused;
+    var autoPauseReports = Number(document.getElementById("autoPauseReports").value);
+    if (autoPauseReports !== loaded.autoPauseReports) body.auto_pause_reports = autoPauseReports;
+    var autoPauseWindow = Number(document.getElementById("autoPauseWindow").value);
+    if (autoPauseWindow !== loaded.autoPauseWindowHours) body.auto_pause_window_hours = autoPauseWindow;
+    var rateLimitMax = Number(document.getElementById("rateLimitMax").value);
+    if (rateLimitMax !== loaded.rateLimitMax) body.rate_limit_max = rateLimitMax;
+    var rateLimitWindowMs = Math.round(Number(document.getElementById("rateLimitWindowSec").value) * 1000);
+    if (rateLimitWindowMs !== loaded.rateLimitWindowMs) body.rate_limit_window_ms = rateLimitWindowMs;
+    if (Object.keys(body).length === 0) {
+      statusEl.textContent = "Nothing changed.";
+      return;
+    }
     try {
-      await api("/api/admin/settings", {
-        method: "POST",
-        body: {
-          moderation_enabled: document.getElementById("modEnabled").checked,
-          strike_limit: Number(document.getElementById("strikeLimit").value),
-          strike_window_hours: Number(document.getElementById("strikeWindow").value),
-          queue_paused: document.getElementById("queuePaused").checked,
-          auto_pause_reports: Number(document.getElementById("autoPauseReports").value),
-          auto_pause_window_hours: Number(document.getElementById("autoPauseWindow").value),
-          rate_limit_max: Number(document.getElementById("rateLimitMax").value),
-          rate_limit_window_ms: Math.round(Number(document.getElementById("rateLimitWindowSec").value) * 1000)
-        }
-      });
+      await api("/api/admin/settings", { method: "POST", body: body });
       await load();
       statusEl.textContent = "Settings saved. They apply to the next message.";
     } catch (error) {

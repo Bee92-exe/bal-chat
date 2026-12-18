@@ -104,7 +104,7 @@ export type ServerMessage =
   | { type: "banned"; until: number; reason: string; message: string }
   | { type: "appeal_received" }
   | { type: "backup_code"; code: string }
-  | { type: "seat_restored"; seatToken: string }
+  | { type: "seat_restored"; seatToken: string; bannedUntil?: number }
   | {
       type: "friends";
       friends: FriendView[];

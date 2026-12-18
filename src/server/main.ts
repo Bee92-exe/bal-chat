@@ -1,8 +1,25 @@
 import "dotenv/config";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { buildApp, APP_NAME, APP_VERSION } from "../app.js";
 import { loadConfig } from "../config.js";
 
 const config = loadConfig(process.env);
+const dbPath = resolve(config.dbPath);
+// The lock tells restore scripts that this process owns the database file.
+const lockFile = `${dbPath}.server.lock`;
+mkdirSync(dirname(dbPath), { recursive: true });
+writeFileSync(lockFile, String(process.pid));
+
+function releaseLock(): void {
+  try {
+    rmSync(lockFile, { force: true });
+  } catch {
+    // Best effort on exit.
+  }
+}
+process.on("exit", releaseLock);
+
 const built = await buildApp({ config, logger: { level: config.logLevel } });
 
 await built.app.listen({ host: config.host, port: config.port });
@@ -35,9 +52,11 @@ async function shutdown(signal: string): Promise<void> {
   built.app.log.info({ signal }, "Shutting down");
   try {
     await built.app.close();
+    releaseLock();
     process.exit(0);
   } catch (error) {
     built.app.log.error({ err: error }, "Shutdown failed");
+    releaseLock();
     process.exit(1);
   }
 }

@@ -185,6 +185,9 @@ async function readAdminMetrics(): Promise<Record<string, number> | null> {
 }
 
 async function main(): Promise<void> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new Error("TIMEOUT_MS must be a positive number of milliseconds.");
+  }
   if (!Number.isInteger(pairs) || pairs < 1) throw new Error("PAIRS must be a whole number of 1 or more.");
   if (!Number.isInteger(messages) || messages < 1) {
     throw new Error("MESSAGES must be a whole number of 1 or more.");

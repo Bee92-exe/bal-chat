@@ -147,15 +147,23 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   });
 
   // --- Admin page and API (Phase 4) -----------------------------------------
+  const adminPageAllowed = (reply: FastifyReply): boolean => {
+    if (config.adminToken) return true;
+    reply.code(404).send({ error: "Admin tools are off. Set ADMIN_TOKEN to turn them on." });
+    return false;
+  };
   app.get("/admin", async (_request, reply) => {
+    if (!adminPageAllowed(reply)) return reply;
     reply.type("text/html; charset=utf-8");
     return ADMIN_HTML;
   });
   app.get("/admin/admin.js", async (_request, reply) => {
+    if (!adminPageAllowed(reply)) return reply;
     reply.type("text/javascript; charset=utf-8");
     return ADMIN_SCRIPT;
   });
   app.get("/admin/style.css", async (_request, reply) => {
+    if (!adminPageAllowed(reply)) return reply;
     reply.type("text/css; charset=utf-8");
     return ADMIN_STYLES;
   });

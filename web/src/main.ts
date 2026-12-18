@@ -112,11 +112,13 @@ function readStorage(key: string): string | null {
   }
 }
 
-function writeStorage(key: string, value: string): void {
+function writeStorage(key: string, value: string): boolean {
   try {
     localStorage.setItem(key, value);
+    return true;
   } catch {
-    // Private mode can block storage. The feature stays in memory for this page load.
+    // Private mode or quota limits can block storage. The feature stays in memory for this page load.
+    return false;
   }
 }
 
@@ -279,6 +281,8 @@ const state: AppState = {
 };
 
 let savedChats: SavedChatEntry[] = loadSavedChats();
+// Chats whose storage write failed stay in memory until a later write succeeds.
+const unsavedChats = new Map<string, SavedChatEntry>();
 let friendRequestPending = false;
 let knownIncomingIds: Set<string> | null = null;
 let pendingUndo: PendingUndo | null = null;
@@ -632,8 +636,16 @@ function handleServerMessage(message: ServerMessage): void {
       refs.backupCode.textContent = "";
       refs.backupCode.hidden = true;
       refs.backupInput.value = "";
+      state.bannedUntil = typeof message.bannedUntil === "number" ? message.bannedUntil : null;
+      state.appealSent = false;
+      if (banExpiryTimer !== null) {
+        window.clearTimeout(banExpiryTimer);
+        banExpiryTimer = null;
+      }
+      if (state.bannedUntil !== null) scheduleBanExpiry(state.bannedUntil);
       refs.backupStatus.textContent = "Seat restored. Your friends are back.";
       showNotice("Seat restored. Your friends are back.");
+      renderAll(false);
       break;
     case "pong":
       break;
@@ -1637,11 +1649,17 @@ function persistCurrentChat(ended: boolean): void {
   };
   // Read the latest archive before writing, so another tab's saved chats are kept.
   const latest = loadSavedChats();
-  const index = latest.findIndex((item) => item.chatId === state.chatId);
-  if (index >= 0) latest[index] = entry;
-  else latest.unshift(entry);
-  savedChats = latest.sort((left, right) => right.updatedAt - left.updatedAt).slice(0, SAVED_CHAT_LIMIT);
-  writeStorage(SAVED_CHATS_KEY, JSON.stringify(savedChats));
+  const merged = new Map<string, SavedChatEntry>();
+  for (const item of latest) merged.set(item.chatId, item);
+  for (const [chatId, item] of unsavedChats) merged.set(chatId, item);
+  merged.set(entry.chatId, entry);
+  savedChats = [...merged.values()].sort((left, right) => right.updatedAt - left.updatedAt).slice(0, SAVED_CHAT_LIMIT);
+  if (writeStorage(SAVED_CHATS_KEY, JSON.stringify(savedChats))) {
+    unsavedChats.clear();
+  } else {
+    // Storage rejected the write. Keep this chat for the page until a later write succeeds.
+    unsavedChats.set(entry.chatId, entry);
+  }
   if (refs.settingsDialog.open) renderSavedChats();
 }
 
@@ -1931,6 +1949,7 @@ function onRedeemBackupCode(): void {
 
 function onClearSavedChats(): void {
   savedChats = [];
+  unsavedChats.clear();
   removeStorage(SAVED_CHATS_KEY);
   renderSavedChats();
 }
@@ -2026,7 +2045,10 @@ window.addEventListener("online", () => {
 // Keep saved chats in step when another tab adds, changes, or clears them.
 window.addEventListener("storage", (event) => {
   if (event.key !== null && event.key !== SAVED_CHATS_KEY) return;
-  savedChats = loadSavedChats();
+  const merged = new Map<string, SavedChatEntry>();
+  for (const item of loadSavedChats()) merged.set(item.chatId, item);
+  for (const [chatId, item] of unsavedChats) merged.set(chatId, item);
+  savedChats = [...merged.values()].sort((left, right) => right.updatedAt - left.updatedAt).slice(0, SAVED_CHAT_LIMIT);
   if (refs.settingsDialog.open) renderSavedChats();
 });
 document.addEventListener("visibilitychange", () => {

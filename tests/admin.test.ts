@@ -16,9 +16,10 @@ describe("admin tools", () => {
     const response = await fetch(`${server.url}/api/admin/overview`);
     expect(response.status).toBe(404);
 
-    const page = await fetch(`${server.url}/admin`);
-    expect(page.status).toBe(200);
-    expect(await page.text()).toContain("BAL-Chat Admin");
+    for (const path of ["/admin", "/admin/admin.js", "/admin/style.css"]) {
+      const page = await fetch(`${server.url}${path}`);
+      expect(page.status).toBe(404);
+    }
   });
 
   describe("with an admin token", () => {

@@ -50,6 +50,12 @@ CREATE TABLE friend_invites (
   created_at INTEGER NOT NULL,
   PRIMARY KEY (from_seat, to_seat)
 );
+CREATE TABLE blocks (
+  blocker_session TEXT NOT NULL,
+  blocked_session TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (blocker_session, blocked_session)
+);
 `;
 
 describe("legacy database migration", () => {
@@ -85,6 +91,9 @@ describe("legacy database migration", () => {
         "INSERT INTO reports (id, chat_id, reporter_session, reported_session, category, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
       )
       .run("r1", "c1", "s1", "s2", "spam", "note", now);
+    legacy
+      .prepare("INSERT INTO blocks (blocker_session, blocked_session, created_at) VALUES (?, ?, ?)")
+      .run("s1", "s2", now);
     legacy.close();
 
     const store = new Store(path);
@@ -100,6 +109,9 @@ describe("legacy database migration", () => {
       expect(store.getActiveBan(s1.seatId!, now)).toBeTruthy();
       expect(store.countReportsAgainstSeatSince(s2.seatId!, now - 1000)).toBe(1);
       expect(store.hasRecentChatBetweenSeats(s1.seatId!, s2.seatId!, now - 1000)).toBe(true);
+      expect(store.hasRecentChatBetweenSeats(s2.seatId!, s1.seatId!, now - 1000)).toBe(true);
+      // A block made before seats still blocks across tabs after the upgrade.
+      expect(store.isSeatBlockedEither(s1.seatId!, s2.seatId!)).toBe(true);
       const chat = store.db.prepare("SELECT a_seat, b_seat FROM chats WHERE id = 'c1'").get() as {
         a_seat: string;
         b_seat: string;

@@ -360,6 +360,25 @@ export class Store {
            b_seat = COALESCE(b_seat, (SELECT seat_id FROM sessions WHERE sessions.id = chats.b_session))
          WHERE a_seat IS NULL OR b_seat IS NULL`
       );
+      // Both seat orders are indexed so recent-partner lookups do not scan the chat table.
+      this.db.exec(
+        "CREATE INDEX IF NOT EXISTS idx_chats_seats_ab ON chats(a_seat, b_seat, created_at)"
+      );
+      this.db.exec(
+        "CREATE INDEX IF NOT EXISTS idx_chats_seats_ba ON chats(b_seat, a_seat, created_at)"
+      );
+
+      // Blocks made before seats keep blocking across tabs after the upgrade.
+      this.db.exec(
+        `INSERT OR IGNORE INTO seat_blocks (blocker_seat, blocked_seat, created_at)
+         SELECT blocker.seat_id, blocked.seat_id, blocks.created_at
+         FROM blocks
+         JOIN sessions blocker ON blocker.id = blocks.blocker_session
+         JOIN sessions blocked ON blocked.id = blocks.blocked_session
+         WHERE blocker.seat_id IS NOT NULL
+           AND blocked.seat_id IS NOT NULL
+           AND blocker.seat_id != blocked.seat_id`
+      );
 
       // Invites remember the tab that sent them, so acceptance resolves to that tab.
       const inviteColumns = this.db.prepare("PRAGMA table_info(friend_invites)").all() as Array<{ name: string }>;
@@ -1166,22 +1185,32 @@ export class Store {
 
   /** True when these two seats shared a chat since the given time. */
   hasRecentChatBetweenSeats(aSeat: string, bSeat: string, since: number): boolean {
-    const row = this.db
+    // Captured seats are indexed in both orders, so this stays cheap as history grows.
+    const direct = this.db
       .prepare(
         `SELECT 1 AS hit
          FROM chats
-         WHERE chats.created_at >= ?
-           AND (
-             (COALESCE(chats.a_seat, (SELECT seat_id FROM sessions WHERE sessions.id = chats.a_session)) = ?
-              AND COALESCE(chats.b_seat, (SELECT seat_id FROM sessions WHERE sessions.id = chats.b_session)) = ?)
-             OR
-             (COALESCE(chats.a_seat, (SELECT seat_id FROM sessions WHERE sessions.id = chats.a_session)) = ?
-              AND COALESCE(chats.b_seat, (SELECT seat_id FROM sessions WHERE sessions.id = chats.b_session)) = ?)
-           )
+         WHERE created_at >= ?
+           AND ((a_seat = ? AND b_seat = ?) OR (a_seat = ? AND b_seat = ?))
          LIMIT 1`
       )
-      .get(since, aSeat, bSeat, bSeat, aSeat) as { hit: number } | undefined;
-    return Boolean(row);
+      .get(since, aSeat, bSeat, bSeat, aSeat);
+    if (direct !== undefined) return true;
+
+    // Older rows without a seat snapshot fall back to their session rows.
+    const legacy = this.db
+      .prepare(
+        `SELECT 1 AS hit
+         FROM chats
+         JOIN sessions sa ON sa.id = chats.a_session
+         JOIN sessions sb ON sb.id = chats.b_session
+         WHERE chats.created_at >= ?
+           AND (chats.a_seat IS NULL OR chats.b_seat IS NULL)
+           AND ((sa.seat_id = ? AND sb.seat_id = ?) OR (sa.seat_id = ? AND sb.seat_id = ?))
+         LIMIT 1`
+      )
+      .get(since, aSeat, bSeat, bSeat, aSeat);
+    return legacy !== undefined;
   }
 
   /**
@@ -1217,7 +1246,9 @@ export class Store {
            WHERE last_seen_at < ?
              AND id NOT IN (SELECT seat_id FROM sessions WHERE seat_id IS NOT NULL)
              AND id NOT IN (SELECT seat_id FROM bans WHERE seat_id IS NOT NULL)
-             AND id NOT IN (SELECT seat_id FROM strikes WHERE seat_id IS NOT NULL)`
+             AND id NOT IN (SELECT seat_id FROM strikes WHERE seat_id IS NOT NULL)
+             AND id NOT IN (SELECT a_seat FROM chats WHERE a_seat IS NOT NULL
+                            UNION SELECT b_seat FROM chats WHERE b_seat IS NOT NULL)`
         )
         .run(cutoff);
       return removed.changes;

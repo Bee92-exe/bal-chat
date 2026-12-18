@@ -61,8 +61,6 @@ interface SessionState {
   inQueue: boolean;
   graceTimer: ReturnType<typeof setTimeout> | null;
   idleTimer: ReturnType<typeof setTimeout> | null;
-  codeFailures: number;
-  codeFailureResetAt: number;
   ban: { id: string; until: number; reason: string } | null;
   lastChat: {
     chatId: string;
@@ -146,6 +144,9 @@ export class ChatService {
   private readonly messageLimiter = new AdaptiveLimiter();
   private readonly powFailures = new Map<string, { count: number; last: number }>();
   private readonly reportCooldowns = new Map<string, number>();
+  // Backup-code failure state lives outside SessionState so a short reconnect cannot clear a lock.
+  private readonly codeLocks = new Map<string, { failures: number; resetAt: number; last: number }>();
+  private lastIpWindowSweep = 0;
   private queue: string[] = [];
   private readonly pendingWrites: PendingWrite[] = [];
   private readonly pendingWriteKeys = new Map<string, PendingWrite>();
@@ -389,8 +390,9 @@ export class ChatService {
 
   private allowNewSessionFromIp(ip: string, now = Date.now()): boolean {
     const windowStart = now - this.options.perIpSessionWindowMs;
-    // Evict expired windows for every IP, not only the one making this request.
-    if (this.ipSessionWindows.size > 500) {
+    // Evict expired windows for other IPs at most once a minute, not on every attempt.
+    if (this.ipSessionWindows.size > 500 && now - this.lastIpWindowSweep >= 60_000) {
+      this.lastIpWindowSweep = now;
       for (const [key, times] of this.ipSessionWindows) {
         const live = times.filter((at) => at > windowStart);
         if (live.length === 0) this.ipSessionWindows.delete(key);
@@ -1062,7 +1064,7 @@ export class ChatService {
     const priorBans = this.store.countBansSince(session.seatId, now - BAN_LOOKBACK_MS);
     const duration = BAN_STEPS_MS[Math.min(priorBans, BAN_STEPS_MS.length - 1)]!;
     const ban = this.store.createBan(session.id, session.seatId, reason, now + duration, now);
-    this.store.incrementMetric("bans", 1, now);
+    this.incrementMetricSafely("bans", 1, now);
     return ban;
   }
 
@@ -1154,7 +1156,7 @@ export class ChatService {
       const priorBans = this.store.countBansSince(partnerSeatId, now - BAN_LOOKBACK_MS);
       const duration = BAN_STEPS_MS[Math.min(priorBans, BAN_STEPS_MS.length - 1)]!;
       const ban = this.store.createBan(partnerSessionId, partnerSeatId, "auto_reports", now + duration, now);
-      this.store.incrementMetric("bans", 1, now);
+      this.incrementMetricSafely("bans", 1, now);
       until = ban.expiresAt;
       this.pauseSeat(
         partnerSeatId,
@@ -1335,14 +1337,24 @@ export class ChatService {
     this.send(session, { type: "backup_code", code });
   }
 
+  private pruneCodeLocks(now: number): void {
+    if (this.codeLocks.size < 1000) return;
+    for (const [sessionId, entry] of this.codeLocks) {
+      if ((entry.resetAt > 0 && now >= entry.resetAt) || now - entry.last > CODE_FAILURE_WINDOW_MS * 2) {
+        this.codeLocks.delete(sessionId);
+      }
+    }
+  }
+
   private handleBackupRedeem(session: SessionState, input: string): void {
     const now = Date.now();
+    const lock = this.codeLocks.get(session.id) ?? { failures: 0, resetAt: 0, last: now };
     // Only clear the failure count when a lock was set and has now expired.
-    if (session.codeFailureResetAt > 0 && now >= session.codeFailureResetAt) {
-      session.codeFailures = 0;
-      session.codeFailureResetAt = 0;
+    if (lock.resetAt > 0 && now >= lock.resetAt) {
+      lock.failures = 0;
+      lock.resetAt = 0;
     }
-    if (session.codeFailures >= CODE_FAILURE_LIMIT && now < session.codeFailureResetAt) {
+    if (lock.failures >= CODE_FAILURE_LIMIT && now < lock.resetAt) {
       this.sendErrorToSession(session, "bad_code", "Too many tries. Wait a minute and try again.");
       return;
     }
@@ -1350,32 +1362,48 @@ export class ChatService {
     const normalized = normalizeBackupCode(input);
     const seat = normalized.length === 16 ? this.store.findSeatByBackupCodeHash(hashCode(normalized)) : undefined;
     if (!seat) {
-      session.codeFailures += 1;
-      if (session.codeFailures >= CODE_FAILURE_LIMIT) {
-        session.codeFailureResetAt = now + CODE_FAILURE_WINDOW_MS;
+      lock.failures += 1;
+      lock.last = now;
+      if (lock.failures >= CODE_FAILURE_LIMIT) {
+        lock.resetAt = now + CODE_FAILURE_WINDOW_MS;
       }
+      this.pruneCodeLocks(now);
+      this.codeLocks.set(session.id, lock);
       this.sendErrorToSession(session, "bad_code", "That backup code was not found. Check it and try again.");
       return;
     }
 
-    session.codeFailures = 0;
-    session.codeFailureResetAt = 0;
+    this.codeLocks.delete(session.id);
     const oldSeatId = session.seatId;
-    const seatToken = this.store.addSeatToken(seat.id);
+    const changedSeat = oldSeatId !== seat.id;
+    // Recovering the seat this tab is already on keeps its token, so other tabs
+    // on the same browser stay bound to the same credential.
+    let seatToken = session.seatToken;
+    if (changedSeat || !seatToken) {
+      seatToken = this.store.addSeatToken(seat.id);
+      session.seatToken = seatToken;
+    }
     session.seatId = seat.id;
-    session.seatToken = seatToken;
-    if (oldSeatId !== seat.id) session.lastChat = null;
+    if (changedSeat) session.lastChat = null;
     this.store.setSessionSeat(session.id, seat.id, seatToken);
     this.store.touchSeat(seat.id);
 
-    this.send(session, { type: "seat_restored", seatToken });
-    if (oldSeatId !== seat.id) {
+    const activeBan = this.store.getActiveBan(seat.id, now);
+    session.ban = activeBan
+      ? { id: activeBan.id, until: activeBan.expiresAt, reason: activeBan.reason }
+      : null;
+    this.send(session, {
+      type: "seat_restored",
+      seatToken,
+      ...(activeBan ? { bannedUntil: activeBan.expiresAt } : {})
+    });
+    if (changedSeat) {
       this.notifyFriendsOfSeat(oldSeatId);
       // A restored seat may already be paused. Apply that pause to this tab now.
-      if (this.isBanned(session) && session.ban) {
+      if (activeBan) {
         this.pauseSeat(
           seat.id,
-          { id: session.ban.id, expiresAt: session.ban.until, reason: session.ban.reason },
+          activeBan,
           "Your seat is paused after breaking a safety rule. You can send an appeal from the idle screen.",
           session
         );
@@ -1547,6 +1575,7 @@ export class ChatService {
       !inviter ||
       inviter.seatId !== fromSeatId ||
       !inviter.conn ||
+      this.connections.get(inviter.conn.id)?.closing ||
       (inviter.chatId && this.chats.has(inviter.chatId)) ||
       this.isBanned(inviter)
     ) {
@@ -1726,8 +1755,6 @@ export class ChatService {
         inQueue: false,
         graceTimer: null,
         idleTimer: null,
-        codeFailures: 0,
-        codeFailureResetAt: 0,
         ban: null,
         lastChat: null
       };

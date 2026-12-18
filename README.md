@@ -25,13 +25,13 @@ This folder holds Phase 0 (foundations), Phase 1 (core random-chat MVP), Phase 2
 - **Sound and theme settings.** Choose Light paper, Dusk, or match this device. Turn on a soft sound for new messages.
 - **Browser notifications.** Turn on notifications in Settings to get a browser notice for messages that arrive while the tab is in the background.
 - **Shareable safety pages.** `/safety` and `/safety/privacy` are plain HTML pages with one shared stylesheet and the same bundled fonts as the chat page. They work without JavaScript or an account and are linked from the page footer.
-- **Admin page.** `/admin` reads reports, appeals, live counts, 7-day metrics, and the audit log. It changes moderation, queue, auto-pause, and speed settings live. It needs the `ADMIN_TOKEN` environment variable. With no token set, the admin API stays off.
+- **Admin page.** `/admin` reads reports, appeals, live counts, 7-day metrics, and the audit log. It changes moderation, queue, auto-pause, and speed settings live. It needs the `ADMIN_TOKEN` environment variable. With no token set, `/admin` and the admin API return 404.
 - **Auto rule.** A seat is paused on its own after reports from `AUTO_PAUSE_REPORTS` different seats inside `AUTO_PAUSE_WINDOW_HOURS` (default 3 seats in 24 hours). Repeat reports from tabs on one seat count once. Set the count to 0 to turn the rule off. The admin page can change both values live.
 - **Bot check.** A new session must answer a memory-mixed proof-of-work challenge before the server creates it: find a nonce so the final answer starts with `BOT_CHECK_DIFFICULTY` hex zeros (default 2, 0 turns it off). Each try mixes a 1 KiB table from the seed hash before the final hash, so a wrong answer costs more than one hash. Wrong answers from one IP raise its difficulty for five minutes. The browser solves it in a few milliseconds and then sends `hello` again. A saved session token skips the challenge.
-- **Backup, restore, and load test.** `npm run backup` copies the SQLite file while the server runs. `npm run restore -- <file>` puts a checked backup back while the server is stopped. `npm run loadtest -- ws://127.0.0.1:3000/ws` creates `PAIRS` pairs one at a time, then sends `MESSAGES` from every pair at the same time and prints throughput and latency. Set `BOTH_SIDES=1` to send from both people in each pair. Set `PRESSURE=1` to send all `MESSAGES` at once per sender and print rate-limit errors and retry wait seconds; keep `MESSAGES` below 290 so the socket frame limit does not close the client first. Set `QUIET_WAIT_MS=41000` to wait, then send a second burst from the same seats and report both phases. Set `ADMIN_TOKEN` to add server metrics from `/api/admin/overview` before and after the wait. Raise the per-IP limits on the test server so one machine can act as many users.
+- **Backup, restore, and load test.** `npm run backup` copies the SQLite file while the server runs. `npm run restore -- <file>` puts a checked backup back while the server is stopped: it refuses while the server lock file (`<db>.server.lock`) is held, checkpoints the stopped database first, swaps the copy in through a staging file, and keeps the previous database as `<db>.before-restore`. `npm run loadtest -- ws://127.0.0.1:3000/ws` creates `PAIRS` pairs one at a time, then sends `MESSAGES` from every pair at the same time and prints throughput and latency. Set `BOTH_SIDES=1` to send from both people in each pair. Set `PRESSURE=1` to send all `MESSAGES` at once per sender and print rate-limit errors and retry wait seconds; keep `MESSAGES` below 290 so the socket frame limit does not close the client first. Set `QUIET_WAIT_MS=41000` to wait, then send a second burst from the same seats and report both phases. Set `ADMIN_TOKEN` to add server metrics from `/api/admin/overview` before and after the wait (only over HTTPS or to a loopback address). Raise the per-IP limits on the test server so one machine can act as many users.
 - **Traffic and reliability.** Adaptive token buckets limit each seat's messages and each IP's WebSocket upgrades. A burst that hits the limit adds heat, which halves its bucket for a while. Each socket also has a raw frame bucket. One IP can open only so many HTTP API requests per window. Matching takes the oldest waiting people first, never pairs two tabs of one seat, and skips a recent partner while another person waits. A reporter waits `REPORT_COOLDOWN_MS` before searching again. Messages wait in a bounded write queue and are saved in one SQLite transaction per batch, with a forced flush when the queue is full.
 - **Hardening basics.** Strict message parsing, frame size limit, per-seat message rate limit, per-IP connection cap, upgrade rate, and new-session limit, proof-of-work bot check, origin check on WebSocket upgrades, security headers, HTTP timeouts, WebSocket heartbeat, and graceful shutdown.
-- **Tests, CI, Docker.** 91 tests cover matching, protocol, reconnect, duplicate retries, safety rules, pauses, appeals, reports, blocks, friends, invites, backup codes, safety pages, admin tools, operations, per-IP limits, bot check, metrics, backup, a small load run, retention, legacy database migration, the origin check, seat-based auto-pause, adaptive flood control, fair matching, report cooldown, the queue cap, and the write queue. GitHub Actions runs typecheck, tests, and build. A multi-stage Dockerfile and Compose file build one service.
+- **Tests, CI, Docker.** 92 tests cover matching, protocol, reconnect, duplicate retries, safety rules, pauses, appeals, reports, blocks, friends, invites, backup codes, safety pages, admin tools, operations, per-IP limits, bot check, metrics, backup, a small load run, retention, legacy database migration, the origin check, seat-based auto-pause, adaptive flood control, fair matching, report cooldown, the queue cap, and the write queue. GitHub Actions runs typecheck, tests, and build. A multi-stage Dockerfile and Compose file build one service.
 
 ## Not in this build
 
@@ -90,7 +90,7 @@ All settings come from environment variables. Invalid numbers stop the server at
 | `WRITE_QUEUE_LIMIT` | `500` | Max messages held for one database batch before a forced flush. Min 1, max 10000. |
 | `RECENT_PARTNER_WINDOW_MS` | `600000` | Try not to pair two seats again inside this window when someone else waits. Min 0, max 86400000. Set 0 to turn it off. |
 | `MAX_QUEUE_SIZE` | `2000` | Max waiting people in the matching queue. A new search gets `server_busy` when the queue is full. Min 1, max 100000. |
-| `ADMIN_TOKEN` | empty | Secret for `/admin` and `/api/admin/*`. Empty turns the admin API off. |
+| `ADMIN_TOKEN` | empty | Secret for `/admin` and `/api/admin/*`. Empty turns the admin page and API off (404). |
 | `TRUST_PROXY` | `false` | Read the client IP from `X-Forwarded-For`. Set `true` only behind your own reverse proxy. |
 | `PER_IP_MAX_CONNECTIONS` | `20` | Max open WebSocket connections from one IP address. Min 1, max 10000. |
 | `PER_IP_SESSION_LIMIT` | `30` | Max new sessions from one IP inside the window. Min 1, max 10000. |
@@ -178,7 +178,7 @@ Endpoint: `/ws`. Every frame is a JSON object with a `type`. A frame must be val
 | `banned` | `until`, `reason`, `message` | The seat is paused. The chat ends and the page shows the pause panel. |
 | `appeal_received` | — | The appeal is stored. A repeated send returns the same reply. |
 | `backup_code` | `code` | Reply to `backup_code_create`. Shown once; the server keeps only a hash. |
-| `seat_restored` | `seatToken` | Reply to `backup_redeem`. Store the new seat token in local storage. |
+| `seat_restored` | `seatToken`, `bannedUntil?` | Reply to `backup_redeem`. Store the new seat token in local storage. `bannedUntil` is present while the restored seat is paused. |
 | `friends` | `friends[]`, `incoming[]`, `outgoing[]`, `invites[]` | The current friends, pending requests, and incoming chat invites for this seat, with online state. Sent after `ready`, on changes, and when a friend comes online or goes offline. |
 | `invite_answered` | `seatId`, `label`, `accepted` | A friend declined your chat invite. An accepted invite sends `matched` instead. |
 | `seat_logout_done` | — | Reply to `seat_logout_others`. Other devices lose the seat and reconnect on a fresh seat. |
@@ -233,7 +233,7 @@ Rules run on the server in `src/moderation.ts` before a message is stored. Text 
 
 ## Admin page
 
-Set `ADMIN_TOKEN` to a long random value. With an empty value, `/api/admin/*` returns 404 and the page cannot load data.
+Set `ADMIN_TOKEN` to a long random value. With an empty value, `/admin`, its asset files, and `/api/admin/*` return 404.
 
 Open `/admin` and enter the token. The page keeps the token only in `sessionStorage` for that tab. It shows:
 
@@ -271,7 +271,7 @@ See [Safety and moderation](#safety-and-moderation). The plan for this phase is 
 
 ```bash
 npm run typecheck   # server, tests, and web type check
-npm test            # 91 integration tests against a real HTTP + WebSocket server and temp SQLite
+npm test            # 92 integration tests against a real HTTP + WebSocket server and temp SQLite
 npm run build       # compiles the server and builds the page into web/dist
 ```
 

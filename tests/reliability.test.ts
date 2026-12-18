@@ -204,4 +204,28 @@ describe("server reliability and traffic controls", () => {
     const ready = await client.next("ready");
     expect(typeof ready.token).toBe("string");
   });
+
+  it("keeps a backup-code lock across idle session eviction", async () => {
+    const localServer = await startTestServer({ reconnectGraceMs: 120, rateLimitWindowMs: 120 });
+    try {
+      const first = await connectClient(localServer, []);
+      first.client.send({ type: "backup_code_create" });
+      const code = (await first.client.next("backup_code")).code;
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        first.client.send({ type: "backup_redeem", code: "AAAA-BBBB-CCCC-DDDD" });
+        await first.client.next("error", (m) => m.code === "bad_code");
+      }
+      await first.client.close();
+      // Idle session state is evicted after max(graceMs, rateLimitWindowMs).
+      await sleep(450);
+
+      const again = await connectClient(localServer, [], first.ready.token);
+      again.client.send({ type: "backup_redeem", code });
+      const locked = await again.client.next("error", (m) => m.code === "bad_code");
+      expect(locked.message).toContain("Too many tries");
+      await again.client.close();
+    } finally {
+      await localServer.close();
+    }
+  });
 });

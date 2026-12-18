@@ -47,7 +47,7 @@ The tests use real sockets and a temporary SQLite database. Do not mock the chat
 1. Branch from `main` with a short name, for example `fix/reconnect-timeout` or `feat/theme-setting`.
 2. Keep the PR focused. One topic per PR is easier to review and easier to revert.
 3. Fill in the PR template, including the security notes and risk level.
-4. Wait for CI, CodeQL, and the review bots. Required checks are `CI`, `CodeQL`, and `CodeRabbit`. On a small OSS repo CodeRabbit only reviews after someone comments `@coderabbitai review`; when it skips, Devin Review takes over automatically. If neither bot has reviewed after a while, comment `/devin review` to ask Devin directly.
+4. Wait for CI, CodeQL, and the review bots. Required checks are `CI`, `CodeQL`, and `CodeRabbit`. CodeRabbit only auto-reviews repositories with 10 or more stars; on smaller ones the review workflow asks Devin Review to take over, and if Devin cannot review it asks CodeRabbit for a manual review. You can also ask directly with `/devin review` or `@coderabbitai review`.
 5. Answer every review comment, then resolve the thread. Do not resolve a thread you have not addressed.
 6. Merging needs the owner's review, and every thread resolved.
 

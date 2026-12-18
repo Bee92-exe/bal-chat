@@ -25,6 +25,12 @@
           <span class="net-dot" aria-hidden="true"></span>
           <span id="netLabel">Connecting</span>
         </span>
+        <div class="header-tools">
+          <button class="btn btn-quiet btn-small header-btn" id="friendsBtn" type="button">
+            Friends <span class="friend-count" id="friendCount" hidden></span>
+          </button>
+          <button class="btn btn-quiet btn-small header-btn" id="settingsBtn" type="button">Settings</button>
+        </div>
       </div>
     </header>
 
@@ -83,6 +89,14 @@
             </button>
           </div>
 
+          <div class="invite-panel" id="invitePanel" hidden>
+            <p id="inviteText"></p>
+            <div class="invite-actions">
+              <button class="btn btn-primary btn-small" id="inviteAccept" type="button">Join chat</button>
+              <button class="btn btn-secondary btn-small" id="inviteDecline" type="button">Decline</button>
+            </div>
+          </div>
+
           <section class="screen screen-idle" id="screenIdle" aria-labelledby="idleTitle">
             <p class="screen-kicker">The seat across is empty</p>
             <h2 id="idleTitle">Ready when you are.</h2>
@@ -135,6 +149,7 @@
                 </div>
               </div>
               <div class="chat-actions">
+                <button class="btn btn-quiet btn-end" id="friendBtn" type="button">Add friend</button>
                 <button class="btn btn-quiet btn-end" id="reportBtn" type="button">Report</button>
                 <button class="btn btn-quiet btn-end" id="blockBtn" type="button">Block</button>
                 <button class="btn btn-quiet btn-end" id="endBtn" type="button">End chat</button>
@@ -206,9 +221,109 @@
       </form>
     </dialog>
 
+    <dialog class="report-dialog panel-dialog" id="friendsDialog" aria-labelledby="friendsTitle">
+      <div class="panel-body">
+        <h2 id="friendsTitle">Friends</h2>
+        <p class="report-copy">
+          Friends belong to your seat in this browser. New tabs keep them. Use a backup code in Settings
+          to bring them to another device.
+        </p>
+        <p class="setting-note" id="friendsNote" role="status"></p>
+        <div id="friendsBody"></div>
+        <div class="undo-bar" id="undoBar" hidden>
+          <span id="undoText"></span>
+          <button class="btn btn-secondary btn-small" id="undoBtn" type="button">Undo</button>
+        </div>
+        <div class="report-actions">
+          <button class="btn btn-secondary btn-small" id="friendsClose" type="button">Close</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog class="report-dialog panel-dialog" id="settingsDialog" aria-labelledby="settingsTitle">
+      <div class="panel-body">
+        <h2 id="settingsTitle">Settings</h2>
+
+        <div class="setting-row">
+          <label class="field-label" for="themeSelect">Theme</label>
+          <select id="themeSelect">
+            <option value="light">Light paper</option>
+            <option value="dusk">Dusk</option>
+            <option value="system">Match this device</option>
+          </select>
+        </div>
+
+        <label class="check-row">
+          <input type="checkbox" id="soundToggle" />
+          <span>Play a soft sound for new messages</span>
+        </label>
+        <label class="check-row">
+          <input type="checkbox" id="notifyToggle" />
+          <span>Show browser notifications for new messages</span>
+        </label>
+        <p class="setting-note" id="notifyStatus"></p>
+
+        <label class="check-row">
+          <input type="checkbox" id="saveChatsToggle" />
+          <span>Save chats on this device</span>
+        </label>
+        <p class="setting-note">Saved chats stay in this browser only. Nothing is uploaded.</p>
+
+        <h3 class="panel-subtitle">Backup code</h3>
+        <p class="report-copy">
+          A backup code opens your seat and friends on another device. Only the newest code works.
+          Keep it private.
+        </p>
+        <div class="action-row action-row-tight">
+          <button class="btn btn-secondary btn-small" id="backupCreateBtn" type="button">
+            Create backup code
+          </button>
+        </div>
+        <p class="backup-code" id="backupCode" hidden></p>
+        <div class="backup-restore">
+          <label class="sr-only" for="backupInput">Backup code</label>
+          <input
+            id="backupInput"
+            type="text"
+            maxlength="32"
+            placeholder="XXXX-XXXX-XXXX-XXXX"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button class="btn btn-secondary btn-small" id="backupRedeemBtn" type="button">
+            Restore seat
+          </button>
+        </div>
+        <p class="setting-note" id="backupStatus" role="status"></p>
+        <div class="action-row action-row-tight">
+          <button class="btn btn-secondary btn-small" id="logoutOthersBtn" type="button">
+            Sign out other devices
+          </button>
+        </div>
+
+        <h3 class="panel-subtitle">Saved chats</h3>
+        <div id="savedChats"></div>
+        <div class="action-row action-row-tight">
+          <button class="btn btn-secondary btn-small" id="clearChatsBtn" type="button">
+            Clear saved chats
+          </button>
+        </div>
+
+        <div class="report-actions">
+          <button class="btn btn-secondary btn-small" id="settingsClose" type="button">Close</button>
+        </div>
+      </div>
+    </dialog>
+
     <footer class="site-footer">
       <span>BAL-Chat</span>
-      <span>Built for two strangers</span>
+      <span class="footer-links">
+        <a href="/safety">Safety guide</a>
+        <span aria-hidden="true"> · </span>
+        <a href="/safety/privacy">Privacy</a>
+        <span aria-hidden="true"> · </span>
+        Built for two strangers
+      </span>
     </footer>
 
     <noscript>BAL-Chat needs JavaScript to connect you with someone.</noscript>

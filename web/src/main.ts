@@ -3,16 +3,53 @@ import "@fontsource-variable/instrument-sans";
 import "./styles.css";
 import type {
   ClientMessage,
+  FriendRequestView,
+  FriendView,
   LeftReason,
   MessageView,
   ReportCategory,
   ServerMessage
 } from "../../src/protocol.js";
+import { mixPowTable } from "../../src/pow.js";
 
 type View = "idle" | "searching" | "chat";
-type NetState = "connecting" | "online" | "reconnecting" | "replaced";
+type NetState = "connecting" | "online" | "reconnecting" | "replaced" | "limited";
 type MessageStatus = "pending" | "sent" | "failed";
 type BannerMode = "" | "find" | "reconnect";
+type ThemeSetting = "light" | "dusk" | "system";
+
+interface UserSettings {
+  theme: ThemeSetting;
+  sound: boolean;
+  notify: boolean;
+  saveChats: boolean;
+}
+
+interface SavedChatMessage {
+  from: "you" | "them";
+  text: string;
+  createdAt: number;
+}
+
+interface SavedChatEntry {
+  chatId: string;
+  updatedAt: number;
+  ended: boolean;
+  messages: SavedChatMessage[];
+}
+
+interface FriendsState {
+  friends: FriendView[];
+  incoming: FriendRequestView[];
+  outgoing: FriendRequestView[];
+  invites: FriendRequestView[];
+}
+
+interface PendingUndo {
+  seatId: string;
+  label: string;
+  timer: number;
+}
 
 interface UiMessage {
   key: string;
@@ -44,9 +81,16 @@ interface AppState {
   maxRawMessageLength: number;
   bannedUntil: number | null;
   appealSent: boolean;
+  seatToken: string | null;
+  friends: FriendsState;
+  settings: UserSettings;
 }
 
 const TOKEN_KEY = "bal_token";
+const SEAT_KEY = "bal_seat";
+const SETTINGS_KEY = "bal_settings";
+const SAVED_CHATS_KEY = "bal_saved_chats";
+const SAVED_CHAT_LIMIT = 20;
 const DEFAULT_MAX_LENGTH = 500;
 const DEFAULT_MAX_RAW_LENGTH = 16 * 1024;
 const PENDING_RETRY_MS = 6000;
@@ -60,7 +104,98 @@ function byId<T extends HTMLElement>(id: string): T {
   return node as T;
 }
 
+function readStorage(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStorage(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Private mode can block storage. The feature stays in memory for this page load.
+  }
+}
+
+function removeStorage(key: string): void {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // Nothing to clear when storage is blocked.
+  }
+}
+
+function loadSettings(): UserSettings {
+  const defaults: UserSettings = { theme: "light", sound: false, notify: false, saveChats: false };
+  const raw = readStorage(SETTINGS_KEY);
+  if (!raw) return defaults;
+  try {
+    const parsed = JSON.parse(raw) as Partial<Record<keyof UserSettings, unknown>>;
+    return {
+      theme: parsed.theme === "dusk" || parsed.theme === "system" ? parsed.theme : "light",
+      sound: parsed.sound === true,
+      notify: parsed.notify === true,
+      saveChats: parsed.saveChats === true
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function loadSavedChats(): SavedChatEntry[] {
+  const raw = readStorage(SAVED_CHATS_KEY);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (entry): entry is SavedChatEntry =>
+          typeof entry === "object" &&
+          entry !== null &&
+          typeof (entry as SavedChatEntry).chatId === "string" &&
+          Array.isArray((entry as SavedChatEntry).messages)
+      )
+      .slice(0, SAVED_CHAT_LIMIT);
+  } catch {
+    return [];
+  }
+}
+
 const refs = {
+  friendsBtn: byId<HTMLButtonElement>("friendsBtn"),
+  friendCount: byId<HTMLSpanElement>("friendCount"),
+  settingsBtn: byId<HTMLButtonElement>("settingsBtn"),
+  friendBtn: byId<HTMLButtonElement>("friendBtn"),
+  friendsDialog: byId<HTMLDialogElement>("friendsDialog"),
+  friendsBody: byId<HTMLDivElement>("friendsBody"),
+  friendsNote: byId<HTMLParagraphElement>("friendsNote"),
+  friendsClose: byId<HTMLButtonElement>("friendsClose"),
+  undoBar: byId<HTMLDivElement>("undoBar"),
+  undoText: byId<HTMLSpanElement>("undoText"),
+  undoBtn: byId<HTMLButtonElement>("undoBtn"),
+  invitePanel: byId<HTMLDivElement>("invitePanel"),
+  inviteText: byId<HTMLParagraphElement>("inviteText"),
+  inviteAccept: byId<HTMLButtonElement>("inviteAccept"),
+  inviteDecline: byId<HTMLButtonElement>("inviteDecline"),
+  logoutOthersBtn: byId<HTMLButtonElement>("logoutOthersBtn"),
+  settingsDialog: byId<HTMLDialogElement>("settingsDialog"),
+  settingsClose: byId<HTMLButtonElement>("settingsClose"),
+  themeSelect: byId<HTMLSelectElement>("themeSelect"),
+  soundToggle: byId<HTMLInputElement>("soundToggle"),
+  notifyToggle: byId<HTMLInputElement>("notifyToggle"),
+  notifyStatus: byId<HTMLParagraphElement>("notifyStatus"),
+  saveChatsToggle: byId<HTMLInputElement>("saveChatsToggle"),
+  backupCreateBtn: byId<HTMLButtonElement>("backupCreateBtn"),
+  backupCode: byId<HTMLParagraphElement>("backupCode"),
+  backupInput: byId<HTMLInputElement>("backupInput"),
+  backupRedeemBtn: byId<HTMLButtonElement>("backupRedeemBtn"),
+  backupStatus: byId<HTMLParagraphElement>("backupStatus"),
+  savedChats: byId<HTMLDivElement>("savedChats"),
+  clearChatsBtn: byId<HTMLButtonElement>("clearChatsBtn"),
   netStatus: byId<HTMLSpanElement>("netStatus"),
   netLabel: byId<HTMLSpanElement>("netLabel"),
   headerOnline: byId<HTMLSpanElement>("headerOnline"),
@@ -137,8 +272,17 @@ const state: AppState = {
   maxMessageLength: DEFAULT_MAX_LENGTH,
   maxRawMessageLength: DEFAULT_MAX_RAW_LENGTH,
   bannedUntil: null,
-  appealSent: false
+  appealSent: false,
+  seatToken: readStorage(SEAT_KEY),
+  friends: { friends: [], incoming: [], outgoing: [], invites: [] },
+  settings: loadSettings()
 };
+
+let savedChats: SavedChatEntry[] = loadSavedChats();
+let friendRequestPending = false;
+let knownIncomingIds: Set<string> | null = null;
+let pendingUndo: PendingUndo | null = null;
+let audioContext: AudioContext | null = null;
 
 let ws: WebSocket | null = null;
 let reconnectTimer: number | null = null;
@@ -218,6 +362,49 @@ function startHeartbeat(socket: WebSocket): void {
   }, HEARTBEAT_MS);
 }
 
+function sendHello(socket: WebSocket, pow?: string): void {
+  const hello: ClientMessage = {
+    type: "hello",
+    ...(state.token ? { token: state.token } : {}),
+    ...(state.seatToken ? { seatToken: state.seatToken } : {}),
+    ...(pow ? { pow } : {})
+  };
+  socket.send(JSON.stringify(hello));
+}
+
+function digestHex(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let out = "";
+  for (const byte of bytes) out += byte.toString(16).padStart(2, "0");
+  return out;
+}
+
+// Bot check: memory-mixed proof of work, the same mix as src/pow.ts.
+async function powDigestHex(challenge: string, nonce: string): Promise<string> {
+  const encoder = new TextEncoder();
+  const seed = await crypto.subtle.digest("SHA-256", encoder.encode(`${challenge}:${nonce}`));
+  const mixed = new Uint8Array(32);
+  mixed.set(mixPowTable(new Uint8Array(seed)));
+  const finalDigest = await crypto.subtle.digest("SHA-256", mixed.buffer);
+  return digestHex(finalDigest);
+}
+
+// Find a nonce so the final digest starts with the needed hex zeros.
+async function solveChallenge(challenge: string, difficulty: number): Promise<string> {
+  const prefix = "0".repeat(difficulty);
+  for (let nonce = 0; ; nonce += 1) {
+    if ((await powDigestHex(challenge, String(nonce))).startsWith(prefix)) return String(nonce);
+  }
+}
+
+async function answerChallenge(challenge: string, difficulty: number): Promise<void> {
+  const socket = ws;
+  if (!socket || socket.readyState !== WebSocket.OPEN) return;
+  const pow = await solveChallenge(challenge, difficulty);
+  if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+  sendHello(socket, pow);
+}
+
 function scheduleReconnect(): void {
   clearReconnectTimer();
   const delay = Math.min(8000, 500 * 2 ** reconnectAttempt);
@@ -242,8 +429,7 @@ function connect(): void {
   socket.addEventListener("open", () => {
     if (ws !== socket) return;
     reconnectAttempt = 0;
-    const hello: ClientMessage = state.token ? { type: "hello", token: state.token } : { type: "hello" };
-    socket.send(JSON.stringify(hello));
+    sendHello(socket);
     startHeartbeat(socket);
   });
 
@@ -266,6 +452,12 @@ function connect(): void {
 
     if (event.code === 4001) {
       setNet("replaced");
+      return;
+    }
+
+    if (event.code === 4029) {
+      failPendingMessages();
+      setNet("limited");
       return;
     }
 
@@ -303,6 +495,9 @@ function handleServerMessage(message: ServerMessage): void {
   switch (message.type) {
     case "ready":
       onReady(message);
+      break;
+    case "challenge":
+      void answerChallenge(message.challenge, message.difficulty);
       break;
     case "online":
       state.online = message.count;
@@ -347,6 +542,7 @@ function handleServerMessage(message: ServerMessage): void {
       state.partnerTyping = false;
       state.chatEnded = true;
       state.endedReason = message.reason;
+      persistCurrentChat(true);
       failPendingMessages();
       stopTyping();
       disarmEnd();
@@ -362,6 +558,55 @@ function handleServerMessage(message: ServerMessage): void {
     case "appeal_received":
       state.appealSent = true;
       renderChrome();
+      break;
+    case "friends": {
+      const incomingIds = new Set(message.incoming.map((request) => request.seatId));
+      if (knownIncomingIds) {
+        for (const request of message.incoming) {
+          if (!knownIncomingIds.has(request.seatId) && !refs.friendsDialog.open) {
+            showNotice(`New friend request from ${request.label}. Open Friends to answer.`);
+          }
+        }
+      }
+      knownIncomingIds = incomingIds;
+      state.friends = {
+        friends: message.friends,
+        incoming: message.incoming,
+        outgoing: message.outgoing,
+        invites: message.invites
+      };
+      renderFriends();
+      break;
+    }
+    case "invite_answered":
+      showNotice(
+        message.accepted
+          ? `${message.label} accepted your invite.`
+          : `${message.label} declined your invite.`
+      );
+      break;
+    case "seat_logout_done":
+      refs.backupStatus.textContent = "Other devices were signed out of this seat.";
+      break;
+    case "unbanned":
+      state.bannedUntil = null;
+      state.appealSent = false;
+      renderAll(false);
+      showNotice("Your pause was lifted. You can find someone again.");
+      break;
+    case "backup_code":
+      refs.backupCode.textContent = message.code;
+      refs.backupCode.hidden = false;
+      refs.backupStatus.textContent = "New code created. Save it now. It replaces any older code.";
+      break;
+    case "seat_restored":
+      state.seatToken = message.seatToken;
+      writeStorage(SEAT_KEY, message.seatToken);
+      refs.backupCode.textContent = "";
+      refs.backupCode.hidden = true;
+      refs.backupInput.value = "";
+      refs.backupStatus.textContent = "Seat restored. Your friends are back.";
+      showNotice("Seat restored. Your friends are back.");
       break;
     case "pong":
       break;
@@ -381,6 +626,11 @@ function onReady(message: Extract<ServerMessage, { type: "ready" }>): void {
   reconnectAttempt = 0;
   clearReconnectTimer();
   setNet("online");
+
+  if (message.seatToken) {
+    state.seatToken = message.seatToken;
+    writeStorage(SEAT_KEY, message.seatToken);
+  }
 
   state.bannedUntil = message.bannedUntil ?? null;
   state.appealSent = false;
@@ -439,8 +689,10 @@ function onResumed(message: Extract<ServerMessage, { type: "resumed" }>): void {
   state.partnerTyping = false;
   state.messages = sortMessages([...historyItems, ...leftovers]);
   if (!keepLocal) state.notice = "";
+  friendRequestPending = false;
   disarmBlock();
   closeReportDialog();
+  if (refs.friendsDialog.open) refs.friendsDialog.close();
 
   setView("chat");
 
@@ -458,13 +710,16 @@ function onMatched(chatId: string): void {
   state.partnerTyping = false;
   state.messages = [];
   state.notice = "";
+  friendRequestPending = false;
   disarmEnd();
   disarmBlock();
   closeReportDialog();
+  if (refs.friendsDialog.open) refs.friendsDialog.close();
   setView("chat");
 }
 
 function onLeft(reason: LeftReason): void {
+  persistCurrentChat(true);
   const note =
     reason === "reported"
       ? "Report sent. You will not meet that person again."
@@ -476,6 +731,7 @@ function onLeft(reason: LeftReason): void {
 }
 
 function onBanned(until: number): void {
+  persistCurrentChat(true);
   state.bannedUntil = until;
   state.appealSent = false;
   resetChatState();
@@ -516,6 +772,9 @@ function onIncoming(view: MessageView): void {
   state.messages = sortMessages(state.messages);
   state.partnerTyping = false;
   bumpUnreadIfHidden();
+  playIncomingSound();
+  notifyIncoming(view.text);
+  persistCurrentChat(false);
   renderChrome();
   renderMessages(false);
 }
@@ -536,11 +795,23 @@ function onAck(message: Extract<ServerMessage, { type: "ack" }>): void {
   state.messages = sortMessages(
     state.messages.filter((candidate) => candidate === entry || candidate.serverId !== message.messageId)
   );
+  persistCurrentChat(false);
   renderChrome();
   renderMessages(false);
 }
 
 function onError(message: Extract<ServerMessage, { type: "error" }>): void {
+  if (message.code === "bad_code" || message.code === "friend_error") {
+    if (message.code === "bad_code") {
+      refs.backupStatus.textContent = message.message;
+    } else if (refs.friendsDialog.open) {
+      refs.friendsNote.textContent = message.message;
+    } else {
+      showNotice(message.message);
+    }
+    return;
+  }
+
   const entry = message.clientMsgId
     ? state.messages.find(
         (candidate) => candidate.from === "you" && candidate.clientMsgId === message.clientMsgId
@@ -763,6 +1034,7 @@ function renderChrome(): void {
   renderBanner();
   renderTypingLine();
   renderBan();
+  renderInvite();
   renderComposer();
   renderNotice();
 }
@@ -777,7 +1049,8 @@ function renderNetAndPresence(): void {
     connecting: "Connecting",
     online: "Online",
     reconnecting: "Reconnecting",
-    replaced: "Paused"
+    replaced: "Paused",
+    limited: "Wait"
   };
   refs.netStatus.dataset.state = state.net;
   refs.netLabel.textContent = labels[state.net];
@@ -861,6 +1134,10 @@ function renderBanner(): void {
         : "This page is open in another tab or window.";
     mode = "reconnect";
     actionLabel = "Use this tab";
+  } else if (state.net === "limited") {
+    text = "Too many tabs or sessions from this network. Wait a minute and try again.";
+    mode = "reconnect";
+    actionLabel = "Try again";
   } else if (state.view === "chat") {
     if (state.net !== "online") {
       text = "Connection lost. Trying to reconnect…";
@@ -942,6 +1219,8 @@ function renderComposer(): void {
   // Report and Block stay available for a short window after the chat ends, so
   // someone who leaves right after breaking a rule can still be reported.
   const canAct = state.view === "chat" && state.net === "online" && state.chatId !== null;
+  refs.friendBtn.disabled = !canChat() || friendRequestPending;
+  refs.friendBtn.textContent = friendRequestPending ? "Request sent" : "Add friend";
   refs.findBtn.disabled = state.net !== "online" || isBanned();
   refs.cancelBtn.disabled = state.net !== "online";
   refs.endBtn.disabled = !inChat;
@@ -1230,6 +1509,398 @@ function onMessagesClick(event: MouseEvent): void {
   if (clientMsgId) retryMessage(clientMsgId);
 }
 
+// --- Comfort: theme, sound, notifications, local saving, friends ------------
+
+function applyTheme(setting: ThemeSetting): void {
+  const prefersDark =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-color-scheme: dark)").matches;
+  const resolved = setting === "system" ? (prefersDark ? "dusk" : "light") : setting;
+  document.documentElement.dataset.theme = resolved;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", resolved === "dusk" ? "#141a19" : "#f4eee2");
+}
+
+function saveSettings(): void {
+  writeStorage(SETTINGS_KEY, JSON.stringify(state.settings));
+}
+
+function renderNotifyStatus(): void {
+  if (!("Notification" in window)) {
+    refs.notifyStatus.textContent = "This browser does not support notifications.";
+    return;
+  }
+  if (Notification.permission === "denied") {
+    refs.notifyStatus.textContent = "Notifications are blocked in this browser's settings.";
+    return;
+  }
+  refs.notifyStatus.textContent = state.settings.notify
+    ? "Notifications are on for messages that arrive while this tab is in the background."
+    : "Turn on to allow notifications for messages that arrive while this tab is in the background.";
+}
+
+function renderSettingsForm(): void {
+  refs.themeSelect.value = state.settings.theme;
+  refs.soundToggle.checked = state.settings.sound;
+  refs.notifyToggle.checked = state.settings.notify;
+  refs.saveChatsToggle.checked = state.settings.saveChats;
+  renderNotifyStatus();
+}
+
+function playIncomingSound(): void {
+  if (!state.settings.sound) return;
+  try {
+    type AudioWindow = Window & { webkitAudioContext?: typeof AudioContext };
+    const Ctor = window.AudioContext ?? (window as AudioWindow).webkitAudioContext;
+    if (!Ctor) return;
+    if (!audioContext) audioContext = new Ctor();
+    if (audioContext.state === "suspended") void audioContext.resume();
+    const now = audioContext.currentTime;
+    const gain = audioContext.createGain();
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(0.07, now + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.24);
+    gain.connect(audioContext.destination);
+    const osc = audioContext.createOscillator();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(620, now);
+    osc.frequency.setValueAtTime(820, now + 0.09);
+    osc.connect(gain);
+    osc.start(now);
+    osc.stop(now + 0.26);
+  } catch {
+    // Sound is optional. A blocked audio context must not stop the chat.
+  }
+}
+
+function notifyIncoming(text: string): void {
+  if (!state.settings.notify || !document.hidden) return;
+  if (!("Notification" in window) || Notification.permission !== "granted") return;
+  try {
+    const note = new Notification("New message on BAL-Chat", {
+      body: text.slice(0, 120),
+      tag: "bal-chat-message"
+    });
+    note.onclick = () => {
+      window.focus();
+      note.close();
+    };
+  } catch {
+    // Notifications are optional and can fail in some browsers.
+  }
+}
+
+function persistCurrentChat(ended: boolean): void {
+  if (!state.settings.saveChats || !state.chatId) return;
+  const messages: SavedChatMessage[] = state.messages
+    .filter((entry) => entry.from === "them" || entry.status === "sent")
+    .map((entry) => ({ from: entry.from, text: entry.text, createdAt: entry.createdAt }));
+  if (messages.length === 0) return;
+
+  const entry: SavedChatEntry = {
+    chatId: state.chatId,
+    updatedAt: Date.now(),
+    ended,
+    messages
+  };
+  const index = savedChats.findIndex((item) => item.chatId === state.chatId);
+  if (index >= 0) savedChats[index] = entry;
+  else savedChats.unshift(entry);
+  savedChats = savedChats.slice(0, SAVED_CHAT_LIMIT);
+  writeStorage(SAVED_CHATS_KEY, JSON.stringify(savedChats));
+  if (refs.settingsDialog.open) renderSavedChats();
+}
+
+function renderSavedChats(): void {
+  const box = refs.savedChats;
+  box.replaceChildren();
+
+  if (savedChats.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "panel-empty";
+    empty.textContent = "No saved chats yet. Turn on saving to keep chats on this device.";
+    box.append(empty);
+    refs.clearChatsBtn.disabled = true;
+    return;
+  }
+
+  refs.clearChatsBtn.disabled = false;
+  for (const chat of savedChats) {
+    const details = document.createElement("details");
+    details.className = "saved-chat";
+
+    const summary = document.createElement("summary");
+    const count = chat.messages.length === 1 ? "1 message" : `${chat.messages.length} messages`;
+    summary.textContent = `${dateTimeFormatter.format(new Date(chat.updatedAt))} · ${count}`;
+    details.append(summary);
+
+    const thread = document.createElement("div");
+    thread.className = "saved-thread";
+    for (const message of chat.messages) {
+      const line = document.createElement("p");
+      line.className = `saved-msg saved-msg-${message.from}`;
+      line.textContent = `${message.from === "you" ? "You" : "Stranger"}: ${message.text}`;
+      thread.append(line);
+    }
+    details.append(thread);
+    box.append(details);
+  }
+}
+
+function friendRow(label: string, actions: HTMLButtonElement[], status?: string): HTMLLIElement {
+  const item = document.createElement("li");
+  item.className = "friend-item";
+
+  const text = document.createElement("span");
+  text.className = "friend-name";
+  text.textContent = label;
+  item.append(text);
+
+  if (status) {
+    const note = document.createElement("span");
+    note.className = "friend-status";
+    note.textContent = status;
+    item.append(note);
+  }
+
+  const box = document.createElement("span");
+  box.className = "friend-actions";
+  for (const action of actions) box.append(action);
+  item.append(box);
+  return item;
+}
+
+function friendAction(label: string, dataKey: string, seatId: string, primary = false): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = `btn btn-small ${primary ? "btn-primary" : "btn-secondary"}`;
+  button.textContent = label;
+  button.dataset[dataKey] = seatId;
+  return button;
+}
+
+function renderFriends(): void {
+  const { friends, incoming, outgoing } = state.friends;
+  refs.friendCount.hidden = friends.length === 0;
+  refs.friendCount.textContent = String(friends.length);
+
+  const box = refs.friendsBody;
+  box.replaceChildren();
+  let sections = 0;
+
+  const addSection = (title: string, items: HTMLLIElement[]): void => {
+    const heading = document.createElement("h3");
+    heading.className = "panel-subtitle";
+    heading.textContent = title;
+    const list = document.createElement("ul");
+    list.className = "friend-list";
+    for (const item of items) list.append(item);
+    box.append(heading, list);
+    sections += 1;
+  };
+
+  if (incoming.length > 0) {
+    addSection(
+      "Requests for you",
+      incoming.map((request) =>
+        friendRow(
+          request.label,
+          [
+            friendAction("Accept", "friendAccept", request.seatId, true),
+            friendAction("Decline", "friendDecline", request.seatId)
+          ],
+          "wants to be friends"
+        )
+      )
+    );
+  }
+
+  if (friends.length > 0) {
+    addSection(
+      "Your friends",
+      friends.map((friend) => {
+        const actions: HTMLButtonElement[] = [];
+        if (friend.online) actions.push(friendAction("Invite", "friendInvite", friend.seatId, true));
+        actions.push(friendAction("Remove", "friendRemove", friend.seatId));
+        return friendRow(friend.label, actions, friend.online ? "Online now" : "Offline");
+      })
+    );
+  }
+
+  if (outgoing.length > 0) {
+    addSection(
+      "Waiting for a reply",
+      outgoing.map((request) => friendRow(request.label, [], "Request sent"))
+    );
+  }
+
+  if (sections === 0) {
+    const empty = document.createElement("p");
+    empty.className = "panel-empty";
+    empty.textContent = 'No friends yet. Meet someone in a chat and press "Add friend".';
+    box.append(empty);
+  }
+
+  renderInvite();
+}
+
+function renderInvite(): void {
+  const invite = state.friends.invites[0];
+  const atRest = state.view === "idle" || (state.view === "chat" && state.chatEnded);
+  const show = Boolean(invite) && atRest && !isBanned();
+  refs.invitePanel.hidden = !show;
+  if (show && invite) {
+    refs.inviteText.textContent = `${invite.label} invited you to a private chat.`;
+    refs.inviteAccept.disabled = state.net !== "online";
+    refs.inviteDecline.disabled = state.net !== "online";
+  }
+}
+
+function hideUndoBar(): void {
+  if (pendingUndo) {
+    window.clearTimeout(pendingUndo.timer);
+    pendingUndo = null;
+  }
+  refs.undoBar.hidden = true;
+  refs.undoText.textContent = "";
+}
+
+function showUndoBar(label: string, seatId: string): void {
+  hideUndoBar();
+  const timer = window.setTimeout(() => {
+    hideUndoBar();
+  }, 8000);
+  pendingUndo = { seatId, label, timer };
+  refs.undoText.textContent = `${label} removed from friends.`;
+  refs.undoBar.hidden = false;
+}
+
+function onUndoRemove(): void {
+  if (!pendingUndo) return;
+  const { seatId } = pendingUndo;
+  hideUndoBar();
+  if (!socketSend({ type: "friend_restore", seatId })) {
+    refs.friendsNote.textContent = "You are offline. The friend could not be restored.";
+  }
+}
+
+function onInviteClick(accept: boolean): void {
+  const invite = state.friends.invites[0];
+  if (!invite) return;
+  if (!socketSend({ type: "friend_invite_respond", seatId: invite.seatId, accept })) {
+    showNotice("Still offline. Try again when the status says Online.");
+  }
+}
+
+function onFriendBtnClick(): void {
+  const chatId = state.chatId;
+  if (!canChat() || !chatId || friendRequestPending) return;
+  if (!socketSend({ type: "friend_request", chatId })) {
+    showNotice("Still offline. Try again when the status says Online.");
+    return;
+  }
+  friendRequestPending = true;
+  renderComposer();
+  showNotice("Friend request sent.");
+}
+
+function onFriendsBodyClick(event: MouseEvent): void {
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  const button = target.closest<HTMLButtonElement>("button");
+  if (!button) return;
+  const dataset = button.dataset;
+  refs.friendsNote.textContent = "";
+
+  if (dataset.friendAccept && dataset.friendAccept.length > 0) {
+    socketSend({ type: "friend_respond", seatId: dataset.friendAccept, accept: true });
+  } else if (dataset.friendDecline && dataset.friendDecline.length > 0) {
+    socketSend({ type: "friend_respond", seatId: dataset.friendDecline, accept: false });
+  } else if (dataset.friendInvite && dataset.friendInvite.length > 0) {
+    const friend = state.friends.friends.find((item) => item.seatId === dataset.friendInvite);
+    if (socketSend({ type: "friend_invite", seatId: dataset.friendInvite })) {
+      refs.friendsNote.textContent = `Invite sent to ${friend?.label ?? "your friend"}.`;
+    }
+  } else if (dataset.friendRemove && dataset.friendRemove.length > 0) {
+    const friend = state.friends.friends.find((item) => item.seatId === dataset.friendRemove);
+    if (socketSend({ type: "friend_remove", seatId: dataset.friendRemove })) {
+      showUndoBar(friend?.label ?? "Friend", dataset.friendRemove);
+    }
+  }
+}
+
+function onThemeChange(): void {
+  const value = refs.themeSelect.value;
+  state.settings.theme = value === "dusk" || value === "system" ? value : "light";
+  applyTheme(state.settings.theme);
+  saveSettings();
+}
+
+function onNotifyToggle(): void {
+  if (!("Notification" in window)) {
+    refs.notifyToggle.checked = false;
+    state.settings.notify = false;
+    saveSettings();
+    renderNotifyStatus();
+    return;
+  }
+  if (!refs.notifyToggle.checked) {
+    state.settings.notify = false;
+    saveSettings();
+    renderNotifyStatus();
+    return;
+  }
+  if (Notification.permission === "granted") {
+    state.settings.notify = true;
+    saveSettings();
+    renderNotifyStatus();
+    return;
+  }
+  if (Notification.permission === "denied") {
+    refs.notifyToggle.checked = false;
+    state.settings.notify = false;
+    saveSettings();
+    renderNotifyStatus();
+    return;
+  }
+  void Notification.requestPermission().then((permission) => {
+    const granted = permission === "granted";
+    state.settings.notify = granted;
+    refs.notifyToggle.checked = granted;
+    saveSettings();
+    renderNotifyStatus();
+  });
+}
+
+function onCreateBackupCode(): void {
+  refs.backupCode.hidden = true;
+  refs.backupCode.textContent = "";
+  if (!socketSend({ type: "backup_code_create" })) {
+    refs.backupStatus.textContent = "You are offline. Try again when the status says Online.";
+    return;
+  }
+  refs.backupStatus.textContent = "Creating a code…";
+}
+
+function onRedeemBackupCode(): void {
+  const code = refs.backupInput.value.trim();
+  if (!code) {
+    refs.backupStatus.textContent = "Type a backup code first.";
+    return;
+  }
+  if (!socketSend({ type: "backup_redeem", code })) {
+    refs.backupStatus.textContent = "You are offline. Try again when the status says Online.";
+    return;
+  }
+  refs.backupStatus.textContent = "Checking code…";
+}
+
+function onClearSavedChats(): void {
+  savedChats = [];
+  removeStorage(SAVED_CHATS_KEY);
+  renderSavedChats();
+}
+
 // --- Config and boot --------------------------------------------------------
 
 async function loadPublicConfig(): Promise<void> {
@@ -1252,6 +1923,54 @@ async function loadPublicConfig(): Promise<void> {
   }
 }
 
+refs.friendsBtn.addEventListener("click", () => {
+  refs.friendsNote.textContent = "";
+  renderFriends();
+  refs.friendsDialog.showModal();
+});
+refs.friendsClose.addEventListener("click", () => refs.friendsDialog.close());
+refs.friendsBody.addEventListener("click", onFriendsBodyClick);
+refs.undoBtn.addEventListener("click", onUndoRemove);
+refs.inviteAccept.addEventListener("click", () => onInviteClick(true));
+refs.inviteDecline.addEventListener("click", () => onInviteClick(false));
+refs.logoutOthersBtn.addEventListener("click", () => {
+  refs.backupStatus.textContent = socketSend({ type: "seat_logout_others" })
+    ? "Signing out other devices…"
+    : "You are offline. Try again when the status says Online.";
+});
+refs.settingsBtn.addEventListener("click", () => {
+  refs.backupStatus.textContent = "";
+  renderSettingsForm();
+  renderSavedChats();
+  refs.settingsDialog.showModal();
+});
+refs.settingsClose.addEventListener("click", () => refs.settingsDialog.close());
+refs.themeSelect.addEventListener("change", onThemeChange);
+refs.soundToggle.addEventListener("change", () => {
+  state.settings.sound = refs.soundToggle.checked;
+  saveSettings();
+});
+refs.notifyToggle.addEventListener("change", onNotifyToggle);
+refs.saveChatsToggle.addEventListener("change", () => {
+  state.settings.saveChats = refs.saveChatsToggle.checked;
+  saveSettings();
+  if (state.settings.saveChats) persistCurrentChat(false);
+});
+refs.backupCreateBtn.addEventListener("click", onCreateBackupCode);
+refs.backupRedeemBtn.addEventListener("click", onRedeemBackupCode);
+refs.backupInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    onRedeemBackupCode();
+  }
+});
+refs.clearChatsBtn.addEventListener("click", onClearSavedChats);
+refs.friendBtn.addEventListener("click", onFriendBtnClick);
+if (typeof window.matchMedia === "function") {
+  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+    if (state.settings.theme === "system") applyTheme("system");
+  });
+}
 refs.findBtn.addEventListener("click", onFindClick);
 refs.cancelBtn.addEventListener("click", onCancelClick);
 refs.endBtn.addEventListener("click", onEndClick);
@@ -1274,6 +1993,10 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden) resetTitleOnFocus();
 });
 
+applyTheme(state.settings.theme);
+renderSettingsForm();
+renderFriends();
+renderSavedChats();
 renderAll(true);
 void loadPublicConfig();
 connect();

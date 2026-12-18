@@ -76,6 +76,27 @@ describe("HTTP app", () => {
     expect(client.ws.readyState).toBe(WebSocket.OPEN);
   });
 
+  it("serves shareable safety and privacy pages with the shared stylesheet", async () => {
+    const safety = await fetch(`${server.url}/safety`);
+    expect(safety.status).toBe(200);
+    expect(safety.headers.get("content-type")).toContain("text/html");
+    expect(safety.headers.get("content-security-policy")).toContain("default-src 'self'");
+    const safetyHtml = await safety.text();
+    expect(safetyHtml).toContain("Staying safe with a stranger");
+    expect(safetyHtml).toContain('href="/safety/style.css"');
+    expect(safetyHtml).toContain('href="/safety/privacy"');
+
+    const privacy = await fetch(`${server.url}/safety/privacy`);
+    expect(privacy.status).toBe(200);
+    const privacyHtml = await privacy.text();
+    expect(privacyHtml).toContain("What we keep");
+    expect(privacyHtml).toContain('href="/safety"');
+
+    const styles = await fetch(`${server.url}/safety/style.css`);
+    expect(styles.status).toBe(200);
+    expect(styles.headers.get("content-type")).toContain("text/css");
+  });
+
   it("closes promptly while a WebSocket client is still connected", async () => {
     await connectClient(server, clients);
     let timer: ReturnType<typeof setTimeout> | undefined;

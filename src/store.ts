@@ -46,6 +46,16 @@ export interface AppealRecord {
   createdAt: number;
 }
 
+export interface SeatRecord {
+  id: string;
+  createdAt: number;
+  lastSeenAt: number;
+}
+
+export interface SessionRecordWithSeat extends SessionRecord {
+  seatId: string | null;
+}
+
 export interface ReportRecord {
   id: string;
   chatId: string;
@@ -57,9 +67,56 @@ export interface ReportRecord {
 }
 
 const SCHEMA = `
+CREATE TABLE IF NOT EXISTS seats (
+  id TEXT PRIMARY KEY,
+  created_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS seat_tokens (
+  token_hash TEXT PRIMARY KEY,
+  seat_id TEXT NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS backup_codes (
+  seat_id TEXT PRIMARY KEY REFERENCES seats(id) ON DELETE CASCADE,
+  code_hash TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS friend_requests (
+  from_seat TEXT NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
+  to_seat TEXT NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (from_seat, to_seat)
+);
+
+CREATE TABLE IF NOT EXISTS friendships (
+  a_seat TEXT NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
+  b_seat TEXT NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (a_seat, b_seat)
+);
+
+CREATE TABLE IF NOT EXISTS friend_invites (
+  from_seat TEXT NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
+  to_seat TEXT NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (from_seat, to_seat)
+);
+
+CREATE TABLE IF NOT EXISTS friend_removals (
+  seat_id TEXT NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
+  friend_seat TEXT NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
+  removed_at INTEGER NOT NULL,
+  PRIMARY KEY (seat_id, friend_seat)
+);
+
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
   token_hash TEXT NOT NULL UNIQUE,
+  seat_id TEXT REFERENCES seats(id),
   created_at INTEGER NOT NULL,
   last_seen_at INTEGER NOT NULL
 );
@@ -88,6 +145,7 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE TABLE IF NOT EXISTS strikes (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  seat_id TEXT,
   tier INTEGER NOT NULL,
   category TEXT NOT NULL,
   created_at INTEGER NOT NULL
@@ -96,9 +154,17 @@ CREATE TABLE IF NOT EXISTS strikes (
 CREATE TABLE IF NOT EXISTS bans (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  seat_id TEXT,
   reason TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS seat_blocks (
+  blocker_seat TEXT NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
+  blocked_seat TEXT NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (blocker_seat, blocked_seat)
 );
 
 CREATE TABLE IF NOT EXISTS appeals (
@@ -122,6 +188,8 @@ CREATE TABLE IF NOT EXISTS reports (
   chat_id TEXT NOT NULL,
   reporter_session TEXT NOT NULL,
   reported_session TEXT NOT NULL,
+  reporter_seat TEXT,
+  reported_seat TEXT,
   category TEXT NOT NULL,
   note TEXT NOT NULL,
   created_at INTEGER NOT NULL
@@ -130,6 +198,21 @@ CREATE TABLE IF NOT EXISTS reports (
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+  id TEXT PRIMARY KEY,
+  at INTEGER NOT NULL,
+  actor TEXT NOT NULL,
+  action TEXT NOT NULL,
+  detail TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS daily_metrics (
+  day TEXT NOT NULL,
+  name TEXT NOT NULL,
+  count INTEGER NOT NULL,
+  PRIMARY KEY (day, name)
 );
 
 CREATE TABLE IF NOT EXISTS blocked_messages (
@@ -146,8 +229,15 @@ CREATE INDEX IF NOT EXISTS idx_chats_ended ON chats(ended_at);
 CREATE INDEX IF NOT EXISTS idx_messages_chat_seq ON messages(chat_id, seq);
 CREATE INDEX IF NOT EXISTS idx_strikes_session ON strikes(session_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_bans_session ON bans(session_id, expires_at);
+CREATE INDEX IF NOT EXISTS idx_blocks_blocker_seat ON seat_blocks(blocker_seat);
 CREATE INDEX IF NOT EXISTS idx_blocks_blocked ON blocks(blocked_session);
 CREATE INDEX IF NOT EXISTS idx_reports_created ON reports(created_at);
+CREATE INDEX IF NOT EXISTS idx_seat_tokens_seat ON seat_tokens(seat_id);
+CREATE INDEX IF NOT EXISTS idx_friend_requests_to ON friend_requests(to_seat);
+CREATE INDEX IF NOT EXISTS idx_friendships_b ON friendships(b_seat);
+CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at);
+CREATE INDEX IF NOT EXISTS idx_reports_reported ON reports(reported_session, created_at);
+CREATE INDEX IF NOT EXISTS idx_reports_reported_seat ON reports(reported_seat, created_at);
 `;
 
 const REPORT_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
@@ -161,6 +251,14 @@ function toSession(row: Record<string, unknown>): SessionRecord {
   return {
     id: row.id as string,
     tokenHash: row.token_hash as string,
+    createdAt: row.created_at as number,
+    lastSeenAt: row.last_seen_at as number
+  };
+}
+
+function toSeat(row: Record<string, unknown>): SeatRecord {
+  return {
+    id: row.id as string,
     createdAt: row.created_at as number,
     lastSeenAt: row.last_seen_at as number
   };
@@ -188,6 +286,37 @@ export class Store {
     this.db.pragma("journal_mode = WAL");
     this.db.pragma("foreign_keys = ON");
     this.db.exec(SCHEMA);
+
+    // Databases made before Phase 3 have a sessions table without seat_id.
+    const columns = this.db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>;
+    if (!columns.some((column) => column.name === "seat_id")) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN seat_id TEXT REFERENCES seats(id)");
+    }
+    // Safety rows follow the seat now, so pauses and blocks carry across tabs.
+    for (const table of ["strikes", "bans"]) {
+      const tableColumns = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+      if (!tableColumns.some((column) => column.name === "seat_id")) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN seat_id TEXT`);
+        this.db.exec(
+          `UPDATE ${table} SET seat_id = (SELECT seat_id FROM sessions WHERE sessions.id = ${table}.session_id) WHERE seat_id IS NULL`
+        );
+      }
+    }
+    // Reports remember seats, so auto-pause counts different seats, not sessions.
+    const reportColumns = this.db.prepare("PRAGMA table_info(reports)").all() as Array<{ name: string }>;
+    if (!reportColumns.some((column) => column.name === "reporter_seat")) {
+      this.db.exec("ALTER TABLE reports ADD COLUMN reporter_seat TEXT");
+    }
+    if (!reportColumns.some((column) => column.name === "reported_seat")) {
+      this.db.exec("ALTER TABLE reports ADD COLUMN reported_seat TEXT");
+    }
+    this.db.exec(
+      `UPDATE reports SET
+         reporter_seat = COALESCE((SELECT seat_id FROM sessions WHERE sessions.id = reports.reporter_session), reporter_session),
+         reported_seat = COALESCE((SELECT seat_id FROM sessions WHERE sessions.id = reports.reported_session), reported_session)
+       WHERE reporter_seat IS NULL OR reported_seat IS NULL`
+    );
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_reports_reported_seat ON reports(reported_seat, created_at)");
   }
 
   createSession(now = Date.now()): { session: SessionRecord; token: string } {
@@ -215,6 +344,232 @@ export class Store {
 
   touchSession(sessionId: string, now = Date.now()): void {
     this.db.prepare("UPDATE sessions SET last_seen_at = ? WHERE id = ?").run(now, sessionId);
+  }
+
+  getSession(sessionId: string): SessionRecordWithSeat | undefined {
+    const row = this.db
+      .prepare("SELECT id, token_hash, seat_id, created_at, last_seen_at FROM sessions WHERE id = ?")
+      .get(sessionId) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+    return { ...toSession(row), seatId: (row.seat_id as string | null) ?? null };
+  }
+
+  setSessionSeat(sessionId: string, seatId: string): void {
+    this.db.prepare("UPDATE sessions SET seat_id = ? WHERE id = ?").run(seatId, sessionId);
+  }
+
+  // --- Comfort: seats, backup codes, friends --------------------------------
+
+  /** A seat is the long-lived identity behind a browser. Sessions are tabs. */
+  createSeat(now = Date.now()): { seat: SeatRecord; token: string } {
+    const id = randomUUID();
+    this.db
+      .prepare("INSERT INTO seats (id, created_at, last_seen_at) VALUES (?, ?, ?)")
+      .run(id, now, now);
+    const token = this.addSeatToken(id, now);
+    return { seat: { id, createdAt: now, lastSeenAt: now }, token };
+  }
+
+  addSeatToken(seatId: string, now = Date.now()): string {
+    const token = randomBytes(32).toString("base64url");
+    this.db
+      .prepare("INSERT INTO seat_tokens (token_hash, seat_id, created_at) VALUES (?, ?, ?)")
+      .run(hashToken(token), seatId, now);
+    return token;
+  }
+
+  getSeat(seatId: string): SeatRecord | undefined {
+    const row = this.db
+      .prepare("SELECT id, created_at, last_seen_at FROM seats WHERE id = ?")
+      .get(seatId) as Record<string, unknown> | undefined;
+    return row ? toSeat(row) : undefined;
+  }
+
+  findSeatByToken(token: string, now = Date.now()): SeatRecord | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT seats.id, seats.created_at, seats.last_seen_at
+         FROM seat_tokens JOIN seats ON seats.id = seat_tokens.seat_id
+         WHERE seat_tokens.token_hash = ?`
+      )
+      .get(hashToken(token)) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+    this.touchSeat(row.id as string, now);
+    return { ...toSeat(row), lastSeenAt: now };
+  }
+
+  touchSeat(seatId: string, now = Date.now()): void {
+    this.db.prepare("UPDATE seats SET last_seen_at = ? WHERE id = ?").run(now, seatId);
+  }
+
+  /** Remove every seat token except the one this device keeps. */
+  revokeOtherSeatTokens(seatId: string, keepToken: string): number {
+    const result = this.db
+      .prepare("DELETE FROM seat_tokens WHERE seat_id = ? AND token_hash != ?")
+      .run(seatId, hashToken(keepToken));
+    return result.changes;
+  }
+
+  setBackupCode(seatId: string, codeHash: string, now = Date.now()): void {
+    this.db
+      .prepare(
+        `INSERT INTO backup_codes (seat_id, code_hash, created_at) VALUES (?, ?, ?)
+         ON CONFLICT(seat_id) DO UPDATE SET code_hash = excluded.code_hash, created_at = excluded.created_at`
+      )
+      .run(seatId, codeHash, now);
+  }
+
+  findSeatByBackupCodeHash(codeHash: string): SeatRecord | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT seats.id, seats.created_at, seats.last_seen_at
+         FROM backup_codes JOIN seats ON seats.id = backup_codes.seat_id
+         WHERE backup_codes.code_hash = ?`
+      )
+      .get(codeHash) as Record<string, unknown> | undefined;
+    return row ? toSeat(row) : undefined;
+  }
+
+  addFriendRequest(fromSeat: string, toSeat: string, now = Date.now()): void {
+    if (fromSeat === toSeat) return;
+    this.db
+      .prepare(
+        "INSERT OR IGNORE INTO friend_requests (from_seat, to_seat, created_at) VALUES (?, ?, ?)"
+      )
+      .run(fromSeat, toSeat, now);
+  }
+
+  hasFriendRequest(fromSeat: string, toSeat: string): boolean {
+    const row = this.db
+      .prepare("SELECT 1 AS hit FROM friend_requests WHERE from_seat = ? AND to_seat = ?")
+      .get(fromSeat, toSeat);
+    return row !== undefined;
+  }
+
+  deleteFriendRequest(fromSeat: string, toSeat: string): void {
+    this.db
+      .prepare("DELETE FROM friend_requests WHERE from_seat = ? AND to_seat = ?")
+      .run(fromSeat, toSeat);
+  }
+
+  deleteFriendRequestsBetween(aSeat: string, bSeat: string): void {
+    this.db
+      .prepare(
+        `DELETE FROM friend_requests
+         WHERE (from_seat = ? AND to_seat = ?) OR (from_seat = ? AND to_seat = ?)`
+      )
+      .run(aSeat, bSeat, bSeat, aSeat);
+  }
+
+  getIncomingFriendRequests(seatId: string): string[] {
+    const rows = this.db
+      .prepare("SELECT from_seat FROM friend_requests WHERE to_seat = ? ORDER BY created_at ASC")
+      .all(seatId) as Array<{ from_seat: string }>;
+    return rows.map((row) => row.from_seat);
+  }
+
+  getOutgoingFriendRequests(seatId: string): string[] {
+    const rows = this.db
+      .prepare("SELECT to_seat FROM friend_requests WHERE from_seat = ? ORDER BY created_at ASC")
+      .all(seatId) as Array<{ to_seat: string }>;
+    return rows.map((row) => row.to_seat);
+  }
+
+  addFriendship(aSeat: string, bSeat: string, now = Date.now()): void {
+    if (aSeat === bSeat) return;
+    const [first, second] = aSeat < bSeat ? [aSeat, bSeat] : [bSeat, aSeat];
+    this.db
+      .prepare("INSERT OR IGNORE INTO friendships (a_seat, b_seat, created_at) VALUES (?, ?, ?)")
+      .run(first, second, now);
+  }
+
+  areFriends(aSeat: string, bSeat: string): boolean {
+    const [first, second] = aSeat < bSeat ? [aSeat, bSeat] : [bSeat, aSeat];
+    const row = this.db
+      .prepare("SELECT 1 AS hit FROM friendships WHERE a_seat = ? AND b_seat = ?")
+      .get(first, second);
+    return row !== undefined;
+  }
+
+  removeFriendship(aSeat: string, bSeat: string): void {
+    const [first, second] = aSeat < bSeat ? [aSeat, bSeat] : [bSeat, aSeat];
+    this.db
+      .prepare("DELETE FROM friendships WHERE a_seat = ? AND b_seat = ?")
+      .run(first, second);
+  }
+
+  addFriendInvite(fromSeat: string, toSeat: string, now = Date.now()): void {
+    if (fromSeat === toSeat) return;
+    this.db
+      .prepare("INSERT OR IGNORE INTO friend_invites (from_seat, to_seat, created_at) VALUES (?, ?, ?)")
+      .run(fromSeat, toSeat, now);
+  }
+
+  hasFriendInvite(fromSeat: string, toSeat: string): boolean {
+    const row = this.db
+      .prepare("SELECT 1 AS hit FROM friend_invites WHERE from_seat = ? AND to_seat = ?")
+      .get(fromSeat, toSeat);
+    return row !== undefined;
+  }
+
+  deleteFriendInvite(fromSeat: string, toSeat: string): void {
+    this.db
+      .prepare("DELETE FROM friend_invites WHERE from_seat = ? AND to_seat = ?")
+      .run(fromSeat, toSeat);
+  }
+
+  deleteFriendInvitesBetween(aSeat: string, bSeat: string): void {
+    this.db
+      .prepare(
+        `DELETE FROM friend_invites
+         WHERE (from_seat = ? AND to_seat = ?) OR (from_seat = ? AND to_seat = ?)`
+      )
+      .run(aSeat, bSeat, bSeat, aSeat);
+  }
+
+  getIncomingFriendInvites(seatId: string): string[] {
+    const rows = this.db
+      .prepare("SELECT from_seat FROM friend_invites WHERE to_seat = ? ORDER BY created_at ASC")
+      .all(seatId) as Array<{ from_seat: string }>;
+    return rows.map((row) => row.from_seat);
+  }
+
+  /** Only the seat that removed the friend may undo it. */
+  recordFriendRemoval(seatId: string, friendSeat: string, now = Date.now()): void {
+    this.db
+      .prepare(
+        `INSERT INTO friend_removals (seat_id, friend_seat, removed_at) VALUES (?, ?, ?)
+         ON CONFLICT(seat_id, friend_seat) DO UPDATE SET removed_at = excluded.removed_at`
+      )
+      .run(seatId, friendSeat, now);
+  }
+
+  getRecentFriendRemoval(seatId: string, friendSeat: string, since: number): boolean {
+    const row = this.db
+      .prepare(
+        "SELECT 1 AS hit FROM friend_removals WHERE seat_id = ? AND friend_seat = ? AND removed_at >= ?"
+      )
+      .get(seatId, friendSeat, since);
+    return row !== undefined;
+  }
+
+  clearFriendRemovals(aSeat: string, bSeat: string): void {
+    this.db
+      .prepare(
+        `DELETE FROM friend_removals
+         WHERE (seat_id = ? AND friend_seat = ?) OR (seat_id = ? AND friend_seat = ?)`
+      )
+      .run(aSeat, bSeat, bSeat, aSeat);
+  }
+
+  getFriendSeatIds(seatId: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT CASE WHEN a_seat = ? THEN b_seat ELSE a_seat END AS friend_id
+         FROM friendships WHERE a_seat = ? OR b_seat = ?`
+      )
+      .all(seatId, seatId, seatId) as Array<{ friend_id: string }>;
+    return rows.map((row) => row.friend_id);
   }
 
   createChat(aSession: string, bSession: string, now = Date.now()): ChatRecord {
@@ -263,6 +618,24 @@ export class Store {
    * Store a message once per (sender, clientMsgId).
    * A retry returns the original row with duplicate=true. This is the core of safe resend.
    */
+  /** Store a group of messages in one transaction. Used by the write queue. */
+  insertMessagesBatch(
+    items: Array<{
+      chatId: string;
+      senderSession: string;
+      clientMsgId: string;
+      body: string;
+      now: number;
+    }>
+  ): Array<{ message: MessageRecord; duplicate: boolean }> {
+    const run = this.db.transaction((batch: typeof items) =>
+      batch.map((item) =>
+        this.insertMessage(item.chatId, item.senderSession, item.clientMsgId, item.body, item.now)
+      )
+    );
+    return run(items);
+  }
+
   insertMessage(
     chatId: string,
     senderSession: string,
@@ -333,44 +706,49 @@ export class Store {
 
   // --- Safety: strikes, bans, appeals, blocks, reports, settings ------------
 
-  addStrike(sessionId: string, tier: number, category: string, now = Date.now()): string {
+  /** Safety rows belong to the seat, so a new tab does not reset strikes or pauses. */
+  addStrike(sessionId: string, seatId: string, tier: number, category: string, now = Date.now()): string {
     const id = randomUUID();
     this.db
-      .prepare("INSERT INTO strikes (id, session_id, tier, category, created_at) VALUES (?, ?, ?, ?, ?)")
-      .run(id, sessionId, tier, category, now);
+      .prepare(
+        "INSERT INTO strikes (id, session_id, seat_id, tier, category, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+      )
+      .run(id, sessionId, seatId, tier, category, now);
     return id;
   }
 
-  countStrikesSince(sessionId: string, since: number): number {
+  countStrikesSince(seatId: string, since: number): number {
     const row = this.db
-      .prepare("SELECT COUNT(*) AS count FROM strikes WHERE session_id = ? AND created_at >= ?")
-      .get(sessionId, since) as { count: number };
+      .prepare("SELECT COUNT(*) AS count FROM strikes WHERE seat_id = ? AND created_at >= ?")
+      .get(seatId, since) as { count: number };
     return row.count;
   }
 
-  createBan(sessionId: string, reason: string, expiresAt: number, now = Date.now()): BanRecord {
+  createBan(sessionId: string, seatId: string, reason: string, expiresAt: number, now = Date.now()): BanRecord {
     const ban: BanRecord = { id: randomUUID(), sessionId, reason, createdAt: now, expiresAt };
     this.db
-      .prepare("INSERT INTO bans (id, session_id, reason, created_at, expires_at) VALUES (?, ?, ?, ?, ?)")
-      .run(ban.id, ban.sessionId, ban.reason, ban.createdAt, ban.expiresAt);
+      .prepare(
+        "INSERT INTO bans (id, session_id, seat_id, reason, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)"
+      )
+      .run(ban.id, ban.sessionId, seatId, ban.reason, ban.createdAt, ban.expiresAt);
     return ban;
   }
 
-  getActiveBan(sessionId: string, now = Date.now()): BanRecord | undefined {
+  getActiveBan(seatId: string, now = Date.now()): BanRecord | undefined {
     const row = this.db
       .prepare(
         `SELECT id, session_id, reason, created_at, expires_at
-         FROM bans WHERE session_id = ? AND expires_at > ?
+         FROM bans WHERE seat_id = ? AND expires_at > ?
          ORDER BY expires_at DESC LIMIT 1`
       )
-      .get(sessionId, now) as Record<string, unknown> | undefined;
+      .get(seatId, now) as Record<string, unknown> | undefined;
     return row ? toBan(row) : undefined;
   }
 
-  countBansSince(sessionId: string, since: number): number {
+  countBansSince(seatId: string, since: number): number {
     const row = this.db
-      .prepare("SELECT COUNT(*) AS count FROM bans WHERE session_id = ? AND created_at >= ?")
-      .get(sessionId, since) as { count: number };
+      .prepare("SELECT COUNT(*) AS count FROM bans WHERE seat_id = ? AND created_at >= ?")
+      .get(seatId, since) as { count: number };
     return row.count;
   }
 
@@ -432,10 +810,43 @@ export class Store {
     this.db
       .prepare("INSERT OR IGNORE INTO blocks (blocker_session, blocked_session, created_at) VALUES (?, ?, ?)")
       .run(blockerSession, blockedSession, now);
+
+    const blockerSeat = this.getSeatIdForSession(blockerSession);
+    const blockedSeat = this.getSeatIdForSession(blockedSession);
+    if (blockerSeat && blockedSeat) this.addSeatBlock(blockerSeat, blockedSeat, now);
+  }
+
+  addSeatBlock(blockerSeat: string, blockedSeat: string, now = Date.now()): void {
+    if (blockerSeat === blockedSeat) return;
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO seat_blocks (blocker_seat, blocked_seat, created_at)
+         VALUES (?, ?, ?)`
+      )
+      .run(blockerSeat, blockedSeat, now);
+  }
+
+  getSeatIdForSession(sessionId: string): string | null {
+    const row = this.db.prepare("SELECT seat_id FROM sessions WHERE id = ?").get(sessionId) as
+      | { seat_id: string | null }
+      | undefined;
+    return row?.seat_id ?? null;
+  }
+
+  isSeatBlockedEither(aSeat: string, bSeat: string): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS hit FROM seat_blocks
+         WHERE (blocker_seat = ? AND blocked_seat = ?)
+            OR (blocker_seat = ? AND blocked_seat = ?)
+         LIMIT 1`
+      )
+      .get(aSeat, bSeat, bSeat, aSeat);
+    return row !== undefined;
   }
 
   isBlockedEither(aSession: string, bSession: string): boolean {
-    const row = this.db
+    const leg = this.db
       .prepare(
         `SELECT 1 AS hit FROM blocks
          WHERE (blocker_session = ? AND blocked_session = ?)
@@ -443,7 +854,12 @@ export class Store {
          LIMIT 1`
       )
       .get(aSession, bSession, bSession, aSession);
-    return row !== undefined;
+    if (leg !== undefined) return true;
+
+    const aSeat = this.getSeatIdForSession(aSession);
+    const bSeat = this.getSeatIdForSession(bSession);
+    if (!aSeat || !bSeat) return false;
+    return this.isSeatBlockedEither(aSeat, bSeat);
   }
 
   addReport(
@@ -451,16 +867,22 @@ export class Store {
     now = Date.now()
   ): ReportRecord {
     const record: ReportRecord = { id: randomUUID(), ...report, createdAt: now };
+    const reporterSeat =
+      this.getSeatIdForSession(record.reporterSession) ?? record.reporterSession;
+    const reportedSeat =
+      this.getSeatIdForSession(record.reportedSession) ?? record.reportedSession;
     this.db
       .prepare(
-        `INSERT INTO reports (id, chat_id, reporter_session, reported_session, category, note, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO reports (id, chat_id, reporter_session, reported_session, reporter_seat, reported_seat, category, note, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         record.id,
         record.chatId,
         record.reporterSession,
         record.reportedSession,
+        reporterSeat,
+        reportedSeat,
         record.category,
         record.note,
         record.createdAt
@@ -494,6 +916,101 @@ export class Store {
     return Object.fromEntries(rows.map((row) => [row.key, row.value]));
   }
 
+  countActiveBans(now = Date.now()): number {
+    const row = this.db
+      .prepare("SELECT COUNT(DISTINCT COALESCE(seat_id, session_id)) AS count FROM bans WHERE expires_at > ?")
+      .get(now) as { count: number };
+    return row.count;
+  }
+
+  getReports(limit = 100): Array<{
+    id: string;
+    chatId: string;
+    reporterSession: string;
+    reportedSession: string;
+    category: string;
+    note: string;
+    createdAt: number;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT id, chat_id, reporter_session, reported_session, category, note, created_at
+         FROM reports ORDER BY created_at DESC LIMIT ?`
+      )
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: row.id as string,
+      chatId: row.chat_id as string,
+      reporterSession: row.reporter_session as string,
+      reportedSession: row.reported_session as string,
+      category: row.category as string,
+      note: row.note as string,
+      createdAt: row.created_at as number
+    }));
+  }
+
+  getAppeals(status?: string, limit = 100): Array<{
+    id: string;
+    banId: string;
+    sessionId: string;
+    seatId: string | null;
+    text: string;
+    status: string;
+    reason: string;
+    until: number;
+    createdAt: number;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT appeals.id, appeals.ban_id, appeals.session_id, appeals.text, appeals.status,
+                appeals.created_at, bans.seat_id, bans.reason, bans.expires_at
+         FROM appeals JOIN bans ON bans.id = appeals.ban_id
+         WHERE (? IS NULL OR appeals.status = ?)
+         ORDER BY appeals.created_at DESC LIMIT ?`
+      )
+      .all(status ?? null, status ?? null, limit) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: row.id as string,
+      banId: row.ban_id as string,
+      sessionId: row.session_id as string,
+      seatId: (row.seat_id as string | null) ?? null,
+      text: row.text as string,
+      status: row.status as string,
+      reason: row.reason as string,
+      until: row.expires_at as number,
+      createdAt: row.created_at as number
+    }));
+  }
+
+  /** Mark an appeal handled. "lift" also ends the pause now. */
+  resolveAppeal(
+    appealId: string,
+    action: "lift" | "dismiss",
+    now = Date.now()
+  ): { banId: string; seatId: string | null } | null {
+    const run = this.db.transaction(() => {
+      const row = this.db
+        .prepare(
+          `SELECT appeals.ban_id, bans.seat_id
+           FROM appeals JOIN bans ON bans.id = appeals.ban_id
+           WHERE appeals.id = ?`
+        )
+        .get(appealId) as { ban_id: string; seat_id: string | null } | undefined;
+      if (!row) return null;
+
+      if (action === "lift") {
+        this.db
+          .prepare("UPDATE bans SET expires_at = ? WHERE id = ? AND expires_at > ?")
+          .run(now, row.ban_id, now);
+      }
+      this.db
+        .prepare("UPDATE appeals SET status = ? WHERE id = ?")
+        .run(action === "lift" ? "lifted" : "dismissed", appealId);
+      return { banId: row.ban_id, seatId: row.seat_id ?? null };
+    });
+    return run();
+  }
+
   setSetting(key: string, value: string): void {
     this.db
       .prepare(
@@ -501,6 +1018,82 @@ export class Store {
          ON CONFLICT(key) DO UPDATE SET value = excluded.value`
       )
       .run(key, value);
+  }
+
+  // --- Operations: audit log, metrics, auto rules -----------------------------
+
+  addAudit(actor: string, action: string, detail: unknown = {}, now = Date.now()): void {
+    const text = typeof detail === "string" ? detail : JSON.stringify(detail ?? {});
+    this.db
+      .prepare("INSERT INTO audit_log (id, at, actor, action, detail) VALUES (?, ?, ?, ?, ?)")
+      .run(randomUUID(), now, actor, action, text);
+  }
+
+  getAudit(limit = 100): Array<{ id: string; at: number; actor: string; action: string; detail: unknown }> {
+    const rows = this.db
+      .prepare("SELECT id, at, actor, action, detail FROM audit_log ORDER BY at DESC, rowid DESC LIMIT ?")
+      .all(limit) as Array<{ id: string; at: number; actor: string; action: string; detail: string }>;
+    return rows.map((row) => {
+      let detail: unknown = row.detail;
+      try {
+        detail = JSON.parse(row.detail);
+      } catch {
+        // Keep the raw text when a stored row is not JSON.
+      }
+      return { id: row.id, at: row.at, actor: row.actor, action: row.action, detail };
+    });
+  }
+
+  incrementMetric(name: string, delta = 1, now = Date.now()): void {
+    const day = new Date(now).toISOString().slice(0, 10);
+    this.db
+      .prepare(
+        `INSERT INTO daily_metrics (day, name, count) VALUES (?, ?, ?)
+         ON CONFLICT(day, name) DO UPDATE SET count = count + excluded.count`
+      )
+      .run(day, name, delta);
+  }
+
+  /** Totals per event for the last `days` days, counted per UTC day. */
+  getMetrics(days = 7, now = Date.now()): { days: number; totals: Record<string, number> } {
+    const since = new Date(now - (days - 1) * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const rows = this.db
+      .prepare(
+        "SELECT name, SUM(count) AS total FROM daily_metrics WHERE day >= ? GROUP BY name ORDER BY name"
+      )
+      .all(since) as Array<{ name: string; total: number }>;
+    const totals: Record<string, number> = {};
+    for (const row of rows) totals[row.name] = row.total;
+    return { days, totals };
+  }
+
+  /** Count distinct reporter seats that reported this seat inside the window. */
+  countReportsAgainstSeatSince(seatId: string, since: number): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(DISTINCT COALESCE(reporter_seat, reporter_session)) AS count
+         FROM reports
+         WHERE COALESCE(reported_seat, (SELECT seat_id FROM sessions WHERE sessions.id = reports.reported_session), reported_session) = ?
+           AND created_at >= ?`
+      )
+      .get(seatId, since) as { count: number };
+    return row.count;
+  }
+
+  /** True when these two seats shared a chat since the given time. */
+  hasRecentChatBetweenSeats(aSeat: string, bSeat: string, since: number): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS hit
+         FROM chats
+         JOIN sessions sa ON sa.id = chats.a_session
+         JOIN sessions sb ON sb.id = chats.b_session
+         WHERE chats.created_at >= ?
+           AND ((sa.seat_id = ? AND sb.seat_id = ?) OR (sa.seat_id = ? AND sb.seat_id = ?))
+         LIMIT 1`
+      )
+      .get(since, aSeat, bSeat, bSeat, aSeat) as { hit: number } | undefined;
+    return Boolean(row);
   }
 
   /**
@@ -524,9 +1117,21 @@ export class Store {
            WHERE last_seen_at < ?
              AND id NOT IN (SELECT a_session FROM chats UNION SELECT b_session FROM chats)
              AND id NOT IN (SELECT session_id FROM bans)
+             AND id NOT IN (SELECT session_id FROM strikes)
              ${liveClause}`
         )
         .run(cutoff, ...live);
+
+      // Seats keep friends, backup codes, tokens, and recent safety rows. Drop only long-idle seats.
+      this.db
+        .prepare(
+          `DELETE FROM seats
+           WHERE last_seen_at < ?
+             AND id NOT IN (SELECT seat_id FROM sessions WHERE seat_id IS NOT NULL)
+             AND id NOT IN (SELECT seat_id FROM bans WHERE seat_id IS NOT NULL)
+             AND id NOT IN (SELECT seat_id FROM strikes WHERE seat_id IS NOT NULL)`
+        )
+        .run(cutoff);
       return removed.changes;
     });
 

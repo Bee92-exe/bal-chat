@@ -31,7 +31,7 @@ This folder holds Phase 0 (foundations), Phase 1 (core random-chat MVP), Phase 2
 - **Backup, restore, and load test.** `npm run backup` copies the SQLite file while the server runs. `npm run restore -- <file>` puts a checked backup back while the server is stopped: it refuses while the server lock file (`<db>.server.lock`) is held, checkpoints the stopped database first, swaps the copy in through a staging file, and keeps the previous database as `<db>.before-restore`. `npm run loadtest -- ws://127.0.0.1:3000/ws` creates `PAIRS` pairs one at a time, then sends `MESSAGES` from every pair at the same time and prints throughput and latency. Set `BOTH_SIDES=1` to send from both people in each pair. Set `PRESSURE=1` to send all `MESSAGES` at once per sender and print rate-limit errors and retry wait seconds; keep `MESSAGES` below 290 so the socket frame limit does not close the client first. Set `QUIET_WAIT_MS=41000` to wait, then send a second burst from the same seats and report both phases. Set `ADMIN_TOKEN` to add server metrics from `/api/admin/overview` before and after the wait (only over HTTPS or to a loopback address). Raise the per-IP limits on the test server so one machine can act as many users.
 - **Traffic and reliability.** Adaptive token buckets limit each seat's messages and each IP's WebSocket upgrades. A burst that hits the limit adds heat, which halves its bucket for a while. Each socket also has a raw frame bucket. One IP can open only so many HTTP API requests per window. Matching takes the oldest waiting people first, never pairs two tabs of one seat, and skips a recent partner while another person waits. A reporter waits `REPORT_COOLDOWN_MS` before searching again. Messages wait in a bounded write queue and are saved in one SQLite transaction per batch, with a forced flush when the queue is full.
 - **Hardening basics.** Strict message parsing, frame size limit, per-seat message rate limit, per-IP connection cap, upgrade rate, and new-session limit, proof-of-work bot check, origin check on WebSocket upgrades, security headers, HTTP timeouts, WebSocket heartbeat, and graceful shutdown.
-- **Tests, CI, Docker.** 92 tests cover matching, protocol, reconnect, duplicate retries, safety rules, pauses, appeals, reports, blocks, friends, invites, backup codes, safety pages, admin tools, operations, per-IP limits, bot check, metrics, backup, a small load run, retention, legacy database migration, the origin check, seat-based auto-pause, adaptive flood control, fair matching, report cooldown, the queue cap, and the write queue. GitHub Actions runs typecheck, tests, and build. A multi-stage Dockerfile and Compose file build one service.
+- **Tests, CI, Docker.** 94 tests cover matching, protocol, reconnect, duplicate retries, safety rules, pauses, appeals, reports, blocks, friends, invites, backup codes, safety pages, admin tools, operations, per-IP limits, bot check, metrics, backup, a small load run, retention, legacy database migration, the origin check, seat-based auto-pause, adaptive flood control, fair matching, report cooldown, the queue cap, and the write queue. GitHub Actions runs typecheck, tests, and build. A multi-stage Dockerfile and Compose file build one service.
 
 ## Not in this build
 
@@ -271,7 +271,7 @@ See [Safety and moderation](#safety-and-moderation). The plan for this phase is 
 
 ```bash
 npm run typecheck   # server, tests, and web type check
-npm test            # 92 integration tests against a real HTTP + WebSocket server and temp SQLite
+npm test            # 94 integration tests against a real HTTP + WebSocket server and temp SQLite
 npm run build       # compiles the server and builds the page into web/dist
 ```
 
@@ -292,7 +292,8 @@ The tests use real sockets and a temporary database. They do not mock the chat s
 | `tests/ops.test.ts` | Queue pause and resume, auto-pause after reports, live speed controls, audit log, settings validation |
 | `tests/hardening.test.ts` | Bot-check challenge and wrong answer, check off at difficulty 0, metrics, database backup, several chats at once |
 | `tests/reliability.test.ts` | Seat-based auto-pause, adaptive message bucket, shared seat bucket, report cooldown, same-seat refusal, write queue burst, queue cap, bot-check cost after wrong answers |
-| `tests/migrations.test.ts` | Opening a legacy database assigns seats before backfilling strikes, pauses, reports, and chat seats |
+| `tests/migrations.test.ts` | Opening a legacy database assigns seats before backfilling strikes, pauses, reports, chat seats, and blocks |
+| `tests/lock.test.ts` | Only one server holds the database lock, the lock file stays in place across owners, and a non-database lock file is refused |
 
 ## Docker
 
@@ -335,6 +336,7 @@ bal-chat/
 │  ├─ safety-pages.ts             Shareable /safety and /safety/privacy pages
 │  ├─ admin-pages.ts              /admin page HTML, CSS, and script
 │  ├─ store.ts                    SQLite schema, migrations, and queries
+│  ├─ server/lock.ts              SQLite exclusive lock held while the server owns the database
 │  └─ server/main.ts              Process entry, listen, cleanup timer, shutdown
 ├─ scripts/
 │  ├─ backup.ts                  Online SQLite backup

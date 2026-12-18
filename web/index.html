@@ -76,6 +76,13 @@
         </header>
 
         <div class="stage-body">
+          <div class="chat-banner" id="chatBanner" role="status" hidden>
+            <p id="bannerText"></p>
+            <button class="btn btn-small btn-primary" id="bannerAction" type="button" hidden>
+              Find someone new
+            </button>
+          </div>
+
           <section class="screen screen-idle" id="screenIdle" aria-labelledby="idleTitle">
             <p class="screen-kicker">The seat across is empty</p>
             <h2 id="idleTitle">Ready when you are.</h2>
@@ -133,13 +140,6 @@
                 <button class="btn btn-quiet btn-end" id="endBtn" type="button">End chat</button>
               </div>
             </header>
-
-            <div class="chat-banner" id="chatBanner" role="status" hidden>
-              <p id="bannerText"></p>
-              <button class="btn btn-small btn-primary" id="bannerAction" type="button" hidden>
-                Find someone new
-              </button>
-            </div>
 
             <div
               class="messages"

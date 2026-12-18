@@ -2,6 +2,7 @@ import { fileURLToPath, URL } from "node:url";
 import { defineConfig } from "vite";
 
 const root = fileURLToPath(new URL(".", import.meta.url));
+const apiPort = process.env.PORT?.trim() || "3000";
 
 export default defineConfig({
   root,
@@ -10,8 +11,8 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     proxy: {
-      "/api": { target: "http://127.0.0.1:3000" },
-      "/ws": { target: "ws://127.0.0.1:3000", ws: true }
+      "/api": { target: `http://127.0.0.1:${apiPort}` },
+      "/ws": { target: `ws://127.0.0.1:${apiPort}`, ws: true }
     }
   },
   build: {

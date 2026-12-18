@@ -23,6 +23,8 @@ interface UiMessage {
   createdAt: number;
   seq?: number;
   status: MessageStatus;
+  /** Set when the server or transport will never accept this message (for example, too large). */
+  permanent?: boolean;
   order: number;
 }
 
@@ -39,12 +41,14 @@ interface AppState {
   partnerTyping: boolean;
   notice: string;
   maxMessageLength: number;
+  maxRawMessageLength: number;
   bannedUntil: number | null;
   appealSent: boolean;
 }
 
 const TOKEN_KEY = "bal_token";
 const DEFAULT_MAX_LENGTH = 500;
+const DEFAULT_MAX_RAW_LENGTH = 16 * 1024;
 const PENDING_RETRY_MS = 6000;
 const HEARTBEAT_MS = 25_000;
 const END_CONFIRM_MS = 3000;
@@ -131,6 +135,7 @@ const state: AppState = {
   partnerTyping: false,
   notice: "",
   maxMessageLength: DEFAULT_MAX_LENGTH,
+  maxRawMessageLength: DEFAULT_MAX_RAW_LENGTH,
   bannedUntil: null,
   appealSent: false
 };
@@ -169,6 +174,10 @@ const dateTimeFormatter = new Intl.DateTimeFormat(undefined, {
 function nextOrder(): number {
   orderCounter += 1;
   return orderCounter;
+}
+
+function frameBytes(message: ClientMessage): number {
+  return new TextEncoder().encode(JSON.stringify(message)).length;
 }
 
 function socketSend(message: ClientMessage): boolean {
@@ -260,6 +269,12 @@ function connect(): void {
       return;
     }
 
+    if (event.code === 1009) {
+      // The frame exceeded the server's transport limit. Never replay it after reconnect.
+      failPendingMessages(true);
+      showNotice("That message is too long to send. Shorten it and try again.");
+    }
+
     setNet("reconnecting");
     scheduleReconnect();
   });
@@ -336,7 +351,6 @@ function handleServerMessage(message: ServerMessage): void {
       stopTyping();
       disarmEnd();
       disarmBlock();
-      closeReportDialog();
       renderAll(true);
       break;
     case "left":
@@ -503,7 +517,7 @@ function onIncoming(view: MessageView): void {
   state.partnerTyping = false;
   bumpUnreadIfHidden();
   renderChrome();
-  renderMessages(true);
+  renderMessages(false);
 }
 
 function onAck(message: Extract<ServerMessage, { type: "ack" }>): void {
@@ -523,7 +537,7 @@ function onAck(message: Extract<ServerMessage, { type: "ack" }>): void {
     state.messages.filter((candidate) => candidate === entry || candidate.serverId !== message.messageId)
   );
   renderChrome();
-  renderMessages(true);
+  renderMessages(false);
 }
 
 function onError(message: Extract<ServerMessage, { type: "error" }>): void {
@@ -558,7 +572,7 @@ function onError(message: Extract<ServerMessage, { type: "error" }>): void {
   }
 
   showNotice(message.message);
-  if (entry) renderMessages(true);
+  if (entry) renderMessages(false);
   renderChrome();
 }
 
@@ -613,8 +627,7 @@ function transmit(entry: UiMessage): void {
   pendingTimers.set(clientMsgId, timer);
 }
 
-function enqueueMessage(text: string): void {
-  const clientMsgId = makeClientMsgId();
+function enqueueMessage(text: string, clientMsgId: string): void {
   const entry: UiMessage = {
     key: `local:${clientMsgId}`,
     clientMsgId,
@@ -637,17 +650,19 @@ function retryMessage(clientMsgId: string): void {
   );
   if (!entry || entry.status !== "failed" || !canChat()) return;
   entry.status = "pending";
+  entry.permanent = false;
   state.notice = "";
   renderChrome();
   renderMessages(false);
   transmit(entry);
 }
 
-function failPendingMessages(): void {
+function failPendingMessages(permanent = false): void {
   for (const entry of state.messages) {
     if (entry.from === "you" && entry.status === "pending" && entry.clientMsgId) {
       clearPendingTimer(entry.clientMsgId);
       entry.status = "failed";
+      if (permanent) entry.permanent = true;
     }
   }
 }
@@ -839,12 +854,15 @@ function renderBanner(): void {
   let mode: BannerMode = "";
   let actionLabel = "";
 
-  if (state.view === "chat") {
-    if (state.net === "replaced") {
-      text = "This chat is open in another tab or window.";
-      mode = "reconnect";
-      actionLabel = "Use this tab";
-    } else if (state.net !== "online") {
+  if (state.net === "replaced") {
+    text =
+      state.view === "chat"
+        ? "This chat is open in another tab or window."
+        : "This page is open in another tab or window.";
+    mode = "reconnect";
+    actionLabel = "Use this tab";
+  } else if (state.view === "chat") {
+    if (state.net !== "online") {
       text = "Connection lost. Trying to reconnect…";
       mode = "reconnect";
       actionLabel = "Reconnect now";
@@ -921,29 +939,34 @@ function renderComposer(): void {
   refs.sendBtn.disabled = !active || refs.messageInput.value.trim().length === 0;
 
   const inChat = state.view === "chat" && state.net === "online" && state.chatId !== null && !state.chatEnded;
+  // Report and Block stay available for a short window after the chat ends, so
+  // someone who leaves right after breaking a rule can still be reported.
+  const canAct = state.view === "chat" && state.net === "online" && state.chatId !== null;
   refs.findBtn.disabled = state.net !== "online" || isBanned();
   refs.cancelBtn.disabled = state.net !== "online";
   refs.endBtn.disabled = !inChat;
   refs.endBtn.hidden = state.view === "chat" && state.chatEnded;
-  refs.reportBtn.disabled = !inChat;
-  refs.blockBtn.disabled = !inChat;
-  refs.reportBtn.hidden = state.view === "chat" && state.chatEnded;
-  refs.blockBtn.hidden = state.view === "chat" && state.chatEnded;
+  refs.reportBtn.disabled = !canAct;
+  refs.blockBtn.disabled = !canAct;
 }
 
 function renderMessages(scroll: boolean): void {
-  const wasNearBottom =
-    refs.messages.scrollHeight - refs.messages.scrollTop - refs.messages.clientHeight < 96;
+  const box = refs.messages;
+  const wasNearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 96;
+  const previousTop = box.scrollTop;
 
-  for (const row of refs.messages.querySelectorAll(".msg-row")) row.remove();
+  for (const row of box.querySelectorAll(".msg-row")) row.remove();
   refs.emptyChat.hidden = state.messages.length > 0;
 
   for (const entry of state.messages) {
-    refs.messages.append(createMessageRow(entry));
+    box.append(createMessageRow(entry));
   }
 
   if (scroll || wasNearBottom) {
-    refs.messages.scrollTop = refs.messages.scrollHeight;
+    box.scrollTop = box.scrollHeight;
+  } else {
+    // Removing the rows collapsed the scroll height. Restore the reading position.
+    box.scrollTop = Math.min(previousTop, box.scrollHeight);
   }
 }
 
@@ -967,7 +990,13 @@ function createMessageRow(entry: UiMessage): HTMLDivElement {
     const status = document.createElement("span");
     status.className = "msg-status";
     status.textContent =
-      entry.status === "pending" ? "Sending…" : entry.status === "failed" ? "Not sent" : "Sent";
+      entry.status === "pending"
+        ? "Sending…"
+        : entry.status === "failed"
+          ? entry.permanent
+            ? "Too long"
+            : "Not sent"
+          : "Sent";
     meta.append(status);
   }
 
@@ -976,7 +1005,7 @@ function createMessageRow(entry: UiMessage): HTMLDivElement {
   time.textContent = timeFormatter.format(new Date(entry.createdAt));
   meta.append(time);
 
-  if (entry.from === "you" && entry.status === "failed" && canChat() && entry.clientMsgId) {
+  if (entry.from === "you" && entry.status === "failed" && !entry.permanent && canChat() && entry.clientMsgId) {
     const retry = document.createElement("button");
     retry.type = "button";
     retry.className = "retry-btn";
@@ -1079,9 +1108,9 @@ function onEndClick(): void {
 }
 
 function onBlockClick(): void {
-  const inChat =
-    state.view === "chat" && state.net === "online" && state.chatId !== null && !state.chatEnded;
-  if (!inChat) return;
+  const chatId = state.chatId;
+  const canAct = state.view === "chat" && state.net === "online" && chatId !== null;
+  if (!canAct || !chatId) return;
 
   if (!blockArmed) {
     blockArmed = true;
@@ -1093,22 +1122,26 @@ function onBlockClick(): void {
 
   disarmBlock();
   stopTyping();
-  socketSend({ type: "block" });
+  socketSend({ type: "block", chatId });
 }
 
 function onReportClick(): void {
-  const inChat =
-    state.view === "chat" && state.net === "online" && state.chatId !== null && !state.chatEnded;
-  if (!inChat) return;
+  const canAct = state.view === "chat" && state.net === "online" && state.chatId !== null;
+  if (!canAct) return;
   refs.reportForm.reset();
   refs.reportDialog.showModal();
 }
 
 function onReportSubmit(event: SubmitEvent): void {
   event.preventDefault();
+  const chatId = state.chatId;
+  if (!chatId) {
+    closeReportDialog();
+    return;
+  }
   const category = refs.reportCategory.value as ReportCategory;
   const note = refs.reportNote.value.trim();
-  if (!socketSend({ type: "report", category, note })) {
+  if (!socketSend({ type: "report", chatId, category, note })) {
     showNotice("Still offline. Try again when the status says Online.");
     return;
   }
@@ -1157,10 +1190,16 @@ function onComposerSubmit(event: SubmitEvent): void {
     return;
   }
 
+  const clientMsgId = makeClientMsgId();
+  if (frameBytes({ type: "send", clientMsgId, text }) > state.maxRawMessageLength) {
+    showNotice("That message is too long to send. Shorten it and try again.");
+    return;
+  }
+
   clearNotice();
   refs.messageInput.value = "";
   stopTyping();
-  enqueueMessage(text);
+  enqueueMessage(text, clientMsgId);
   renderComposer();
   refs.messageInput.focus();
 }
@@ -1197,11 +1236,17 @@ async function loadPublicConfig(): Promise<void> {
   try {
     const response = await fetch("/api/config", { headers: { Accept: "application/json" } });
     if (!response.ok) return;
-    const config = (await response.json()) as { maxMessageLength?: unknown };
+    const config = (await response.json()) as {
+      maxMessageLength?: unknown;
+      maxRawMessageLength?: unknown;
+    };
     if (typeof config.maxMessageLength === "number" && config.maxMessageLength > 0) {
       state.maxMessageLength = config.maxMessageLength;
-      renderComposer();
     }
+    if (typeof config.maxRawMessageLength === "number" && config.maxRawMessageLength > 0) {
+      state.maxRawMessageLength = config.maxRawMessageLength;
+    }
+    renderComposer();
   } catch {
     // Defaults stay in place when the config request fails.
   }

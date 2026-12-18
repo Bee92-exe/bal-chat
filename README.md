@@ -265,6 +265,8 @@ BAL-Chat is MIT licensed and built to be forked. To run your own copy under your
 
 Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) before you start and follow the [Code of Conduct](CODE_OF_CONDUCT.md). Every pull request runs typecheck, tests, build, CodeQL, and CodeRabbit (with Devin Review stepping in when CodeRabbit skips), and needs the owner's review with all threads resolved before merge.
 
+CodeRabbit only reviews repositories with 10 or more stars automatically. Below that, a maintainer or contributor can ask for a review with `@coderabbitai review`, and Devin Review picks up pull requests that CodeRabbit skips.
+
 Do not report security problems in a public issue. Follow [SECURITY.md](SECURITY.md) and use GitHub's private vulnerability reporting.
 
 ## Roadmap

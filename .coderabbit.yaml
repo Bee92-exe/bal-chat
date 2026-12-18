@@ -1,0 +1,60 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en
+
+reviews:
+  profile: chill
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: true
+
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - main
+
+  path_filters:
+    - "!package-lock.json"
+    - "!web/dist/**"
+    - "!data/**"
+    - "!**/*.db*"
+    - "!**/*.log"
+
+  path_instructions:
+    - path: "src/protocol.ts"
+      instructions: >
+        Wire protocol shared by server and browser. Flag a field changed on one
+        side only, a message type that trusts unvalidated input, and a length or
+        type limit that does not match the check on the other side.
+    - path: "src/chat-service.ts"
+      instructions: >
+        Chat sessions, matching, and safety logic. Flag races between timers and
+        session state, paths that expose a partner's session id or token, and a
+        moderation check that can be skipped by retrying, reconnecting, or
+        leaving the chat first.
+    - path: "src/moderation.ts"
+      instructions: >
+        Rule matching for blocks and reports. Flag rules that can be bypassed
+        with small text changes or that falsely flag normal Bangla or Banglish
+        chat.
+    - path: "src/store.ts"
+      instructions: >
+        SQLite persistence. Flag queries built with string concatenation, writes
+        that must stay atomic but run outside a transaction, and cleanup queries
+        that can delete rows still in use.
+    - path: "src/app.ts"
+      instructions: >
+        HTTP and WebSocket wiring. Flag missing input validation, error
+        responses that leak internal details, and teardown paths that leave
+        sockets or timers running.
+    - path: "web/src/**"
+      instructions: >
+        Browser code that renders user-supplied text. Flag anything that writes
+        to innerHTML, inserts untrusted URLs, or skips the length and size checks
+        the server also enforces.
+    - path: "tests/**"
+      instructions: >
+        Tests run against a real HTTP and WebSocket server with a temporary
+        SQLite database. Flag mocks that replace real socket or database
+        behavior, and tests that can pass when the fix is reverted.

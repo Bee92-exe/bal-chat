@@ -389,9 +389,18 @@ async function powDigestHex(challenge: string, nonce: string): Promise<string> {
   return digestHex(finalDigest);
 }
 
+// The server caps BOT_CHECK_DIFFICULTY at 6 (src/config.ts). Clamp here too, so a
+// malformed challenge frame cannot make the page build a huge prefix or hang.
+const MAX_BOT_CHECK_DIFFICULTY = 6;
+const MAX_CHALLENGE_LENGTH = 128;
+const ZERO_PREFIXES = ["", "0", "00", "000", "0000", "00000", "000000"];
+
 // Find a nonce so the final digest starts with the needed hex zeros.
 async function solveChallenge(challenge: string, difficulty: number): Promise<string> {
-  const prefix = "0".repeat(difficulty);
+  const level = Number.isInteger(difficulty)
+    ? Math.max(0, Math.min(MAX_BOT_CHECK_DIFFICULTY, difficulty))
+    : 0;
+  const prefix = ZERO_PREFIXES[level] ?? "";
   for (let nonce = 0; ; nonce += 1) {
     if ((await powDigestHex(challenge, String(nonce))).startsWith(prefix)) return String(nonce);
   }
@@ -400,6 +409,13 @@ async function solveChallenge(challenge: string, difficulty: number): Promise<st
 async function answerChallenge(challenge: string, difficulty: number): Promise<void> {
   const socket = ws;
   if (!socket || socket.readyState !== WebSocket.OPEN) return;
+  if (
+    typeof challenge !== "string" ||
+    challenge.length === 0 ||
+    challenge.length > MAX_CHALLENGE_LENGTH
+  ) {
+    return;
+  }
   const pow = await solveChallenge(challenge, difficulty);
   if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
   sendHello(socket, pow);

@@ -179,7 +179,7 @@ export class ChatService {
     // A flood of tiny frames is dropped before JSON parsing or any database work.
     if (!state.frameBucket.take()) {
       state.closing = true;
-      this.store.incrementMetric("frame_floods");
+      this.incrementMetricSafely("frame_floods");
       state.conn.send({
         type: "error",
         code: "rate_limited",
@@ -385,7 +385,7 @@ export class ChatService {
     const count = (fresh?.count ?? 0) + 1;
     this.powFailures.set(ip, { count, last: now });
     // One metric row per failure burst, not one per wrong answer.
-    if (count === 1) this.store.incrementMetric("bot_check_failed", 1, now);
+    if (count === 1) this.incrementMetricSafely("bot_check_failed", 1, now);
   }
 
   private allowNewSessionFromIp(ip: string, now = Date.now()): boolean {
@@ -458,7 +458,7 @@ export class ChatService {
       const created = this.store.createSession();
       sessionId = created.session.id;
       tokenOut = created.token;
-      this.store.incrementMetric("sessions");
+      this.incrementMetricSafely("sessions");
     }
 
     // The seat is the browser's long-lived identity. A new seat keeps no friends or backup code.
@@ -827,7 +827,7 @@ export class ChatService {
     const limit = this.messageLimiter.take(`seat:${session.seatId}`, this.effectiveRateLimit(), now);
     if (!limit.allowed) {
       // Count the first hit only, so a flood does not add database work.
-      if (limit.heat === 1) this.store.incrementMetric("rate_limited", 1, now);
+      if (limit.heat === 1) this.incrementMetricSafely("rate_limited", 1, now);
       const wait = Math.max(1, Math.ceil(limit.retryAfterMs / 1000));
       this.sendErrorToSession(
         session,
@@ -1006,7 +1006,7 @@ export class ChatService {
 
   private rejectContent(session: SessionState, clientMsgId: string, message: string, now: number): void {
     this.store.insertBlockedMessage(session.id, clientMsgId, message, now);
-    this.store.incrementMetric("blocked_messages", 1, now);
+    this.incrementMetricSafely("blocked_messages", 1, now);
     this.sendErrorToSession(session, "blocked_content", message, clientMsgId);
   }
 
@@ -1236,7 +1236,7 @@ export class ChatService {
       session.id,
       target.partnerId
     );
-    this.store.incrementMetric("reports");
+    this.incrementMetricSafely("reports");
     this.store.deleteFriendInvitesBetween(session.seatId, target.partnerSeatId);
     this.sendFriendsToSeat(session.seatId);
     this.sendFriendsToSeat(target.partnerSeatId);
@@ -1668,7 +1668,7 @@ export class ChatService {
     const ban = session.ban!;
     if (!this.store.getOpenAppeal(ban.id)) {
       this.store.createAppeal(ban.id, session.id, cleaned);
-      this.store.incrementMetric("appeals");
+      this.incrementMetricSafely("appeals");
     }
     this.send(session, { type: "appeal_received" });
   }

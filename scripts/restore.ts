@@ -70,11 +70,16 @@ function main(): void {
   // A stopped database can still have WAL files after a crash. Checkpoint it
   // first so old frames cannot be replayed into the restored database.
   if (existsSync(target)) {
-    const existing = new Database(target);
     try {
-      existing.pragma("wal_checkpoint(TRUNCATE)");
-    } finally {
-      existing.close();
+      const existing = new Database(target);
+      try {
+        existing.pragma("wal_checkpoint(TRUNCATE)");
+      } finally {
+        existing.close();
+      }
+    } catch (error) {
+      // A file that is not a database has no WAL frames to replay; the swap replaces it.
+      if ((error as { code?: string }).code !== "SQLITE_NOTADB") throw error;
     }
     for (const suffix of ["-wal", "-shm"]) {
       if (existsSync(target + suffix)) {

@@ -124,6 +124,17 @@ describe("legacy database migration", () => {
       const seatB = store.createSeat();
       store.addFriendInvite(seatA.seat.id, seatB.seat.id, "session-a", now);
       expect(store.getFriendInvite(seatA.seat.id, seatB.seat.id)).toEqual({ fromSession: "session-a" });
+
+      // Legacy blocks convert once: a later seat change on s2 must not create a new block.
+      const newSeat = store.createSeat();
+      store.setSessionSeat("s2", newSeat.seat.id);
+      const reopened = new Store(path);
+      try {
+        expect(reopened.isSeatBlockedEither(s1.seatId!, s2.seatId!)).toBe(true);
+        expect(reopened.isSeatBlockedEither(s1.seatId!, newSeat.seat.id)).toBe(false);
+      } finally {
+        reopened.close();
+      }
     } finally {
       store.close();
     }

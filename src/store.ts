@@ -209,6 +209,11 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  name TEXT PRIMARY KEY,
+  applied_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
   id TEXT PRIMARY KEY,
   at INTEGER NOT NULL,
@@ -332,6 +337,10 @@ export class Store {
           `UPDATE ${table} SET seat_id = (SELECT seat_id FROM sessions WHERE sessions.id = ${table}.session_id) WHERE seat_id IS NULL`
         );
       }
+      // Seat-leading indexes cover isBanned, countStrikesSince, and countBansSince.
+      this.db.exec("CREATE INDEX IF NOT EXISTS idx_bans_seat ON bans(seat_id, expires_at)");
+      this.db.exec("CREATE INDEX IF NOT EXISTS idx_bans_seat_created ON bans(seat_id, created_at)");
+      this.db.exec("CREATE INDEX IF NOT EXISTS idx_strikes_seat ON strikes(seat_id, created_at)");
 
       // Reports remember seats, so auto-pause counts different seats, not sessions.
       const reportColumns = this.db.prepare("PRAGMA table_info(reports)").all() as Array<{ name: string }>;
@@ -369,16 +378,25 @@ export class Store {
       );
 
       // Blocks made before seats keep blocking across tabs after the upgrade.
-      this.db.exec(
-        `INSERT OR IGNORE INTO seat_blocks (blocker_seat, blocked_seat, created_at)
-         SELECT blocker.seat_id, blocked.seat_id, blocks.created_at
-         FROM blocks
-         JOIN sessions blocker ON blocker.id = blocks.blocker_session
-         JOIN sessions blocked ON blocked.id = blocks.blocked_session
-         WHERE blocker.seat_id IS NOT NULL
-           AND blocked.seat_id IS NOT NULL
-           AND blocker.seat_id != blocked.seat_id`
-      );
+      // This runs once: later opens must not re-map old blocks to seats a session moved to.
+      const blocksMigrated = this.db
+        .prepare("SELECT 1 AS hit FROM schema_migrations WHERE name = 'blocks_to_seat_blocks'")
+        .get();
+      if (blocksMigrated === undefined) {
+        this.db.exec(
+          `INSERT OR IGNORE INTO seat_blocks (blocker_seat, blocked_seat, created_at)
+           SELECT blocker.seat_id, blocked.seat_id, blocks.created_at
+           FROM blocks
+           JOIN sessions blocker ON blocker.id = blocks.blocker_session
+           JOIN sessions blocked ON blocked.id = blocks.blocked_session
+           WHERE blocker.seat_id IS NOT NULL
+             AND blocked.seat_id IS NOT NULL
+             AND blocker.seat_id != blocked.seat_id`
+        );
+        this.db
+          .prepare("INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)")
+          .run("blocks_to_seat_blocks", Date.now());
+      }
 
       // Invites remember the tab that sent them, so acceptance resolves to that tab.
       const inviteColumns = this.db.prepare("PRAGMA table_info(friend_invites)").all() as Array<{ name: string }>;

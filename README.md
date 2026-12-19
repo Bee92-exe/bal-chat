@@ -736,7 +736,7 @@ bal-chat/
 
 ## Status & roadmap
 
-Phases 0–5 are merged and covered by tests: foundations, core random chat, safety tools, comfort features (friends, invites, backup codes), operations (admin, audit, metrics, backup/restore), and hardening (bot check, adaptive rate limits, load test). The phase plans live in [`docs/plans/`](docs/plans/).
+Phases 0–5 are merged and covered by tests: foundations, core random chat, safety tools, comfort features (friends, invites, backup codes), operations (admin, audit, metrics, backup/restore), and hardening (bot check, adaptive rate limits, load test).
 
 Known limits, by design: single-node only (one process, one SQLite file), text only, no accounts or profiles. The step-by-step path to multi-node — shared state, Postgres, message bus, leader-only jobs — is documented in [docs/scaling.md](docs/scaling.md) for when a deployment outgrows one box.
 

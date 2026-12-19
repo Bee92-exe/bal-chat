@@ -1,6 +1,6 @@
 # BAL-Chat — Design
 
-This file records the visual direction used for the Phase 1 page. It follows the context-file habit from Impeccable and the audit-then-direction habit from unslop.
+This file records the visual direction of the bundled reference client (`web/`). If you fork BAL-Chat and restyle the page, this is the system you are replacing — tokens, states, motion, and accessibility rules in one place.
 
 ## Direction
 

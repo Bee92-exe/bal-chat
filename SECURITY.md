@@ -46,9 +46,9 @@ The server and the web page in this repository. Examples of issues that matter h
 
 ## Out of scope
 
-- Missing features that the README already lists as later phases: per-IP limits, CAPTCHA and bot checks, end-to-end encryption, admin tools, multi-node sync.
+- Missing features the README already lists as deliberate non-goals or future work: end-to-end encryption, accounts and profiles, voice or video, group chat, multi-node sync.
 - Reports about the app not being encrypted in transit when you deploy it without a TLS reverse proxy. The README says to put one in front.
-- Traffic-volume denial of service against your own deployment. Per-IP throttling is a later phase.
+- Traffic-volume denial of service against your own deployment beyond the built-in per-IP and per-seat limits. Put a reverse proxy or CDN in front for network-level floods.
 - Self-XSS, social engineering, or physical access to a device.
 - Vulnerabilities in dependencies that Dependabot already reports. Report those upstream; Dependabot opens a PR here.
 - Automated scanner output with no explanation or reproduction.

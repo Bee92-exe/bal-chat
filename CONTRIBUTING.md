@@ -4,7 +4,7 @@ Thanks for wanting to help. BAL-Chat is a small, calm chat app, and the goal is 
 
 ## Before you start
 
-- Read [PRODUCT.md](PRODUCT.md) for the product principles and [DESIGN.md](DESIGN.md) for the visual direction.
+- Read the [README](README.md) for what BAL-Chat is and who it is for, and [DESIGN.md](DESIGN.md) for the visual direction of the reference client.
 - Open an issue before starting a large change (new feature, protocol change, new dependency, schema change). Small fixes and docs can go straight to a PR.
 - Security problems do **not** go in issues or PRs. Follow [SECURITY.md](SECURITY.md).
 - This project follows the [Code of Conduct](CODE_OF_CONDUCT.md).

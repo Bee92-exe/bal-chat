@@ -1,5 +1,5 @@
 name: Feature request
-description: Suggest a change that fits the product principles in PRODUCT.md.
+description: Suggest a change that fits the product principles in the README and CONTRIBUTING.md.
 labels: ["enhancement"]
 body:
   - type: textarea
@@ -19,14 +19,15 @@ body:
   - type: dropdown
     id: roadmap
     attributes:
-      label: Roadmap phase
-      description: See the roadmap in README.md. Pick the closest one.
+      label: Area
+      description: See the status and roadmap in README.md. Pick the closest one.
       options:
-        - Phase 3 — Comfort features
-        - Phase 4 — Operations
-        - Phase 5 — Hardening
-        - Phase 6 — Launch
-        - Not on the roadmap yet
+        - Matching or chat experience
+        - Safety and moderation
+        - Operations and self-hosting
+        - Hardening and abuse controls
+        - Reference client or design
+        - Not sure
     validations:
       required: true
   - type: checkboxes
@@ -35,7 +36,7 @@ body:
       label: Product principles
       description: BAL-Chat is calm, honest, two-people-only, easy to leave, and safe by default.
       options:
-        - label: This idea keeps the product principles in PRODUCT.md intact.
+        - label: This idea keeps the product principles intact — no accounts, no profiles, two people only, safe by default.
           required: true
         - label: I understand this is a volunteer project and a suggestion may wait or be declined.
           required: false

@@ -27,6 +27,8 @@ grab it, customise it, and run your own.
 [Reuse it](#reuse-it) ·
 [Contributing](#contributing--security)
 
+🇧🇩 [বাংলায় পড়ুন](README.bn.md)
+
 </div>
 
 ---

@@ -290,7 +290,7 @@ function toBan(row: Record<string, unknown>): BanRecord {
 export class Store {
   readonly db: Database.Database;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, private readonly nowFn: () => number = () => Date.now()) {
     if (dbPath !== ":memory:") {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
@@ -395,7 +395,7 @@ export class Store {
         );
         this.db
           .prepare("INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)")
-          .run("blocks_to_seat_blocks", Date.now());
+          .run("blocks_to_seat_blocks", this.nowFn());
       }
 
       // Invites remember the tab that sent them, so acceptance resolves to that tab.
@@ -407,7 +407,7 @@ export class Store {
     migrate();
   }
 
-  createSession(now = Date.now()): { session: SessionRecord; token: string } {
+  createSession(now = this.nowFn()): { session: SessionRecord; token: string } {
     const id = randomUUID();
     const token = randomBytes(32).toString("base64url");
     const tokenHash = hashToken(token);
@@ -419,7 +419,7 @@ export class Store {
     return { session: { id, tokenHash, createdAt: now, lastSeenAt: now }, token };
   }
 
-  findSessionByToken(token: string, now = Date.now()): SessionRecord | undefined {
+  findSessionByToken(token: string, now = this.nowFn()): SessionRecord | undefined {
     const row = this.db
       .prepare("SELECT id, token_hash, created_at, last_seen_at FROM sessions WHERE token_hash = ?")
       .get(hashToken(token)) as Record<string, unknown> | undefined;
@@ -430,7 +430,7 @@ export class Store {
     return { ...toSession(row), lastSeenAt: now };
   }
 
-  touchSession(sessionId: string, now = Date.now()): void {
+  touchSession(sessionId: string, now = this.nowFn()): void {
     this.db.prepare("UPDATE sessions SET last_seen_at = ? WHERE id = ?").run(now, sessionId);
   }
 
@@ -457,7 +457,7 @@ export class Store {
   // --- Comfort: seats, backup codes, friends --------------------------------
 
   /** A seat is the long-lived identity behind a browser. Sessions are tabs. */
-  createSeat(now = Date.now()): { seat: SeatRecord; token: string } {
+  createSeat(now = this.nowFn()): { seat: SeatRecord; token: string } {
     const id = randomUUID();
     this.db
       .prepare("INSERT INTO seats (id, created_at, last_seen_at) VALUES (?, ?, ?)")
@@ -466,7 +466,7 @@ export class Store {
     return { seat: { id, createdAt: now, lastSeenAt: now }, token };
   }
 
-  addSeatToken(seatId: string, now = Date.now()): string {
+  addSeatToken(seatId: string, now = this.nowFn()): string {
     const token = randomBytes(32).toString("base64url");
     this.db
       .prepare("INSERT INTO seat_tokens (token_hash, seat_id, created_at) VALUES (?, ?, ?)")
@@ -481,7 +481,7 @@ export class Store {
     return row ? toSeat(row) : undefined;
   }
 
-  findSeatByToken(token: string, now = Date.now()): SeatRecord | undefined {
+  findSeatByToken(token: string, now = this.nowFn()): SeatRecord | undefined {
     const row = this.db
       .prepare(
         `SELECT seats.id, seats.created_at, seats.last_seen_at
@@ -494,7 +494,7 @@ export class Store {
     return { ...toSeat(row), lastSeenAt: now };
   }
 
-  touchSeat(seatId: string, now = Date.now()): void {
+  touchSeat(seatId: string, now = this.nowFn()): void {
     this.db.prepare("UPDATE seats SET last_seen_at = ? WHERE id = ?").run(now, seatId);
   }
 
@@ -520,7 +520,7 @@ export class Store {
     return run();
   }
 
-  setBackupCode(seatId: string, codeHash: string, now = Date.now()): void {
+  setBackupCode(seatId: string, codeHash: string, now = this.nowFn()): void {
     this.db
       .prepare(
         `INSERT INTO backup_codes (seat_id, code_hash, created_at) VALUES (?, ?, ?)
@@ -540,7 +540,7 @@ export class Store {
     return row ? toSeat(row) : undefined;
   }
 
-  addFriendRequest(fromSeat: string, toSeat: string, now = Date.now()): void {
+  addFriendRequest(fromSeat: string, toSeat: string, now = this.nowFn()): void {
     if (fromSeat === toSeat) return;
     this.db
       .prepare(
@@ -585,7 +585,7 @@ export class Store {
     return rows.map((row) => row.to_seat);
   }
 
-  addFriendship(aSeat: string, bSeat: string, now = Date.now()): void {
+  addFriendship(aSeat: string, bSeat: string, now = this.nowFn()): void {
     if (aSeat === bSeat) return;
     const [first, second] = aSeat < bSeat ? [aSeat, bSeat] : [bSeat, aSeat];
     this.db
@@ -608,7 +608,7 @@ export class Store {
       .run(first, second);
   }
 
-  addFriendInvite(fromSeat: string, toSeat: string, fromSession: string | null = null, now = Date.now()): void {
+  addFriendInvite(fromSeat: string, toSeat: string, fromSession: string | null = null, now = this.nowFn()): void {
     if (fromSeat === toSeat) return;
     this.db
       .prepare(
@@ -655,7 +655,7 @@ export class Store {
   }
 
   /** Only the seat that removed the friend may undo it. */
-  recordFriendRemoval(seatId: string, friendSeat: string, now = Date.now()): void {
+  recordFriendRemoval(seatId: string, friendSeat: string, now = this.nowFn()): void {
     this.db
       .prepare(
         `INSERT INTO friend_removals (seat_id, friend_seat, removed_at) VALUES (?, ?, ?)
@@ -692,7 +692,7 @@ export class Store {
     return rows.map((row) => row.friend_id);
   }
 
-  createChat(aSession: string, bSession: string, aSeat: string | null = null, bSeat: string | null = null, now = Date.now()): ChatRecord {
+  createChat(aSession: string, bSession: string, aSeat: string | null = null, bSeat: string | null = null, now = this.nowFn()): ChatRecord {
     const id = randomUUID();
     this.db
       .prepare("INSERT INTO chats (id, a_session, b_session, a_seat, b_seat, created_at) VALUES (?, ?, ?, ?, ?, ?)")
@@ -701,13 +701,13 @@ export class Store {
     return { id, aSession, bSession, aSeat, bSeat, createdAt: now, endedAt: null, endReason: null };
   }
 
-  endChat(chatId: string, reason: string, now = Date.now()): void {
+  endChat(chatId: string, reason: string, now = this.nowFn()): void {
     this.db
       .prepare("UPDATE chats SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL")
       .run(now, reason, chatId);
   }
 
-  endAllActiveChats(reason: string, now = Date.now()): number {
+  endAllActiveChats(reason: string, now = this.nowFn()): number {
     const result = this.db
       .prepare("UPDATE chats SET ended_at = ?, end_reason = ? WHERE ended_at IS NULL")
       .run(now, reason);
@@ -761,7 +761,7 @@ export class Store {
     senderSession: string,
     clientMsgId: string,
     body: string,
-    now = Date.now()
+    now = this.nowFn()
   ): { message: MessageRecord; duplicate: boolean } {
     const run = this.db.transaction(() => {
       const existing = this.findMessageByClientId(senderSession, clientMsgId);
@@ -827,7 +827,7 @@ export class Store {
   // --- Safety: strikes, bans, appeals, blocks, reports, settings ------------
 
   /** Safety rows belong to the seat, so a new tab does not reset strikes or pauses. */
-  addStrike(sessionId: string, seatId: string, tier: number, category: string, now = Date.now()): string {
+  addStrike(sessionId: string, seatId: string, tier: number, category: string, now = this.nowFn()): string {
     const id = randomUUID();
     this.db
       .prepare(
@@ -844,7 +844,7 @@ export class Store {
     return row.count;
   }
 
-  createBan(sessionId: string, seatId: string, reason: string, expiresAt: number, now = Date.now()): BanRecord {
+  createBan(sessionId: string, seatId: string, reason: string, expiresAt: number, now = this.nowFn()): BanRecord {
     const ban: BanRecord = { id: randomUUID(), sessionId, reason, createdAt: now, expiresAt };
     this.db
       .prepare(
@@ -854,7 +854,7 @@ export class Store {
     return ban;
   }
 
-  getActiveBan(seatId: string, now = Date.now()): BanRecord | undefined {
+  getActiveBan(seatId: string, now = this.nowFn()): BanRecord | undefined {
     const row = this.db
       .prepare(
         `SELECT id, session_id, reason, created_at, expires_at
@@ -890,7 +890,7 @@ export class Store {
     };
   }
 
-  createAppeal(banId: string, sessionId: string, text: string, now = Date.now()): AppealRecord {
+  createAppeal(banId: string, sessionId: string, text: string, now = this.nowFn()): AppealRecord {
     const appeal: AppealRecord = {
       id: randomUUID(),
       banId,
@@ -909,7 +909,7 @@ export class Store {
    * Remember a moderation rejection per (session, clientMsgId) so a retried
    * blocked message replays the same reply instead of adding another strike.
    */
-  insertBlockedMessage(sessionId: string, clientMsgId: string, message: string, now = Date.now()): void {
+  insertBlockedMessage(sessionId: string, clientMsgId: string, message: string, now = this.nowFn()): void {
     this.db
       .prepare(
         `INSERT OR IGNORE INTO blocked_messages (session_id, client_msg_id, message, created_at)
@@ -925,14 +925,14 @@ export class Store {
     return row ? { message: row.message } : undefined;
   }
 
-  addBlock(blockerSession: string, blockedSession: string, now = Date.now()): void {
+  addBlock(blockerSession: string, blockedSession: string, now = this.nowFn()): void {
     if (blockerSession === blockedSession) return;
     this.db
       .prepare("INSERT OR IGNORE INTO blocks (blocker_session, blocked_session, created_at) VALUES (?, ?, ?)")
       .run(blockerSession, blockedSession, now);
   }
 
-  addSeatBlock(blockerSeat: string, blockedSeat: string, now = Date.now()): void {
+  addSeatBlock(blockerSeat: string, blockedSeat: string, now = this.nowFn()): void {
     if (blockerSeat === blockedSeat) return;
     this.db
       .prepare(
@@ -980,7 +980,7 @@ export class Store {
 
   addReport(
     report: Omit<ReportRecord, "id" | "createdAt">,
-    now = Date.now()
+    now = this.nowFn()
   ): ReportRecord {
     const record: ReportRecord = { id: randomUUID(), ...report, createdAt: now };
     // Prefer the seats captured by the caller (the chat's seats). Older callers
@@ -1016,7 +1016,7 @@ export class Store {
     report: Omit<ReportRecord, "id" | "createdAt">,
     blockerSession: string,
     blockedSession: string,
-    now = Date.now()
+    now = this.nowFn()
   ): ReportRecord {
     const run = this.db.transaction(() => {
       const record = this.addReport(report, now);
@@ -1037,7 +1037,7 @@ export class Store {
     return Object.fromEntries(rows.map((row) => [row.key, row.value]));
   }
 
-  countActiveBans(now = Date.now()): number {
+  countActiveBans(now = this.nowFn()): number {
     const row = this.db
       .prepare("SELECT COUNT(DISTINCT COALESCE(seat_id, session_id)) AS count FROM bans WHERE expires_at > ?")
       .get(now) as { count: number };
@@ -1107,7 +1107,7 @@ export class Store {
   resolveAppeal(
     appealId: string,
     action: "lift" | "dismiss",
-    now = Date.now()
+    now = this.nowFn()
   ): { banId: string; seatId: string | null } | null {
     const run = this.db.transaction(() => {
       const row = this.db
@@ -1143,7 +1143,7 @@ export class Store {
 
   // --- Operations: audit log, metrics, auto rules -----------------------------
 
-  addAudit(actor: string, action: string, detail: unknown = {}, now = Date.now()): void {
+  addAudit(actor: string, action: string, detail: unknown = {}, now = this.nowFn()): void {
     const text = typeof detail === "string" ? detail : JSON.stringify(detail ?? {});
     this.db
       .prepare("INSERT INTO audit_log (id, at, actor, action, detail) VALUES (?, ?, ?, ?, ?)")
@@ -1165,7 +1165,7 @@ export class Store {
     });
   }
 
-  incrementMetric(name: string, delta = 1, now = Date.now()): void {
+  incrementMetric(name: string, delta = 1, now = this.nowFn()): void {
     const day = new Date(now).toISOString().slice(0, 10);
     this.db
       .prepare(
@@ -1176,7 +1176,7 @@ export class Store {
   }
 
   /** Totals per event for the last `days` days, counted per UTC day. */
-  getMetrics(days = 7, now = Date.now()): { days: number; totals: Record<string, number> } {
+  getMetrics(days = 7, now = this.nowFn()): { days: number; totals: Record<string, number> } {
     const since = new Date(now - (days - 1) * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
     const rows = this.db
       .prepare(
@@ -1237,7 +1237,7 @@ export class Store {
    * with a live connection are never deleted. Returns chats removed.
    */
   cleanup(cutoff: number, liveSessionIds: readonly string[] = []): number {
-    const now = Date.now();
+    const now = this.nowFn();
     const run = this.db.transaction(() => {
       const removed = this.db.prepare("DELETE FROM chats WHERE ended_at IS NOT NULL AND ended_at < ?").run(cutoff);
       // Pause history backs the 30-day escalation window, so keep expired pauses for that long.

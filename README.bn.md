@@ -13,7 +13,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Node](https://img.shields.io/badge/node-%3E%3D22-5FA04E)
 ![TypeScript](https://img.shields.io/badge/TypeScript-7-3178C6)
-![Tests](https://img.shields.io/badge/tests-94%20integration-brightgreen)
+![Tests](https://img.shields.io/badge/tests-98%20integration-brightgreen)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-orange.svg)](CONTRIBUTING.md)
 
 [দ্রুত শুরু](#quick-start) ·
@@ -80,7 +80,7 @@
 | Real-time | **`ws` 8** (raw WebSocket) | `/ws`-এ ছোট JSON প্রোটোকল; ক্লায়েন্টের জন্য কোনো framework lock-in নেই |
 | ডেটাবেস | **SQLite (WAL)** via `better-sqlite3` | একটি ফাইল, in-place migration, online backup; বাইরের সার্ভিস লাগে না |
 | রেফারেন্স ক্লায়েন্ট | **Plain TypeScript + Vite 8**, কোনো framework নেই | ঐচ্ছিক UI যা মুছে ফেলা বা বদলানো যায়; self-hosted ফন্ট |
-| টেস্ট | **Vitest 5** — 94টি integration test | অস্থায়ী SQLite DB-র বিপরীতে আসল HTTP + WebSocket socket |
+| টেস্ট | **Vitest 5** — 98টি integration test | অস্থায়ী SQLite DB-র বিপরীতে আসল HTTP + WebSocket socket |
 | Ops | **Docker / Compose**, backup · restore · load-test স্ক্রিপ্ট | একটি container, ডিফল্টে loopback bind, non-root |
 | Tooling | dev/স্ক্রিপ্টের জন্য `tsx`, GitHub Actions CI, Dependabot, CodeQL | প্রতিটি PR-এ typecheck + test + build |
 
@@ -674,14 +674,16 @@ ws.onmessage = (event) => {
 
 ```bash
 npm run typecheck # server, tests, and web type check
-npm test # 94 integration tests against a real HTTP + WebSocket server and temp SQLite
+npm test # 98 integration tests against a real HTTP + WebSocket server and temp SQLite
 npm run build # compiles the server and builds the reference page into web/dist
 ```
 
 টেস্টগুলো আসল socket ও একটি অস্থায়ী ডেটাবেস ব্যবহার করে; chat service-কে mock করা হয় না।
 
+Seeded simulation একটি নির্দিষ্ট seed সেট ব্যবহার করে। একটি seed আবার চালাতে `SIM_SEED=7 npx vitest run tests/simulation.test.ts` চালান।
+
 <details>
-<summary>টেস্ট ফাইল (১৫টি ফাইল, ৯৪টি টেস্ট)</summary>
+<summary>টেস্ট ফাইল (১৮টি ফাইল, ৯৮টি টেস্ট)</summary>
 
 | ফাইল | যা covered |
 | --- | --- |
@@ -700,6 +702,9 @@ npm run build # compiles the server and builds the reference page into web/dist
 | `tests/reliability.test.ts` | Seat auto-pause, adaptive bucket, shared seat bucket, cooldown, queue সীমা, write queue, bot-check খরচ, eviction জুড়ে lock |
 | `tests/migrations.test.ts` | পুরোনো ডেটাবেসে স্ট্রাইক, pause, report, চ্যাট seat ও block backfill-এর আগে seat বসে |
 | `tests/lock.test.ts` | একক-মালিক ডেটাবেস lock, মালিক বদলেও স্থির lock ফাইল, ডেটাবেস নয় এমন lock প্রত্যাখ্যান |
+| `tests/simulation.test.ts` | Fake clock-এ seeded simulation: নিজের সাথে match নয়, blocked seat-এর সাথে match নয়, এক session দুই chat-এ নয়, retry-তে duplicate নয়, sequence gap নয়, একই seed হুবহু replay |
+| `tests/log-redaction.test.ts` | লগে admin token, session বা seat token, backup code, message body বা report note থাকে না |
+| `tests/crash-safety.test.ts` | Server hard-kill, ডেটাবেস integrity, restart-এ খোলা chat বন্ধ হয়, saved session ও retry কাজ করে |
 
 </details>
 

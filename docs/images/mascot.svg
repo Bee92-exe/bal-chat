@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 380" role="img" aria-label="Balu, the BAL-Chat mascot: a cheeky speech bubble in sunglasses and a fake moustache">
+  <title>Balu — two strangers, zero names, one very suspicious moustache</title>
+  <!-- floating typing dots -->
+  <circle cx="392" cy="52" r="10" fill="#e2905c"/>
+  <circle cx="426" cy="40" r="13" fill="#e2905c" opacity="0.75"/>
+  <circle cx="60" cy="66" r="8" fill="#1f4d43" opacity="0.35"/>
+  <circle cx="34" cy="96" r="6" fill="#1f4d43" opacity="0.25"/>
+  <!-- speech bubble body -->
+  <path d="M96 62 h288 a44 44 0 0 1 44 44 v132 a44 44 0 0 1 -44 44 H196 l-58 52 10 -52 h-52 a44 44 0 0 1 -44 -44 V106 a44 44 0 0 1 44 -44 z"
+        fill="#1f4d43"/>
+  <!-- belly shine -->
+  <ellipse cx="150" cy="104" rx="58" ry="26" fill="#ffffff" opacity="0.10" transform="rotate(-14 150 104)"/>
+  <!-- cheeks -->
+  <circle cx="128" cy="206" r="17" fill="#e2905c" opacity="0.55"/>
+  <circle cx="352" cy="206" r="17" fill="#e2905c" opacity="0.55"/>
+  <!-- sunglasses -->
+  <path d="M104 138 h272" stroke="#12211d" stroke-width="12" stroke-linecap="round"/>
+  <rect x="118" y="126" width="96" height="62" rx="28" fill="#12211d"/>
+  <rect x="266" y="126" width="96" height="62" rx="28" fill="#12211d"/>
+  <path d="M214 142 q26 -14 52 0" fill="none" stroke="#12211d" stroke-width="11" stroke-linecap="round"/>
+  <path d="M134 176 l34 -38 M282 176 l34 -38" stroke="#f7f1e6" stroke-width="9" stroke-linecap="round" opacity="0.85"/>
+  <!-- fake moustache -->
+  <path d="M240 216 C 216 196, 168 196, 146 220 C 168 216, 178 228, 196 236 C 216 244, 232 236, 240 228 C 248 236, 264 244, 284 236 C 302 228, 312 216, 334 220 C 312 196, 264 196, 240 216 z"
+        fill="#e2905c"/>
+  <!-- cheeky smirk under the moustache -->
+  <path d="M214 258 q30 16 58 -4" fill="none" stroke="#f7f1e6" stroke-width="8" stroke-linecap="round"/>
+  <!-- red badge dot (a little flag nod) -->
+  <circle cx="388" cy="262" r="17" fill="#c8102e" stroke="#f7f1e6" stroke-width="5"/>
+  <!-- waving arm (right) -->
+  <path d="M404 208 C 436 196, 450 168, 444 136" fill="none" stroke="#1f4d43" stroke-width="17" stroke-linecap="round"/>
+  <circle cx="443" cy="124" r="17" fill="#f7f1e6" stroke="#1f4d43" stroke-width="6"/>
+  <path d="M430 110 l-8 -13 M444 107 l-1 -16 M457 112 l8 -12" stroke="#1f4d43" stroke-width="6" stroke-linecap="round"/>
+  <!-- thumbs-up arm (left) -->
+  <path d="M76 224 C 54 240, 44 260, 44 282" fill="none" stroke="#1f4d43" stroke-width="17" stroke-linecap="round"/>
+  <circle cx="44" cy="292" r="16" fill="#f7f1e6" stroke="#1f4d43" stroke-width="6"/>
+  <path d="M44 292 l0 -20" stroke="#1f4d43" stroke-width="7" stroke-linecap="round"/>
+  <!-- feet -->
+  <ellipse cx="176" cy="352" rx="34" ry="12" fill="#12211d"/>
+  <ellipse cx="304" cy="352" rx="34" ry="12" fill="#12211d"/>
+</svg>

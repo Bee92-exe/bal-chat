@@ -1,12 +1,46 @@
+<div align="center">
+
+<img src="docs/images/mascot.svg" alt="Balu, the BAL-Chat mascot — a cheeky speech bubble in sunglasses and a fake moustache" width="300">
+
 # BAL-Chat
+
+**Two strangers. Zero names. One very suspicious moustache.**
+
+A small, reusable, open-source server for anonymous one-to-one text chat —<br>
+grab it, customise it, and run your own.
 
 [![CI](https://github.com/Bee92-exe/bal-chat/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Bee92-exe/bal-chat/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Node](https://img.shields.io/badge/node-%3E%3D22-5FA04E)
+![TypeScript](https://img.shields.io/badge/TypeScript-7-3178C6)
+![Tests](https://img.shields.io/badge/tests-94%20integration-brightgreen)
+[![PRs welcome](https://img.shields.io/badge/PRs-welcome-orange.svg)](CONTRIBUTING.md)
 
-**A small, reusable server for anonymous one-to-one text chat.** Protocol-first WebSocket server in TypeScript: random matching, reconnect grace, duplicate-safe retries, seat-based moderation, admin tools, and edge hardening — in one Node.js process with one SQLite file. Bring your own client; a plain TypeScript web page is included as an optional reference UI.
+[Quick start](#quick-start) ·
+[Snapshots](#snapshots) ·
+[Tech stack](#tech-stack) ·
+[Architecture](#architecture) ·
+[Protocol](#websocket-protocol) ·
+[Safety](#safety--moderation) ·
+[Configuration](#configuration) ·
+[Deploy](#deploy--scale) ·
+[Reuse it](#reuse-it) ·
+[Contributing](#contributing--security)
+
+</div>
 
 ---
+
+**BAL-Chat** is a protocol-first WebSocket server in TypeScript: random matching, reconnect grace, duplicate-safe retries, seat-based moderation, admin tools, and edge hardening — in one Node.js process with one SQLite file. Bring your own client; a plain TypeScript web page is included as an optional reference UI.
+
+### Who is this for?
+
+- **Universities and student clubs** that keep rebuilding the same anonymous chat for their campus — deploy this instead, brand it, and spend your time on your community, not on WebSocket plumbing.
+- **Indie builders** who want a safe-by-default anonymous chat backend without accounts, Redis, or a message broker.
+- **Anyone learning** real-time systems: the codebase is small, typed end to end, and covered by integration tests against real sockets.
+
+It is MIT-licensed on purpose: fork it, rename it, restyle it, make it yours. Keep the licence notice, and the moustache is optional.
+
 
 ## Snapshots
 
@@ -29,6 +63,25 @@ The bundled reference client (optional — the server works with any WebSocket c
 - **No accounts.** A tab gets a random session token; a browser gets a long-lived seat token. The server stores only SHA-256 hashes.
 - **Built for abuse.** Adaptive token buckets, per-IP caps, frame limits, origin checks, proof-of-work bot check, queue caps, and a bounded write queue.
 - **Runs anywhere Node runs.** One process, one SQLite file (WAL), a Dockerfile, and a Compose file. No Redis, no message broker, no external services.
+
+---
+
+## Tech stack
+
+| Layer | Choice | Why |
+| --- | --- | --- |
+| Runtime | **Node.js ≥ 22** | One process owns live chats, queue, timers, and counters |
+| Language | **TypeScript 7** (strict, ESM) | Shared protocol types between server, client, and tests |
+| HTTP server | **Fastify 5** + `@fastify/static` | Static client, `/api`, `/admin`, security headers, timeouts |
+| Real-time | **`ws` 8** (raw WebSocket) | Small JSON protocol on `/ws`; no framework lock-in for clients |
+| Database | **SQLite (WAL)** via `better-sqlite3` | One file, in-place migrations, online backup; no external services |
+| Reference client | **Plain TypeScript + Vite 8**, no framework | Optional UI you can delete or replace; self-hosted fonts |
+| Tests | **Vitest 5** — 94 integration tests | Real HTTP + WebSocket sockets against a temporary SQLite DB |
+| Ops | **Docker / Compose**, backup · restore · load-test scripts | Single container, loopback bind by default, non-root |
+| Tooling | `tsx` for dev/scripts, GitHub Actions CI, Dependabot, CodeQL | Typecheck + tests + build on every PR |
+
+No Redis, no message broker, no accounts service, no analytics. If Node runs there, BAL-Chat runs there.
+
 
 ---
 
@@ -670,7 +723,7 @@ bal-chat/
 ├─ tests/                    Vitest integration tests and helpers
 ├─ web/                      Optional reference client (Vite, no framework)
 ├─ docs/
-│  ├─ images/                README screenshots
+│  ├─ images/                README screenshots and mascot.svg (Balu)
 │  └─ scaling.md             Single-node limits and multi-node plan
 ├─ Dockerfile, docker-compose.yml, .env.example
 ├─ CONTRIBUTING.md, CODE_OF_CONDUCT.md, SECURITY.md, LICENSE
@@ -678,6 +731,15 @@ bal-chat/
 ```
 
 </details>
+
+---
+
+## Status & roadmap
+
+Phases 0–5 are merged and covered by tests: foundations, core random chat, safety tools, comfort features (friends, invites, backup codes), operations (admin, audit, metrics, backup/restore), and hardening (bot check, adaptive rate limits, load test). The phase plans live in [`docs/plans/`](docs/plans/).
+
+Known limits, by design: single-node only (one process, one SQLite file), text only, no accounts or profiles. The step-by-step path to multi-node — shared state, Postgres, message bus, leader-only jobs — is documented in [docs/scaling.md](docs/scaling.md) for when a deployment outgrows one box.
+
 
 ---
 

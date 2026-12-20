@@ -204,7 +204,7 @@ export class ChatService {
       challenge: null,
       challengeDifficulty: 0,
       challengeIssuedAt: 0,
-      frameBucket: new TokenBucket(FRAME_BUCKET_CAPACITY, FRAME_REFILL_PER_MS),
+      frameBucket: new TokenBucket(FRAME_BUCKET_CAPACITY, FRAME_REFILL_PER_MS, this.clock.now()),
       closing: false
     };
     this.connections.set(state.id, state);
@@ -215,7 +215,7 @@ export class ChatService {
     if (this.closed || state.closing) return;
 
     // A flood of tiny frames is dropped before JSON parsing or any database work.
-    if (!state.frameBucket.take()) {
+    if (!state.frameBucket.take(this.clock.now())) {
       state.closing = true;
       this.incrementMetricSafely("frame_floods");
       state.conn.send({

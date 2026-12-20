@@ -10,9 +10,12 @@
  * errors, retry waits, and adaptive penalty steps. With QUIET_WAIT_MS set,
  * it waits, then sends a second burst from the same seats. ADMIN_TOKEN adds
  * server metrics from /api/admin/overview before and after the wait.
+ * Every run prints client event-loop lag percentiles. With ADMIN_TOKEN it also
+ * prints server event-loop lag and memory from /api/admin/overview.
  */
 import WebSocket from "ws";
 import { solveBotCheck } from "../src/bot-check.js";
+import { LoopLagMonitor } from "../src/loop-lag.js";
 
 const url = process.argv[2] ?? "ws://127.0.0.1:3000/ws";
 const pairs = Number(process.env.PAIRS ?? 20);
@@ -29,6 +32,14 @@ const timeoutMs = Number(process.env.TIMEOUT_MS ?? 30_000);
 const runId = process.pid.toString(36);
 const MAX_BOT_CHECK_DIFFICULTY = 6;
 const sockets: WebSocket[] = [];
+const lag = new LoopLagMonitor();
+lag.start();
+
+interface AdminOverview {
+  metrics?: { totals?: Record<string, number> };
+  eventLoopLag?: { p50Ms: number; p95Ms: number; p99Ms: number; maxMs: number };
+  memory?: { rssMb: number; heapUsedMb: number };
+}
 
 class Inbox {
   private queue: Array<Record<string, unknown>> = [];
@@ -157,7 +168,7 @@ function isLoopbackHost(hostname: string): boolean {
   );
 }
 
-async function readAdminMetrics(): Promise<Record<string, number> | null> {
+async function readAdminOverview(): Promise<AdminOverview | null> {
   if (!adminToken) return null;
   let target = process.env.ADMIN_OVERVIEW_URL;
   if (!target) {
@@ -180,8 +191,13 @@ async function readAdminMetrics(): Promise<Record<string, number> | null> {
     signal: AbortSignal.timeout(timeoutMs)
   });
   if (!response.ok) throw new Error(`Admin overview failed with status ${response.status}`);
-  const data = (await response.json()) as { metrics?: { totals?: Record<string, number> } };
-  return data.metrics?.totals ?? {};
+  return (await response.json()) as AdminOverview;
+}
+
+async function readAdminMetrics(): Promise<Record<string, number> | null> {
+  const overview = await readAdminOverview();
+  if (!overview) return null;
+  return overview.metrics?.totals ?? {};
 }
 
 async function main(): Promise<void> {
@@ -302,7 +318,8 @@ async function main(): Promise<void> {
     };
 
     const phase1Started = Date.now();
-    const metricsInitial = await readAdminMetrics();
+    const overviewInitial = await readAdminOverview();
+    const metricsInitial = overviewInitial?.metrics?.totals ?? null;
     const phase1 = await runPressurePhase(1);
     const metricsBeforeWait = await readAdminMetrics();
 
@@ -313,9 +330,12 @@ async function main(): Promise<void> {
       bothSides,
       messagesPerSide: messages,
       setupMs,
+      eventLoopLagMs: lag.snapshot(),
       ...phase1
     };
     if (metricsInitial) output.serverMetricsInitial = metricsInitial;
+    if (overviewInitial?.eventLoopLag) output.serverEventLoopLagMs = overviewInitial.eventLoopLag;
+    if (overviewInitial?.memory) output.serverMemoryMb = overviewInitial.memory;
 
     if (quietWaitMs > 0) {
       output.quietWaitMs = quietWaitMs;
@@ -365,25 +385,31 @@ async function main(): Promise<void> {
     latencies.sort((x, y) => x - y);
     const totalMessages = latencies.length;
 
-    console.log(
-      JSON.stringify({
-        url,
-        mode: "normal",
-        pairs,
-        bothSides,
-        messagesPerPair: messages * (bothSides ? 2 : 1),
-        totalMessages,
-        setupMs,
-        elapsedMs,
-        messagesPerSecond: Math.round((totalMessages / Math.max(1, elapsedMs)) * 1000),
-        p50Ms: percentile(latencies, 0.5),
-        p95Ms: percentile(latencies, 0.95),
-        p99Ms: percentile(latencies, 0.99),
-        maxMs: latencies[latencies.length - 1] ?? 0
-      })
-    );
+    const output: Record<string, unknown> = {
+      url,
+      mode: "normal",
+      pairs,
+      bothSides,
+      messagesPerPair: messages * (bothSides ? 2 : 1),
+      totalMessages,
+      setupMs,
+      elapsedMs,
+      messagesPerSecond: Math.round((totalMessages / Math.max(1, elapsedMs)) * 1000),
+      p50Ms: percentile(latencies, 0.5),
+      p95Ms: percentile(latencies, 0.95),
+      p99Ms: percentile(latencies, 0.99),
+      maxMs: latencies[latencies.length - 1] ?? 0,
+      eventLoopLagMs: lag.snapshot()
+    };
+    if (adminToken) {
+      const overview = await readAdminOverview();
+      if (overview?.eventLoopLag) output.serverEventLoopLagMs = overview.eventLoopLag;
+      if (overview?.memory) output.serverMemoryMb = overview.memory;
+    }
+    console.log(JSON.stringify(output));
   }
 
+  lag.stop();
   for (const ws of sockets) ws.close();
   await new Promise((resolve) => setTimeout(resolve, 100));
 }

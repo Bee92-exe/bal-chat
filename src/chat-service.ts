@@ -118,6 +118,8 @@ const FRAME_REFILL_PER_MS = 0.15;
 const MAX_MATCH_SCAN = 100;
 const MAX_PAIR_CHECKS = 1000;
 const COOLDOWN_MAP_LIMIT = 5000;
+const IP_WINDOW_MAP_LIMIT = 5000;
+const CODE_LOCK_MAP_LIMIT = 1000;
 
 interface PendingWrite {
   chatId: string;
@@ -412,6 +414,11 @@ export class ChatService {
     for (const [ip, entry] of this.powFailures) {
       if (now - entry.last > POW_COST_WINDOW_MS) this.powFailures.delete(ip);
     }
+    while (this.powFailures.size >= COOLDOWN_MAP_LIMIT) {
+      const oldest = this.powFailures.keys().next();
+      if (oldest.done) break;
+      this.powFailures.delete(oldest.value);
+    }
   }
 
   private notePowFailure(ip: string, now: number): void {
@@ -424,6 +431,15 @@ export class ChatService {
     this.powFailures.set(ip, { count, last: now });
     // One metric row per failure burst, not one per wrong answer.
     if (count === 1) this.incrementMetricSafely("bot_check_failed", 1, now);
+  }
+
+  /** Drop the oldest IP window when the map reaches its cap. */
+  private capIpSessionWindows(): void {
+    while (this.ipSessionWindows.size > IP_WINDOW_MAP_LIMIT) {
+      const oldest = this.ipSessionWindows.keys().next();
+      if (oldest.done) break;
+      this.ipSessionWindows.delete(oldest.value);
+    }
   }
 
   private allowNewSessionFromIp(ip: string, now = this.clock.now()): boolean {
@@ -440,10 +456,12 @@ export class ChatService {
     const recent = (this.ipSessionWindows.get(ip) ?? []).filter((at) => at > windowStart);
     if (recent.length >= this.options.perIpSessionLimit) {
       this.ipSessionWindows.set(ip, recent);
+      this.capIpSessionWindows();
       return false;
     }
     recent.push(now);
     this.ipSessionWindows.set(ip, recent);
+    this.capIpSessionWindows();
     return true;
   }
 
@@ -1284,6 +1302,11 @@ export class ChatService {
         for (const [seatId, until] of this.reportCooldowns) {
           if (until <= now) this.reportCooldowns.delete(seatId);
         }
+        while (this.reportCooldowns.size >= COOLDOWN_MAP_LIMIT) {
+          const oldest = this.reportCooldowns.keys().next();
+          if (oldest.done) break;
+          this.reportCooldowns.delete(oldest.value);
+        }
       }
       this.reportCooldowns.set(session.seatId, this.clock.now() + this.options.reportCooldownMs);
     }
@@ -1376,11 +1399,16 @@ export class ChatService {
   }
 
   private pruneCodeLocks(now: number): void {
-    if (this.codeLocks.size < 1000) return;
+    if (this.codeLocks.size < CODE_LOCK_MAP_LIMIT) return;
     for (const [sessionId, entry] of this.codeLocks) {
       if ((entry.resetAt > 0 && now >= entry.resetAt) || now - entry.last > CODE_FAILURE_WINDOW_MS * 2) {
         this.codeLocks.delete(sessionId);
       }
+    }
+    while (this.codeLocks.size >= CODE_LOCK_MAP_LIMIT) {
+      const oldest = this.codeLocks.keys().next();
+      if (oldest.done) break;
+      this.codeLocks.delete(oldest.value);
     }
   }
 

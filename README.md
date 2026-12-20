@@ -13,7 +13,7 @@ grab it, customise it, and run your own.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Node](https://img.shields.io/badge/node-%3E%3D22-5FA04E)
 ![TypeScript](https://img.shields.io/badge/TypeScript-7-3178C6)
-![Tests](https://img.shields.io/badge/tests-98%20integration-brightgreen)
+![Tests](https://img.shields.io/badge/tests-101%20integration-brightgreen)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-orange.svg)](CONTRIBUTING.md)
 
 [Quick start](#quick-start) ·
@@ -78,7 +78,7 @@ The bundled reference client (optional — the server works with any WebSocket c
 | Real-time | **`ws` 8** (raw WebSocket) | Small JSON protocol on `/ws`; no framework lock-in for clients |
 | Database | **SQLite (WAL)** via `better-sqlite3` | One file, in-place migrations, online backup; no external services |
 | Reference client | **Plain TypeScript + Vite 8**, no framework | Optional UI you can delete or replace; self-hosted fonts |
-| Tests | **Vitest 5** — 98 integration tests | Real HTTP + WebSocket sockets against a temporary SQLite DB |
+| Tests | **Vitest 5** — 101 integration tests | Real HTTP + WebSocket sockets against a temporary SQLite DB |
 | Ops | **Docker / Compose**, backup · restore · load-test scripts | Single container, loopback bind by default, non-root |
 | Tooling | `tsx` for dev/scripts, GitHub Actions CI, Dependabot, CodeQL | Typecheck + tests + build on every PR |
 
@@ -144,7 +144,7 @@ flowchart LR
 | Safety | 3-tier moderation (English, Banglish, Bangla), strikes, stepped pauses, appeals, reports, seat blocks, auto-pause | `src/moderation.ts`, `src/chat-service.ts` |
 | Edge & abuse controls | Adaptive token buckets per seat/IP/socket, per-IP connection and new-session caps, HTTP bucket, 16 KiB frame cap, origin check, security headers, timeouts, heartbeat | `src/app.ts`, `src/rate-limit.ts` |
 | Bot check | Memory-mixed proof of work shared by server and browser; extra cost for repeated wrong answers | `src/pow.ts`, `src/bot-check.ts` |
-| Operations | `/admin` page + API, live settings, audit log, daily metrics, backup/restore, load test, server lock | `src/app.ts`, `src/admin-pages.ts`, `scripts/` |
+| Operations | `/admin` page + API, live settings, audit log, daily metrics, event-loop lag and memory, backup/restore, load test, soak test, server lock | `src/app.ts`, `src/admin-pages.ts`, `scripts/` |
 | Storage | SQLite WAL schema, in-place migrations, retention cleanup | `src/store.ts` |
 | Extras | Reference web client, `/safety` and `/safety/privacy` pages, Docker | `web/`, `src/safety-pages.ts` |
 
@@ -415,6 +415,7 @@ digest = sha256(table)              # hex must start with BOT_CHECK_DIFFICULTY z
 | `4003` | Seat signed out by another device. Reconnect starts on a fresh seat. |
 | `4029` | Rate limited (frame flood or per-IP new-session cap). Back off and retry later. |
 | `1009` | Frame exceeded the 16 KiB limit. |
+| `4008` | Slow consumer: the socket send buffer grew past 1 MiB, so the server closed it. |
 
 ---
 
@@ -465,7 +466,7 @@ Set `ADMIN_TOKEN` to a long random value. With an empty value, `/admin`, its ass
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /api/admin/overview` | Live counts, current settings, 7-day metrics, newest 50 audit rows |
+| `GET /api/admin/overview` | Live counts, event-loop lag, memory, current settings, 7-day metrics, newest 50 audit rows |
 | `GET /api/admin/reports` | Newest reports |
 | `GET /api/admin/appeals` | Appeals with pause reason and end time |
 | `POST /api/admin/appeals/:id` | `{"action":"lift"}` or `{"action":"dismiss"}` |
@@ -481,11 +482,13 @@ Set `ADMIN_TOKEN` to a long random value. With an empty value, `/admin`, its ass
 npm run backup                          # online SQLite backup to ./backups/bal-chat-<time>.db
 npm run restore -- backups/<file>.db    # stop the server first
 npm run loadtest -- ws://127.0.0.1:3000/ws
+npm run soak -- ws://127.0.0.1:3000/ws    # repeated chats for a set time
 ```
 
 - **Backup** uses the SQLite online backup API and is safe while the server runs. Both scripts load `.env`, and explicit environment values win.
 - **Restore** refuses while the server holds the lock database (`<db>.server.lock`), checkpoints the stopped database, refuses if stale `-wal`/`-shm` sidecars remain, stages the copy next to the target, swaps it in, and keeps the previous database as `<db>.before-restore`.
-- **Load test** env: `PAIRS` (20), `MESSAGES` (10), `BOTH_SIDES=1`, `PRESSURE=1`, `QUIET_WAIT_MS=41000`, `TIMEOUT_MS`, `ADMIN_TOKEN`, `ADMIN_OVERVIEW_URL`. It prints throughput, p50/p95/p99/max latency, and optional server metrics. Keep `MESSAGES` below 290 so the frame cap does not close the client. Raise per-IP limits on the test server when one machine acts as many users. `ADMIN_TOKEN` is sent only over HTTPS or to a loopback address.
+- **Load test** env: `PAIRS` (20), `MESSAGES` (10), `BOTH_SIDES=1`, `PRESSURE=1`, `QUIET_WAIT_MS=41000`, `TIMEOUT_MS`, `ADMIN_TOKEN`, `ADMIN_OVERVIEW_URL`. It prints throughput, p50/p95/p99/max latency, client event-loop lag, and optional server metrics, server lag, and memory. Keep `MESSAGES` below 290 so the frame cap does not close the client. Raise per-IP limits on the test server when one machine acts as many users. `ADMIN_TOKEN` is sent only over HTTPS or to a loopback address.
+- **Soak test** env: `DURATION_MS` (60000), `PAIRS` (5), `MESSAGES` (5), `PAUSE_MS` (200), `SAMPLE_MS` (5000), `TIMEOUT_MS`, `ADMIN_TOKEN`. It repeats full chats for the whole time and prints event-loop lag. With `ADMIN_TOKEN` it samples server memory from the admin overview, so flat memory is visible. The pause keeps clients under the frame-flood limit. Raise server limits as for the load test.
 
 ---
 
@@ -608,7 +611,7 @@ erDiagram
 
 - `chats.a_seat` / `b_seat` snapshot the seats at chat start, so blocks, reports, auto-pause, and recent-partner checks stay tied to who actually met.
 - Old databases migrate in place on startup in one transaction: seats are assigned to legacy sessions first, then strikes, pauses, reports, chat seats, legacy blocks, and invite sessions are backfilled.
-- **Retention:** ended chats age out after `RETENTION_HOURS` (startup + hourly); reports stay 30 days; expired pauses are kept 30 days to back the escalation window. Strike rows do not expire, and cleanup keeps sessions/seats referenced by a strike or a remaining chat, so a seat with a strike can outlive the chat window. Cleanup never deletes a session with a live socket.
+- **Retention:** ended chats age out after `RETENTION_HOURS` (startup + hourly); reports stay 30 days; expired pauses are kept 30 days to back the escalation window. Strike rows do not expire, and cleanup keeps sessions/seats referenced by a strike or a remaining chat, so a seat with a strike can outlive the chat window. Cleanup never deletes a session with a live socket. It deletes in small batches and yields between batches, so a large cleanup does not stall live sockets.
 
 ---
 
@@ -665,7 +668,7 @@ Keep the MIT notice in [LICENSE](LICENSE) for inherited code and add your own li
 
 ```bash
 npm run typecheck   # server, tests, and web type check
-npm test            # 98 integration tests against a real HTTP + WebSocket server and temp SQLite
+npm test            # 101 integration tests against a real HTTP + WebSocket server and temp SQLite
 npm run build       # compiles the server and builds the reference page into web/dist
 ```
 
@@ -674,7 +677,7 @@ The tests use real sockets and a temporary database; they do not mock the chat s
 The seeded simulation uses a fixed seed set. To replay one seed, run `SIM_SEED=7 npx vitest run tests/simulation.test.ts`.
 
 <details>
-<summary>Test files (18 files, 98 tests)</summary>
+<summary>Test files (19 files, 101 tests)</summary>
 
 | File | Covers |
 | --- | --- |
@@ -696,6 +699,7 @@ The seeded simulation uses a fixed seed set. To replay one seed, run `SIM_SEED=7
 | `tests/simulation.test.ts` | Seeded simulation on a fake clock: no self-match, no blocked-seat match, no session in two chats, no duplicate on retry, no sequence gaps, exact seed replay |
 | `tests/log-redaction.test.ts` | Logs hold no admin token, session or seat token, backup code, message body, or report note |
 | `tests/crash-safety.test.ts` | Hard-kill server, database integrity, open chats closed on restart, saved session and retry still work |
+| `tests/operability.test.ts` | Slow-consumer close, admin event-loop lag and memory, bounded cleanup batches |
 
 </details>
 
@@ -715,6 +719,7 @@ bal-chat/
 │  ├─ moderation.ts          Safety rules and text normalization
 │  ├─ protocol.ts            Shared message types and parser
 │  ├─ rate-limit.ts          Adaptive token bucket
+│  ├─ loop-lag.ts            Event-loop delay monitor
 │  ├─ bot-check.ts           Server side of the proof-of-work check
 │  ├─ pow.ts                 Memory-mixed proof of work shared with the browser
 │  ├─ safety-pages.ts        /safety and /safety/privacy pages
@@ -726,7 +731,8 @@ bal-chat/
 ├─ scripts/
 │  ├─ backup.ts              Online SQLite backup
 │  ├─ restore.ts             Checked, lock-protected restore
-│  └─ loadtest.ts            Paired-chat load test
+│  ├─ loadtest.ts            Paired-chat load test
+│  └─ soak.ts                Repeated chats for a set time
 ├─ tests/                    Vitest integration tests and helpers
 ├─ web/                      Optional reference client (Vite, no framework)
 ├─ docs/

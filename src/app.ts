@@ -8,6 +8,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import { ADMIN_HTML, ADMIN_SCRIPT, ADMIN_STYLES } from "./admin-pages.js";
 import { ChatService, type Connection, type ConnectionState } from "./chat-service.js";
 import { loadConfig, type Config } from "./config.js";
+import { LoopLagMonitor } from "./loop-lag.js";
 import { MAX_RAW_MESSAGE_LENGTH, PROTOCOL_VERSION, type ServerMessage } from "./protocol.js";
 import { AdaptiveLimiter, TokenBucket } from "./rate-limit.js";
 import { SAFETY_PAGES, SAFETY_STYLES } from "./safety-pages.js";
@@ -28,6 +29,9 @@ export interface BuiltApp {
   config: Config;
 }
 
+// Bytes queued for one socket before the server treats it as a slow consumer.
+const MAX_SOCKET_BACKLOG_BYTES = 1024 * 1024;
+
 const CSP = [
   "default-src 'self'",
   "script-src 'self'",
@@ -40,8 +44,37 @@ const CSP = [
   "frame-ancestors 'none'"
 ].join("; ");
 
+function memoryMb(): { rssMb: number; heapUsedMb: number } {
+  const usage = process.memoryUsage();
+  return {
+    rssMb: Math.round(usage.rss / 1048576),
+    heapUsedMb: Math.round(usage.heapUsed / 1048576)
+  };
+}
+
+// Close a socket that reads too slowly. A large send buffer would hold memory and data that the peer no longer wants.
+// Exported so tests can check the guard with a fake socket.
+export function sendSocket(ws: WebSocket, payload: ServerMessage): boolean {
+  if (ws.readyState !== ws.OPEN) return false;
+  if (ws.bufferedAmount > MAX_SOCKET_BACKLOG_BYTES) {
+    try {
+      ws.close(4008, "slow_consumer");
+    } catch {
+      // The socket may already be closed.
+    }
+    return false;
+  }
+  try {
+    ws.send(JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp> {
   const config = options.config ?? loadConfig();
+  const loopLag = new LoopLagMonitor();
   // Hide credentials if a request serializer ever logs headers. Bodies and tokens are not logged today.
   const loggerOption =
     options.logger === false
@@ -99,6 +132,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   };
 
   app.addHook("onReady", async () => {
+    loopLag.start();
     // Bound slow HTTP requests. Upgraded sockets have their own heartbeat.
     app.server.requestTimeout = 20_000;
     app.server.headersTimeout = 15_000;
@@ -226,6 +260,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       ...service.getLiveStats(),
       pausedSeats: store.countActiveBans(),
       queuePaused: service.isQueuePaused(),
+      eventLoopLag: loopLag.snapshot(),
+      memory: memoryMb(),
       settings: {
         moderationEnabled: readStoredBool(stored.moderation_enabled, config.moderationEnabled),
         strikeLimit: readStoredInt(stored.strike_limit, 1, 20, config.strikeLimit),
@@ -355,16 +391,6 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     const count = (ipConnections.get(ip) ?? 1) - 1;
     if (count <= 0) ipConnections.delete(ip);
     else ipConnections.set(ip, count);
-  };
-
-  const sendSocket = (ws: WebSocket, payload: ServerMessage): boolean => {
-    if (ws.readyState !== ws.OPEN) return false;
-    try {
-      ws.send(JSON.stringify(payload));
-      return true;
-    } catch {
-      return false;
-    }
   };
 
   const upgradeHandler = (request: IncomingMessage, socket: import("node:stream").Duplex, head: Buffer) => {
@@ -510,6 +536,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   // WebSockets are not tracked by the HTTP server, so they must be ended here
   // or app.close() would wait on them forever.
   app.addHook("preClose", async () => {
+    loopLag.stop();
     if (heartbeat) {
       clearInterval(heartbeat);
       heartbeat = undefined;

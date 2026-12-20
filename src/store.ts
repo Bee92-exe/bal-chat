@@ -255,6 +255,8 @@ CREATE INDEX IF NOT EXISTS idx_reports_reported ON reports(reported_session, cre
 
 const REPORT_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
 const BAN_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
+/** Rows deleted per table in one cleanup step. Keeps each transaction short. */
+export const CLEANUP_BATCH_SIZE = 500;
 
 function hashToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
@@ -1232,47 +1234,79 @@ export class Store {
   }
 
   /**
-   * Delete ended chats older than the cutoff, then stale sessions and their safety rows.
-   * Reports and pause history use their own retention windows (30 days), and sessions
-   * with a live connection are never deleted. Returns chats removed.
+   * Delete one bounded batch per table. Call it again until done is true.
+   * Each step is short so the caller can yield to live sockets between steps.
    */
-  cleanup(cutoff: number, liveSessionIds: readonly string[] = []): number {
+  cleanupStep(
+    cutoff: number,
+    liveSessionIds: readonly string[] = [],
+    batchSize = CLEANUP_BATCH_SIZE
+  ): { removed: number; done: boolean } {
     const now = this.nowFn();
+    const limit = Math.max(1, Math.floor(batchSize));
     const run = this.db.transaction(() => {
-      const removed = this.db.prepare("DELETE FROM chats WHERE ended_at IS NOT NULL AND ended_at < ?").run(cutoff);
+      const chats = this.db
+        .prepare(
+          "DELETE FROM chats WHERE id IN (SELECT id FROM chats WHERE ended_at IS NOT NULL AND ended_at < ? LIMIT ?)"
+        )
+        .run(cutoff, limit);
       // Pause history backs the 30-day escalation window, so keep expired pauses for that long.
-      this.db.prepare("DELETE FROM bans WHERE expires_at < ?").run(now - BAN_KEEP_MS);
-      this.db.prepare("DELETE FROM reports WHERE created_at < ?").run(now - REPORT_KEEP_MS);
+      const bans = this.db
+        .prepare("DELETE FROM bans WHERE id IN (SELECT id FROM bans WHERE expires_at < ? LIMIT ?)")
+        .run(now - BAN_KEEP_MS, limit);
+      const reports = this.db
+        .prepare("DELETE FROM reports WHERE id IN (SELECT id FROM reports WHERE created_at < ? LIMIT ?)")
+        .run(now - REPORT_KEEP_MS, limit);
 
       const live = [...new Set(liveSessionIds)];
       const liveClause = live.length > 0 ? `AND id NOT IN (${live.map(() => "?").join(", ")})` : "";
-      this.db
+      const sessions = this.db
         .prepare(
-          `DELETE FROM sessions
-           WHERE last_seen_at < ?
-             AND id NOT IN (SELECT a_session FROM chats UNION SELECT b_session FROM chats)
-             AND id NOT IN (SELECT session_id FROM bans)
-             AND id NOT IN (SELECT session_id FROM strikes)
-             ${liveClause}`
+          `DELETE FROM sessions WHERE id IN (
+             SELECT id FROM sessions
+             WHERE last_seen_at < ?
+               AND id NOT IN (SELECT a_session FROM chats UNION SELECT b_session FROM chats)
+               AND id NOT IN (SELECT session_id FROM bans)
+               AND id NOT IN (SELECT session_id FROM strikes)
+               ${liveClause}
+             LIMIT ?)`
         )
-        .run(cutoff, ...live);
+        .run(cutoff, ...live, limit);
 
       // Seats keep friends, backup codes, tokens, and recent safety rows. Drop only long-idle seats.
-      this.db
+      const seats = this.db
         .prepare(
-          `DELETE FROM seats
-           WHERE last_seen_at < ?
-             AND id NOT IN (SELECT seat_id FROM sessions WHERE seat_id IS NOT NULL)
-             AND id NOT IN (SELECT seat_id FROM bans WHERE seat_id IS NOT NULL)
-             AND id NOT IN (SELECT seat_id FROM strikes WHERE seat_id IS NOT NULL)
-             AND id NOT IN (SELECT a_seat FROM chats WHERE a_seat IS NOT NULL
-                            UNION SELECT b_seat FROM chats WHERE b_seat IS NOT NULL)`
+          `DELETE FROM seats WHERE id IN (
+             SELECT id FROM seats
+             WHERE last_seen_at < ?
+               AND id NOT IN (SELECT seat_id FROM sessions WHERE seat_id IS NOT NULL)
+               AND id NOT IN (SELECT seat_id FROM bans WHERE seat_id IS NOT NULL)
+               AND id NOT IN (SELECT seat_id FROM strikes WHERE seat_id IS NOT NULL)
+               AND id NOT IN (SELECT a_seat FROM chats WHERE a_seat IS NOT NULL
+                              UNION SELECT b_seat FROM chats WHERE b_seat IS NOT NULL)
+             LIMIT ?)`
         )
-        .run(cutoff);
-      return removed.changes;
-    });
+        .run(cutoff, limit);
 
+      const changes =
+        chats.changes + bans.changes + reports.changes + sessions.changes + seats.changes;
+      return { removed: chats.changes, done: changes === 0 };
+    });
     return run();
+  }
+
+  /**
+   * Delete expired data in bounded batches until nothing is left. Reports and
+   * pause history use their own retention windows (30 days), and sessions with
+   * a live connection are never deleted. Returns chats removed.
+   */
+  cleanup(cutoff: number, liveSessionIds: readonly string[] = []): number {
+    let removed = 0;
+    for (;;) {
+      const step = this.cleanupStep(cutoff, liveSessionIds);
+      removed += step.removed;
+      if (step.done) return removed;
+    }
   }
 
   close(): void {

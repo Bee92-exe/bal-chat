@@ -193,6 +193,7 @@ export class ChatService {
   // Backup-code failure state lives outside SessionState so a short reconnect cannot clear a lock.
   private readonly codeLocks = new Map<string, { failures: number; resetAt: number; last: number }>();
   private lastIpWindowSweep = 0;
+  private wordListsCache: { key: string; lists: ModerationWordLists } | null = null;
   private queue: string[] = [];
   private readonly pendingWrites: PendingWrite[] = [];
   private readonly pendingWriteKeys = new Map<string, PendingWrite>();
@@ -1024,10 +1025,11 @@ export class ChatService {
 
   /** Returns true when the message was blocked (and reports the reason to the sender). */
   private checkContent(session: SessionState, text: string, clientMsgId: string): boolean {
-    const settings = this.moderationSettings();
+    const stored = this.store.getSettings();
+    const settings = this.moderationSettings(stored);
     if (!settings.enabled) return false;
 
-    const hit = moderateText(text, this.activeWordLists());
+    const hit = moderateText(text, this.activeWordLists(stored.moderation_words));
     if (!hit) return false;
 
     const now = this.clock.now();
@@ -1107,7 +1109,10 @@ export class ChatService {
 
   /** Custom rules saved from the admin page. Empty when the admin list is unset. */
   getAdminWordLists(): ModerationWordLists {
-    const stored = this.store.getSettings().moderation_words;
+    return this.adminWordLists(this.store.getSettings().moderation_words);
+  }
+
+  private adminWordLists(stored: string | undefined): ModerationWordLists {
     if (!stored) return { severe: [], abuse: [] };
     try {
       const parsed = validateWordLists(JSON.parse(stored));
@@ -1117,9 +1122,16 @@ export class ChatService {
     }
   }
 
-  /** Rules from the startup file plus live admin edits, both on top of built-in rules. */
-  private activeWordLists(): ModerationWordLists {
-    return mergeWordLists(this.options.moderationWords ?? { severe: [], abuse: [] }, this.getAdminWordLists());
+  /** Rules from the startup file plus live admin edits. Cached until the admin list changes. */
+  private activeWordLists(storedAdminWords: string | undefined): ModerationWordLists {
+    const key = storedAdminWords ?? "";
+    if (this.wordListsCache?.key === key) return this.wordListsCache.lists;
+    const lists = mergeWordLists(
+      this.options.moderationWords ?? { severe: [], abuse: [] },
+      this.adminWordLists(storedAdminWords)
+    );
+    this.wordListsCache = { key, lists };
+    return lists;
   }
 
   /** Last few messages of a chat, labelled by side for the moderator. */
@@ -1131,9 +1143,8 @@ export class ChatService {
     }));
   }
 
-  private moderationSettings(): ModerationSettings {
+  private moderationSettings(stored: Record<string, string> = this.store.getSettings()): ModerationSettings {
     const base = this.options.moderation;
-    const stored = this.store.getSettings();
 
     const enabledValue = stored.moderation_enabled;
     const enabled =

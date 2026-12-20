@@ -32,8 +32,8 @@ export interface ModerationWordLists {
   abuse: string[];
 }
 
-export const MAX_WORD_RULES_PER_LIST = 500;
-export const MAX_WORD_RULE_LENGTH = 100;
+const MAX_WORD_RULES_PER_LIST = 500;
+const MAX_WORD_RULE_LENGTH = 100;
 
 const LEET: Record<string, string> = {
   "0": "o",

@@ -1987,6 +1987,7 @@ function onClearSavedChats(): void {
 
 function onLangClick(): void {
   setLang(getLang() === "en" ? "bn" : "en");
+  clearNotice();
   disarmEnd();
   disarmBlock();
   hideUndoBar();

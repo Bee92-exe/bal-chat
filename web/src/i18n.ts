@@ -233,7 +233,7 @@ const bn: Record<Key, string> = {
   joinChat: "চ্যাটে যোগ দিন",
   decline: "প্রত্যাখ্যান করুন",
   idleKicker: "ওপাশের আসনটি খালি",
-  idleTitle: "আপনি তৈরি হলেই শুরু।",
+  idleTitle: "আপনি প্রস্তুত হলেই শুরু।",
   idleCopy:
     "একটি আসন নিন, আমরা কথা বলতে ইচ্ছুক অন্য একজনকে খুঁজে দেব। তারা চলে গেলে আবার শুরু করতে পারবেন।",
   presenceOne: "এই মুহূর্তে ১ জন অনলাইনে আছেন",
@@ -331,7 +331,7 @@ const bn: Record<Key, string> = {
   reportNoteLabel: "মডারেটরের জন্য নোট (ঐচ্ছিক)",
   reportNotePlaceholder: "এক-দুই লাইন যথেষ্ট।",
   reportSnapshotLabel: "শেষ ১০টি মেসেজ আমার রিপোর্টের সাথে যুক্ত করুন",
-  reportSnapshotHelp: "শুধু একজন মডারেটর এই মেসেজগুলো পড়তে পারেন। ৭ দিন পরে এগুলো মুছে যায়।",
+  reportSnapshotHelp: "শুধু একজন মডারেটর এই মেসেজগুলো পড়তে পারবেন। ৭ দিন পরে এগুলো মুছে যায়।",
   cancel: "বাতিল",
   sendReport: "রিপোর্ট পাঠান",
   friendsTitle: "বন্ধু",
@@ -505,6 +505,17 @@ const SERVER_BN: Record<string, string> = {
     "১ থেকে ৫০০ অক্ষরের একটি ছোট আবেদন লিখুন।"
 };
 
+function formatServerTime(raw: string): string {
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) return raw;
+  return new Intl.DateTimeFormat("bn-BD", {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit"
+  }).format(date);
+}
+
 /** Show server messages in Bangla when a known translation exists. */
 export function serverText(message: string): string {
   if (current === "en") return message;
@@ -528,7 +539,7 @@ export function serverText(message: string): string {
     message
   );
   if (match) {
-    return `সেই মেসেজটি নিরাপত্তা নিয়ম ভেঙেছে, তাই পাঠানো হয়নি। ${match[1]} পর্যন্ত আপনার আসন বিরতিতে থাকবে।`;
+    return `সেই মেসেজটি নিরাপত্তা নিয়ম ভেঙেছে, তাই পাঠানো হয়নি। ${formatServerTime(match[1] ?? "")} পর্যন্ত আপনার আসন বিরতিতে থাকবে।`;
   }
 
   match =

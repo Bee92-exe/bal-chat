@@ -57,7 +57,7 @@ stock illustrations.
 - Text: **Instrument Sans Variable**, weights 400–600, for clean reading at small
   sizes.
 - Both are bundled as local woff2 files in `web/public/fonts/` and declared in
-  `web/src/styles.css`. Only the Latin files load (about 67 KB together). No
+  `web/src/styles.css`. Only the Latin files load (about 65 KB together). No
   remote font request.
 - Bangla text uses the device's Bengali fonts through the fallback stack
   ("Noto Sans Bengali", "Nirmala UI", "Hind Siliguri"). No extra font download.
@@ -191,6 +191,8 @@ language choice in local storage.
   markup carries `data-i18n`, `data-i18n-html`, `data-i18n-placeholder`, or
   `data-i18n-aria`; dynamic text calls `t()`. Server messages pass through
   `serverText()` so error text can be translated by exact string or pattern.
+- `data-i18n-html` is only for fixed strings from `i18n.ts`. Never put user text
+  or server text in it; use `t()` or `serverText()` with `textContent` instead.
 - To add a language: add a third object with every key, extend `Lang`, and add
   the label to the header button. Keep the same keys and short length.
 - In Bangla, keep English button names that people know (Enter, Shift, BAL-Chat)

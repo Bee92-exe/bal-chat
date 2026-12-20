@@ -1548,11 +1548,14 @@ h1 {
 
 @media (max-width: 600px) {
   .site-header {
-    padding: 16px 20px;
+    flex-wrap: wrap;
+    gap: 10px 12px;
+    padding: 14px 16px;
   }
 
   .header-meta {
-    gap: 12px;
+    flex-wrap: wrap;
+    gap: 8px 10px;
     font-size: 0.8125rem;
   }
 

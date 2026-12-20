@@ -59,6 +59,12 @@ export interface SessionRecordWithSeat extends SessionRecord {
   seatTokenHash: string | null;
 }
 
+export interface ReportSnapshotEntry {
+  seq: number;
+  from: "reporter" | "reported";
+  text: string;
+}
+
 export interface ReportRecord {
   id: string;
   chatId: string;
@@ -68,6 +74,7 @@ export interface ReportRecord {
   reportedSeat?: string;
   category: string;
   note: string;
+  snapshot?: ReportSnapshotEntry[] | null;
   createdAt: number;
 }
 
@@ -201,6 +208,7 @@ CREATE TABLE IF NOT EXISTS reports (
   reported_seat TEXT,
   category TEXT NOT NULL,
   note TEXT NOT NULL,
+  snapshot TEXT,
   created_at INTEGER NOT NULL
 );
 
@@ -254,6 +262,7 @@ CREATE INDEX IF NOT EXISTS idx_reports_reported ON reports(reported_session, cre
 `;
 
 const REPORT_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
+export const REPORT_SNAPSHOT_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
 const BAN_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
 /** Rows deleted per table in one cleanup step. Keeps each transaction short. */
 export const CLEANUP_BATCH_SIZE = 500;
@@ -351,6 +360,9 @@ export class Store {
       }
       if (!hasColumn(reportColumns, "reported_seat")) {
         this.db.exec("ALTER TABLE reports ADD COLUMN reported_seat TEXT");
+      }
+      if (!hasColumn(reportColumns, "snapshot")) {
+        this.db.exec("ALTER TABLE reports ADD COLUMN snapshot TEXT");
       }
       this.db.exec(
         `UPDATE reports SET
@@ -991,10 +1003,12 @@ export class Store {
       record.reporterSeat ?? this.getSeatIdForSession(record.reporterSession) ?? record.reporterSession;
     const reportedSeat =
       record.reportedSeat ?? this.getSeatIdForSession(record.reportedSession) ?? record.reportedSession;
+    const snapshot =
+      record.snapshot && record.snapshot.length > 0 ? JSON.stringify(record.snapshot) : null;
     this.db
       .prepare(
-        `INSERT INTO reports (id, chat_id, reporter_session, reported_session, reporter_seat, reported_seat, category, note, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO reports (id, chat_id, reporter_session, reported_session, reporter_seat, reported_seat, category, note, snapshot, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         record.id,
@@ -1005,6 +1019,7 @@ export class Store {
         reportedSeat,
         record.category,
         record.note,
+        snapshot,
         record.createdAt
       );
     return record;
@@ -1053,23 +1068,35 @@ export class Store {
     reportedSession: string;
     category: string;
     note: string;
+    snapshot: ReportSnapshotEntry[] | null;
     createdAt: number;
   }> {
     const rows = this.db
       .prepare(
-        `SELECT id, chat_id, reporter_session, reported_session, category, note, created_at
+        `SELECT id, chat_id, reporter_session, reported_session, category, note, snapshot, created_at
          FROM reports ORDER BY created_at DESC LIMIT ?`
       )
       .all(limit) as Array<Record<string, unknown>>;
-    return rows.map((row) => ({
-      id: row.id as string,
-      chatId: row.chat_id as string,
-      reporterSession: row.reporter_session as string,
-      reportedSession: row.reported_session as string,
-      category: row.category as string,
-      note: row.note as string,
-      createdAt: row.created_at as number
-    }));
+    return rows.map((row) => {
+      let snapshot: ReportSnapshotEntry[] | null = null;
+      if (typeof row.snapshot === "string" && row.snapshot.length > 0) {
+        try {
+          snapshot = JSON.parse(row.snapshot) as ReportSnapshotEntry[];
+        } catch {
+          snapshot = null;
+        }
+      }
+      return {
+        id: row.id as string,
+        chatId: row.chat_id as string,
+        reporterSession: row.reporter_session as string,
+        reportedSession: row.reported_session as string,
+        category: row.category as string,
+        note: row.note as string,
+        snapshot,
+        createdAt: row.created_at as number
+      };
+    });
   }
 
   getAppeals(status?: string, limit = 100): Array<{
@@ -1257,6 +1284,12 @@ export class Store {
       const reports = this.db
         .prepare("DELETE FROM reports WHERE id IN (SELECT id FROM reports WHERE created_at < ? LIMIT ?)")
         .run(now - REPORT_KEEP_MS, limit);
+      // Snapshots are short-lived: clear the message text after 7 days, but keep the report.
+      const snapshots = this.db
+        .prepare(
+          "UPDATE reports SET snapshot = NULL WHERE id IN (SELECT id FROM reports WHERE snapshot IS NOT NULL AND created_at < ? LIMIT ?)"
+        )
+        .run(now - REPORT_SNAPSHOT_KEEP_MS, limit);
 
       const live = [...new Set(liveSessionIds)];
       const liveClause = live.length > 0 ? `AND id NOT IN (${live.map(() => "?").join(", ")})` : "";
@@ -1289,7 +1322,12 @@ export class Store {
         .run(cutoff, limit);
 
       const changes =
-        chats.changes + bans.changes + reports.changes + sessions.changes + seats.changes;
+        chats.changes +
+        bans.changes +
+        reports.changes +
+        snapshots.changes +
+        sessions.changes +
+        seats.changes;
       return { removed: chats.changes, done: changes === 0 };
     });
     return run();

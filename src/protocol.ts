@@ -27,7 +27,7 @@ export type ClientMessage =
   | { type: "typing"; on: boolean }
   | { type: "leave" }
   | { type: "block"; chatId: string }
-  | { type: "report"; chatId: string; category: ReportCategory; note: string }
+  | { type: "report"; chatId: string; category: ReportCategory; note: string; includeSnapshot?: boolean }
   | { type: "appeal"; text: string }
   | { type: "backup_code_create" }
   | { type: "backup_redeem"; code: string }
@@ -218,13 +218,17 @@ export function parseClientMessage(raw: string): ParseResult {
       if (Array.from(note).length > 500) {
         return fail("bad_message", "report.note must be 500 characters or fewer.");
       }
+      if (data.includeSnapshot !== undefined && typeof data.includeSnapshot !== "boolean") {
+        return fail("bad_message", "report.includeSnapshot must be true or false.");
+      }
       return {
         ok: true,
         message: {
           type: "report",
           chatId: data.chatId,
           category: data.category as ReportCategory,
-          note
+          note,
+          ...(data.includeSnapshot ? { includeSnapshot: true } : {})
         }
       };
     }

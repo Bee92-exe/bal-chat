@@ -13,7 +13,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Node](https://img.shields.io/badge/node-%3E%3D22-5FA04E)
 ![TypeScript](https://img.shields.io/badge/TypeScript-7-3178C6)
-![Tests](https://img.shields.io/badge/tests-101%20integration-brightgreen)
+![Tests](https://img.shields.io/badge/tests-107%20integration-brightgreen)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-orange.svg)](CONTRIBUTING.md)
 
 [দ্রুত শুরু](#quick-start) ·
@@ -80,7 +80,7 @@
 | Real-time | **`ws` 8** (raw WebSocket) | `/ws`-এ ছোট JSON প্রোটোকল; ক্লায়েন্টের জন্য কোনো framework lock-in নেই |
 | ডেটাবেস | **SQLite (WAL)** via `better-sqlite3` | একটি ফাইল, in-place migration, online backup; বাইরের সার্ভিস লাগে না |
 | রেফারেন্স ক্লায়েন্ট | **Plain TypeScript + Vite 8**, কোনো framework নেই | ঐচ্ছিক UI যা মুছে ফেলা বা বদলানো যায়; self-hosted ফন্ট |
-| টেস্ট | **Vitest 5** — ১০১টি integration test | অস্থায়ী SQLite DB-র বিপরীতে আসল HTTP + WebSocket socket |
+| টেস্ট | **Vitest 5** — ১০৭টি integration test | অস্থায়ী SQLite DB-র বিপরীতে আসল HTTP + WebSocket socket |
 | Ops | **Docker / Compose**, backup · restore · load-test স্ক্রিপ্ট | একটি container, ডিফল্টে loopback bind, non-root |
 | Tooling | dev/স্ক্রিপ্টের জন্য `tsx`, GitHub Actions CI, Dependabot, CodeQL | প্রতিটি PR-এ typecheck + test + build |
 
@@ -366,7 +366,7 @@ digest = sha256(table)              # hex must start with BOT_CHECK_DIFFICULTY z
 | `typing` | `on` | পার্টনারকে typing অবস্থা পাঠায়। |
 | `leave` | — | বর্তমান চ্যাট দুজনের জন্যই শেষ করে। |
 | `block` | `chatId` | চ্যাট শেষ করে এবং পার্টনারের সাথে matching বন্ধ করে। `chatId` অবশ্যই ক্লায়েন্ট যে চ্যাট দেখাচ্ছে তার সাথে মিলতে হবে। |
-| `report` | `chatId`, `category`, `note?` | রিপোর্ট সংরক্ষণ করে, চ্যাট শেষ করে এবং জুটিকে block করে। `category`: `harassment`, `sexual`, `threats`, `spam`, `other`। `note`: সর্বোচ্চ ৫০০ অক্ষর। |
+| `report` | `chatId`, `category`, `note?`, `includeSnapshot?` | রিপোর্ট সংরক্ষণ করে, চ্যাট শেষ করে এবং জুটিকে block করে। `category`: `harassment`, `sexual`, `threats`, `spam`, `other`। `note`: সর্বোচ্চ ৫০০ অক্ষর। শেষ ১০টি মেসেজ রিপোর্টে যুক্ত করতে `includeSnapshot: true` পাঠান; `REPORT_SNAPSHOT_ENABLED` চালু থাকলে তবেই সার্ভার সেগুলো যুক্ত করে। |
 | `appeal` | `text` | বর্তমান pause-এর বিরুদ্ধে একটি appeal পাঠায় (১–৫০০ অক্ষর)। |
 | `backup_code_create` | — | এই seat-এর জন্য নতুন backup code বানায়; পুরোনো code আর কাজ করে না। |
 | `backup_redeem` | `code` | এই session-কে code-এর মালিক seat-এ সরিয়ে নেয়। পাঁচবার ভুল হলে এক মিনিটের জন্য চেষ্টা বন্ধ। |
@@ -449,6 +449,8 @@ stateDiagram-v2
 - **Auto-pause।** `AUTO_PAUSE_WINDOW_HOURS`-এর মধ্যে `AUTO_PAUSE_REPORTS` সংখ্যক ভিন্ন seat থেকে রিপোর্ট এলে seat pause হয় (ডিফল্ট ২৪ ঘণ্টায় ৩টি; `0` দিলে বন্ধ)। একই seat-এর ট্যাবগুলো একবারই গণনা হয়।
 - **Appeal।** Pause হওয়া seat কানেক্ট করতে পারে এবং প্রতি pause-এ একটি `appeal` পাঠাতে পারে। অ্যাডমিন `/admin`-এ সেটি তুলে নেয় বা খারিজ করে; তুলে নিলে `unbanned` যায়।
 - **Report।** `report` একটি transaction-এ চ্যাট id, session, seat id, category ও ছাঁটা নোট সংরক্ষণ করে, block যোগ করে এবং চ্যাট শেষ করে। রিপোর্ট ৩০ দিন থাকে।
+- **Report snapshot।** ডিফল্টে বন্ধ। `REPORT_SNAPSHOT_ENABLED=true` হলে রিপোর্ট ফর্মে একটি চেকবক্স আসে। রিপোর্টার টিক দিলে সার্ভার শেষ ১০টি মেসেজ "reporter" ও "reported" লেবেলে রিপোর্টের সাথে রাখে। শুধু `/admin` সেগুলো পড়ে। রিপোর্ট ৩০ দিন থাকে; snapshot-এর লেখা ৭ দিন পর মুছে যায়।
+- **কাস্টম শব্দ।** বিল্ট-ইন নিয়ম `src/moderation.ts`-এ থাকে। বাড়তি নিয়ম আসে স্টার্টআপে `MODERATION_WORDS_FILE` থেকে এবং admin পেজ থেকে (`moderation_words` setting হিসেবে সেভ হয়)। দুটোই বিল্ট-ইন নিয়মের সাথে যোগ হয় এবং পরের মেসেজ থেকেই কাজ করে। Admin পেজ শুধু সেভ করা তালিকা দেখায়; ফাইলের নিয়মও চালু থাকে।
 - **Block।** `block` একটি session block ও একটি seat block লেখে। Matching ও প্রাইভেট invite দুটোই blocked জুটি প্রত্যাখ্যান করে; block/report জুটির মধ্যে অপেক্ষমাণ invite-ও মুছে দেয়।
 - **সেফটি window।** চ্যাট শেষ হওয়ার পর পাঁচ মিনিট পর্যন্ত `report` ও `block` করা যায়। পুরোনো বা না-মেলা `chatId` `stale_chat` ফেরত দেয় এবং কিছুই বদলায় না।
 - **Live settings।** `settings` সারি পরের মেসেজ বা অনুসন্ধানেই environment ডিফল্টকে ছাপিয়ে যায়, যেমন: `INSERT INTO settings (key, value) VALUES ('strike_limit', '2') ON CONFLICT(key) DO UPDATE SET value = excluded.value;`।
@@ -471,13 +473,15 @@ stateDiagram-v2
 
 | Endpoint | উদ্দেশ্য |
 | --- | --- |
-| `GET /api/admin/overview` | Live গণনা, event-loop lag, memory, বর্তমান settings, ৭ দিনের metrics, সর্বশেষ ৫০টি audit সারি |
-| `GET /api/admin/reports` | সর্বশেষ রিপোর্ট |
+| `GET /api/admin/overview` | Live গণনা, event-loop lag, memory, সেভ করা কাস্টম শব্দতালিকা, বর্তমান settings, ৭ দিনের metrics, সর্বশেষ ৫০টি audit সারি |
+| `GET /api/admin/reports` | সর্বশেষ রিপোর্ট (consent snapshot থাকলে তা সহ) |
 | `GET /api/admin/appeals` | Pause-এর কারণ ও শেষ সময় সহ appeal |
 | `POST /api/admin/appeals/:id` | `{"action":"lift"}` বা `{"action":"dismiss"}` |
 | `POST /api/admin/settings` | নিচের যেকোনো live setting বদলান |
 
-**Live settings:** `moderation_enabled`, `strike_limit` (1–20), `strike_window_hours` (1–720), `queue_paused`, `auto_pause_reports` (0–20), `auto_pause_window_hours` (1–168), `rate_limit_max` (1–1000), `rate_limit_window_ms` (1000–600000)।
+**Live settings:** `moderation_enabled`, `strike_limit` (1–20), `strike_window_hours` (1–720), `queue_paused`, `auto_pause_reports` (0–20), `auto_pause_window_hours` (1–168), `rate_limit_max` (1–1000), `rate_limit_window_ms` (1000–600000), `moderation_words` (JSON `{"severe":[],"abuse":[]}`)।
+
+**শব্দতালিকা:** admin পেজ কাস্টম severe ও abuse তালিকা এডিট করে `moderation_words` হিসেবে `POST /api/admin/settings` দিয়ে লাইভ সেভ করে। `MODERATION_WORDS_FILE`-এর নিয়মও চালু থাকে।
 
 **Audit ও metrics:** অ্যাডমিনের কাজ ও auto-pause `audit_log`-এ structured সারি লেখে। `daily_metrics`-এর দৈনিক counter-এর মধ্যে আছে `sessions`, `messages`, `blocked_messages`, `reports`, `appeals`, `bans`, `rate_limited`, `frame_floods`, `bot_check_failed` ও `write_batches`।
 
@@ -545,6 +549,8 @@ npm run soak -- ws://127.0.0.1:3000/ws # নির্দিষ্ট সময�
 | `MODERATION_ENABLED` | `true` | সেফটি নিয়ম চালু বা বন্ধ করে। |
 | `STRIKE_LIMIT` | `3` | Window-এর মধ্যে যত গালিগালাজ-স্ট্রাইকে seat pause হয় (1–20)। |
 | `STRIKE_WINDOW_HOURS` | `24` | স্ট্রাইক গণনার window (1–720)। |
+| `MODERATION_WORDS_FILE` | খালি | বাড়তি নিয়মের টেক্সট ফাইলের ঐচ্ছিক path: প্রতি লাইনে একটি, `severe: phrase` বা `abuse: phrase` (সাধারণ লাইন = abuse; `#` = মন্তব্য)। স্টার্টআপে একবার পড়া হয়। |
+| `REPORT_SNAPSHOT_ENABLED` | `false` | রিপোর্টার চাইলে টিক দিয়ে শেষ ১০টি মেসেজ রিপোর্টে যুক্ত করতে পারে। Snapshot-এর লেখা ৭ দিন পর মুছে যায়। |
 | `AUTO_PAUSE_REPORTS` | `3` | যত ভিন্ন seat-এর রিপোর্টে একটি seat pause হয় (0–20; 0 = বন্ধ)। |
 | `AUTO_PAUSE_WINDOW_HOURS` | `24` | Auto-pause নিয়মের window (1–168)। |
 | `BOT_CHECK_DIFFICULTY` | `2` | মেমোরি-মিশ্রিত উত্তরের শুরুর hex শূন্য সংখ্যা (0–6; 0 = বন্ধ)। |
@@ -617,7 +623,7 @@ erDiagram
 
 - `chats.a_seat` / `b_seat` চ্যাট শুরুর সময়ের seat-এর snapshot রাখে, ফলে block, report, auto-pause এবং recent-partner check আসলে যারা দেখা করেছিল তাদের সাথেই যুক্ত থাকে।
 - পুরোনো ডেটাবেস স্টার্টআপে একটি transaction-এ in-place migrate হয়: আগে পুরোনো session-গুলোকে seat দেওয়া হয়, তারপর স্ট্রাইক, pause, report, চ্যাট seat, পুরোনো block ও invite session backfill হয়।
-- **Retention:** শেষ হওয়া চ্যাট `RETENTION_HOURS` পরে মুছে যায় (স্টার্টআপে + প্রতি ঘণ্টায়); রিপোর্ট ৩০ দিন থাকে; মেয়াদ শেষ হওয়া pause escalation window-কে সমর্থন করতে ৩০ দিন রাখা হয়। স্ট্রাইক সারির মেয়াদ শেষ হয় না, এবং cleanup এমন session/seat রেখে দেয় যেগুলো কোনো স্ট্রাইক বা অবশিষ্ট চ্যাটের সাথে যুক্ত, তাই স্ট্রাইকসহ seat চ্যাট window-র চেয়ে বেশি সময় টিকতে পারে। Cleanup কখনও live socket আছে এমন session মুছে না। এটি ছোট batch-এ মুছে প্রতিটি batch-এর মাঝে সুযোগ দেয়, তাই বড় cleanup live socket-গুলোকে আটকে রাখে না।
+- **Retention:** শেষ হওয়া চ্যাট `RETENTION_HOURS` পরে মুছে যায় (স্টার্টআপে + প্রতি ঘণ্টায়); রিপোর্ট ৩০ দিন থাকে এবং report snapshot-এর লেখা ৭ দিন পর মুছে যায়; মেয়াদ শেষ হওয়া pause escalation window-কে সমর্থন করতে ৩০ দিন রাখা হয়। স্ট্রাইক সারির মেয়াদ শেষ হয় না, এবং cleanup এমন session/seat রেখে দেয় যেগুলো কোনো স্ট্রাইক বা অবশিষ্ট চ্যাটের সাথে যুক্ত, তাই স্ট্রাইকসহ seat চ্যাট window-র চেয়ে বেশি সময় টিকতে পারে। Cleanup কখনও live socket আছে এমন session মুছে না। এটি ছোট batch-এ মুছে প্রতিটি batch-এর মাঝে সুযোগ দেয়, তাই বড় cleanup live socket-গুলোকে আটকে রাখে না।
 
 ---
 
@@ -662,7 +668,7 @@ ws.onmessage = (event) => {
 
 | যা বদলাতে চান | যা সম্পাদনা করবেন |
 | --- | --- |
-| সেফটি নিয়ম, শব্দ, যোগাযোগের pattern | `src/moderation.ts` (এগুলো নিজের লেখা রাখুন) এবং `tests/moderation.test.ts` |
+| সেফটি নিয়ম, শব্দ, যোগাযোগের pattern | `src/moderation.ts` (এগুলো নিজের লেখা রাখুন), `MODERATION_WORDS_FILE`, এবং `/admin`-এর কাস্টম তালিকা |
 | Matching নীতি বা সীমা | `src/chat-service.ts`, `src/config.ts`, `.env.example` |
 | স্টোরেজ ব্যাকএন্ড | `src/store.ts` (SQLite store হলো রেফারেন্স ইমপ্লিমেন্টেশন) |
 | প্রোটোকল মেসেজ | `src/protocol.ts` এবং `src/chat-service.ts`-এর মিলিয়ে থাকা handler |
@@ -677,7 +683,7 @@ ws.onmessage = (event) => {
 
 ```bash
 npm run typecheck # server, tests, and web type check
-npm test # 101 integration tests against a real HTTP + WebSocket server and temp SQLite
+npm test # 107 integration tests against a real HTTP + WebSocket server and temp SQLite
 npm run build # compiles the server and builds the reference page into web/dist
 ```
 
@@ -686,7 +692,7 @@ npm run build # compiles the server and builds the reference page into web/dist
 Seeded simulation একটি নির্দিষ্ট seed সেট ব্যবহার করে। একটি seed আবার চালাতে `SIM_SEED=7 npx vitest run tests/simulation.test.ts` চালান।
 
 <details>
-<summary>টেস্ট ফাইল (১৯টি ফাইল, ১০১টি টেস্ট)</summary>
+<summary>টেস্ট ফাইল (২০টি ফাইল, ১০৭টি টেস্ট)</summary>
 
 | ফাইল | যা covered |
 | --- | --- |
@@ -709,6 +715,7 @@ Seeded simulation একটি নির্দিষ্ট seed সেট ব্
 | `tests/log-redaction.test.ts` | লগে admin token, session বা seat token, backup code, message body বা report note থাকে না |
 | `tests/crash-safety.test.ts` | Server hard-kill, ডেটাবেস integrity, restart-এ খোলা chat বন্ধ হয়, saved session ও retry কাজ করে |
 | `tests/operability.test.ts` | Slow-consumer close, অ্যাডমিনে event-loop lag ও memory, সীমিত batch-এ cleanup |
+| `tests/safety-decisions.test.ts` | Report snapshot consent ও ডিফল্ট-বন্ধ, ৭ দিনে snapshot cleanup, শব্দতালিকা ফাইল, admin-এ লাইভ শব্দ এডিট |
 
 </details>
 

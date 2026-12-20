@@ -252,7 +252,9 @@ const privacyBody = `      <p class="kicker">Privacy</p>
             Ended chats are deleted after the retention window, by default 24 hours.</li>
           <li>Safety rows: strikes, timed pauses, appeals, reports, and blocks. Reports and pause
             history are kept for 30 days. Reports and appeals are read by hand through the admin
-            page, which needs the server's admin token.</li>
+            page, which needs the server's admin token. If the server turns on report snapshots, a
+            reporter can choose to attach the last 10 messages; a moderator can read them, and the
+            message text is deleted after 7 days.</li>
           <li>If you make a backup code, only a hash of the code is stored. If you add friends, the
             server keeps the seat link and the request, not your name or email.</li>
         </ul>

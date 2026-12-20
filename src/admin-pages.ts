@@ -62,6 +62,16 @@ input[type="password"], input[type="text"], input[type="number"] {
   font: inherit;
   font-size: 0.9375rem;
 }
+textarea {
+  padding: 8px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--paper-light);
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.9375rem;
+  resize: vertical;
+}
 button {
   padding: 8px 14px;
   border: 1px solid var(--line-strong);
@@ -171,6 +181,25 @@ export const ADMIN_HTML = `<!doctype html>
             <input id="rateLimitWindowSec" type="number" min="1" max="600" step="any" />
           </label>
           <button class="primary" id="saveSettingsBtn" type="button">Save settings</button>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="wordsTitle">
+        <h2 id="wordsTitle">Custom moderation word lists</h2>
+        <p class="lede">
+          Words saved here block new messages right away. Built-in rules and words from the server file
+          stay active too. One rule per line.
+        </p>
+        <label class="field" for="severeWords">
+          Severe words (one strike and a pause)
+          <textarea id="severeWords" rows="3"></textarea>
+        </label>
+        <label class="field" for="abuseWords">
+          Abuse words (one strike and a warning)
+          <textarea id="abuseWords" rows="4"></textarea>
+        </label>
+        <div class="row">
+          <button class="primary" id="saveWordsBtn" type="button">Save word lists</button>
         </div>
       </section>
 
@@ -327,6 +356,12 @@ export const ADMIN_SCRIPT = `(function () {
       );
       item.append(head);
       item.append(el("p", "item-body", report.note ? report.note : "(no note)"));
+      if (report.snapshot && report.snapshot.length > 0) {
+        var lines = report.snapshot.map(function (entry) {
+          return (entry.from === "reporter" ? "Reporter: " : "Reported: ") + entry.text;
+        }).join("\\n");
+        item.append(el("p", "item-body", "Attached messages:\\n" + lines));
+      }
       item.append(el("div", "item-head", "reporter " + report.reporterSession.slice(0, 8) + " · reported " + report.reportedSession.slice(0, 8)));
       reportsList.append(item);
     });
@@ -372,6 +407,9 @@ export const ADMIN_SCRIPT = `(function () {
       document.getElementById("rateLimitMax").value = String(overview.settings.rateLimitMax);
       document.getElementById("rateLimitWindowSec").value = String(overview.settings.rateLimitWindowMs / 1000);
       loadedSettings = overview.settings;
+      var words = overview.moderationWords || { severe: [], abuse: [] };
+      document.getElementById("severeWords").value = (words.severe || []).join("\\n");
+      document.getElementById("abuseWords").value = (words.abuse || []).join("\\n");
 
       renderAppeals(appeals.appeals);
       renderReports(reports.reports);
@@ -416,7 +454,28 @@ export const ADMIN_SCRIPT = `(function () {
     }
   }
 
+  async function saveWords() {
+    var readLines = function (id) {
+      return document.getElementById(id).value.split(/\\r?\\n/).map(function (line) {
+        return line.trim();
+      }).filter(function (line) {
+        return line.length > 0;
+      });
+    };
+    try {
+      await api("/api/admin/settings", {
+        method: "POST",
+        body: { moderation_words: { severe: readLines("severeWords"), abuse: readLines("abuseWords") } }
+      });
+      await load();
+      statusEl.textContent = "Word lists saved. They apply to the next message.";
+    } catch (error) {
+      statusEl.textContent = error.message;
+    }
+  }
+
   document.getElementById("saveTokenBtn").addEventListener("click", load);
+  document.getElementById("saveWordsBtn").addEventListener("click", saveWords);
   document.getElementById("refreshBtn").addEventListener("click", load);
   document.getElementById("saveSettingsBtn").addEventListener("click", saveSettings);
   tokenInput.addEventListener("keydown", function (event) {

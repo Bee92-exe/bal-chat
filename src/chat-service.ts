@@ -1,6 +1,12 @@
 import { createHash, randomBytes, randomInt } from "node:crypto";
 import { verifyBotCheck } from "./bot-check.js";
-import { moderateText, type ModerationSettings } from "./moderation.js";
+import {
+  mergeWordLists,
+  moderateText,
+  validateWordLists,
+  type ModerationSettings,
+  type ModerationWordLists
+} from "./moderation.js";
 import { AdaptiveLimiter, TokenBucket } from "./rate-limit.js";
 import {
   PROTOCOL_VERSION,
@@ -13,7 +19,7 @@ import {
   type MessageView,
   type ServerMessage
 } from "./protocol.js";
-import type { MessageRecord, Store } from "./store.js";
+import type { MessageRecord, ReportSnapshotEntry, Store } from "./store.js";
 
 export interface Connection {
   id: string;
@@ -61,6 +67,10 @@ export interface ChatServiceOptions {
   rateLimitWindowMs: number;
   rateLimitMax: number;
   moderation: ModerationSettings;
+  /** Extra rules from the startup file. Admin edits live in the settings table. */
+  moderationWords?: ModerationWordLists;
+  /** Attach chat messages to a report only when the reporter asks and this is on. */
+  reportSnapshotEnabled?: boolean;
   perIpSessionLimit: number;
   perIpSessionWindowMs: number;
   botCheckDifficulty: number;
@@ -120,6 +130,7 @@ const MAX_PAIR_CHECKS = 1000;
 const COOLDOWN_MAP_LIMIT = 5000;
 const IP_WINDOW_MAP_LIMIT = 5000;
 const CODE_LOCK_MAP_LIMIT = 1000;
+const REPORT_SNAPSHOT_MESSAGES = 10;
 
 interface PendingWrite {
   chatId: string;
@@ -1016,7 +1027,7 @@ export class ChatService {
     const settings = this.moderationSettings();
     if (!settings.enabled) return false;
 
-    const hit = moderateText(text);
+    const hit = moderateText(text, this.activeWordLists());
     if (!hit) return false;
 
     const now = this.clock.now();
@@ -1092,6 +1103,32 @@ export class ChatService {
       windowHours:
         Number.isInteger(hours) && hours >= 1 && hours <= 168 ? hours : this.options.autoPauseWindowHours
     };
+  }
+
+  /** Custom rules saved from the admin page. Empty when the admin list is unset. */
+  getAdminWordLists(): ModerationWordLists {
+    const stored = this.store.getSettings().moderation_words;
+    if (!stored) return { severe: [], abuse: [] };
+    try {
+      const parsed = validateWordLists(JSON.parse(stored));
+      return parsed.ok ? parsed.lists : { severe: [], abuse: [] };
+    } catch {
+      return { severe: [], abuse: [] };
+    }
+  }
+
+  /** Rules from the startup file plus live admin edits, both on top of built-in rules. */
+  private activeWordLists(): ModerationWordLists {
+    return mergeWordLists(this.options.moderationWords ?? { severe: [], abuse: [] }, this.getAdminWordLists());
+  }
+
+  /** Last few messages of a chat, labelled by side for the moderator. */
+  private buildReportSnapshot(chatId: string, reporterSessionId: string): ReportSnapshotEntry[] {
+    return this.store.getMessages(chatId, REPORT_SNAPSHOT_MESSAGES).map((message) => ({
+      seq: message.seq,
+      from: message.senderSession === reporterSessionId ? "reporter" : "reported",
+      text: message.body
+    }));
   }
 
   private moderationSettings(): ModerationSettings {
@@ -1279,6 +1316,10 @@ export class ChatService {
 
     // A message queued just before report must be written and delivered while the chat is still open.
     this.flushWrites();
+    const snapshot =
+      message.includeSnapshot && this.options.reportSnapshotEnabled
+        ? this.buildReportSnapshot(target.chatId, session.id)
+        : null;
     this.store.addReportWithBlock(
       {
         chatId: target.chatId,
@@ -1287,7 +1328,8 @@ export class ChatService {
         reporterSeat: session.seatId,
         reportedSeat: target.partnerSeatId,
         category: message.category,
-        note: message.note.replace(/\r\n/g, "\n").trim()
+        note: message.note.replace(/\r\n/g, "\n").trim(),
+        snapshot
       },
       session.id,
       target.partnerId

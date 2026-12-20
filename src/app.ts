@@ -9,6 +9,7 @@ import { ADMIN_HTML, ADMIN_SCRIPT, ADMIN_STYLES } from "./admin-pages.js";
 import { ChatService, type Connection, type ConnectionState } from "./chat-service.js";
 import { loadConfig, type Config } from "./config.js";
 import { LoopLagMonitor } from "./loop-lag.js";
+import { readModerationWordFile, validateWordLists } from "./moderation.js";
 import { MAX_RAW_MESSAGE_LENGTH, PROTOCOL_VERSION, type ServerMessage } from "./protocol.js";
 import { AdaptiveLimiter, TokenBucket } from "./rate-limit.js";
 import { SAFETY_PAGES, SAFETY_STYLES } from "./safety-pages.js";
@@ -97,6 +98,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     bodyLimit: 64 * 1024
   });
 
+  // Custom rules from the startup file, if one is set. A bad path stops startup.
+  const moderationWords = config.moderationWordsFile
+    ? readModerationWordFile(resolve(config.moderationWordsFile))
+    : { severe: [], abuse: [] };
+
   const store = new Store(config.dbPath);
   // Single-process deployment: any chat still open from a crash cannot be resumed in memory.
   store.endAllActiveChats("server_restart");
@@ -111,6 +117,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       strikeLimit: config.strikeLimit,
       strikeWindowHours: config.strikeWindowHours
     },
+    moderationWords,
+    reportSnapshotEnabled: config.reportSnapshotEnabled,
     perIpSessionLimit: config.perIpSessionLimit,
     perIpSessionWindowMs: config.perIpSessionWindowMs,
     botCheckDifficulty: config.botCheckDifficulty,
@@ -180,7 +188,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     maxMessageLength: config.messageMaxLength,
     maxRawMessageLength: MAX_RAW_MESSAGE_LENGTH,
     reconnectGraceMs: config.reconnectGraceMs,
-    retentionHours: config.retentionHours
+    retentionHours: config.retentionHours,
+    reportSnapshotEnabled: config.reportSnapshotEnabled
   }));
 
   // Shareable safety and privacy pages. They need no JavaScript and stay under the page CSP.
@@ -260,6 +269,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       ...service.getLiveStats(),
       pausedSeats: store.countActiveBans(),
       queuePaused: service.isQueuePaused(),
+      moderationWords: service.getAdminWordLists(),
       eventLoopLag: loopLag.snapshot(),
       memory: memoryMb(),
       settings: {
@@ -309,6 +319,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     if (!adminAllowed(request, reply)) return reply;
     const body = (request.body ?? {}) as Record<string, unknown>;
     const updates: Record<string, string> = {};
+    let wordCounts: { severe: number; abuse: number } | null = null;
 
     if (body.moderation_enabled !== undefined) {
       if (typeof body.moderation_enabled !== "boolean") {
@@ -362,12 +373,21 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       }
       updates.rate_limit_window_ms = String(body.rate_limit_window_ms);
     }
+    if (body.moderation_words !== undefined) {
+      const parsed = validateWordLists(body.moderation_words);
+      if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
+      updates.moderation_words = JSON.stringify(parsed.lists);
+      wordCounts = { severe: parsed.lists.severe.length, abuse: parsed.lists.abuse.length };
+    }
     if (Object.keys(updates).length === 0) {
       return reply.code(400).send({ error: "Send at least one setting." });
     }
     for (const [key, value] of Object.entries(updates)) store.setSetting(key, value);
     if (updates.queue_paused === "true") service.pauseQueue();
-    store.addAudit("admin", "settings.update", updates);
+    const auditDetail: Record<string, unknown> = { ...updates };
+    // Keep the audit row short when a large word list changes.
+    if (wordCounts) auditDetail.moderation_words = wordCounts;
+    store.addAudit("admin", "settings.update", auditDetail);
     return { ok: true, settings: updates };
   });
 

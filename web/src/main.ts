@@ -79,6 +79,7 @@ interface AppState {
   notice: string;
   maxMessageLength: number;
   maxRawMessageLength: number;
+  reportSnapshotEnabled: boolean;
   bannedUntil: number | null;
   appealSent: boolean;
   seatToken: string | null;
@@ -240,6 +241,9 @@ const refs = {
   reportForm: byId<HTMLFormElement>("reportForm"),
   reportCategory: byId<HTMLSelectElement>("reportCategory"),
   reportNote: byId<HTMLTextAreaElement>("reportNote"),
+  reportSnapshotRow: byId<HTMLLabelElement>("reportSnapshotRow"),
+  reportSnapshot: byId<HTMLInputElement>("reportSnapshot"),
+  reportSnapshotHelp: byId<HTMLParagraphElement>("reportSnapshotHelp"),
   reportCancel: byId<HTMLButtonElement>("reportCancel")
 };
 
@@ -273,6 +277,7 @@ const state: AppState = {
   notice: "",
   maxMessageLength: DEFAULT_MAX_LENGTH,
   maxRawMessageLength: DEFAULT_MAX_RAW_LENGTH,
+  reportSnapshotEnabled: false,
   bannedUntil: null,
   appealSent: false,
   seatToken: readStorage(SEAT_KEY),
@@ -1452,6 +1457,8 @@ function onReportClick(): void {
   const canAct = state.view === "chat" && state.net === "online" && state.chatId !== null;
   if (!canAct) return;
   refs.reportForm.reset();
+  refs.reportSnapshotRow.hidden = !state.reportSnapshotEnabled;
+  refs.reportSnapshotHelp.hidden = !state.reportSnapshotEnabled;
   refs.reportDialog.showModal();
 }
 
@@ -1464,7 +1471,15 @@ function onReportSubmit(event: SubmitEvent): void {
   }
   const category = refs.reportCategory.value as ReportCategory;
   const note = refs.reportNote.value.trim();
-  if (!socketSend({ type: "report", chatId, category, note })) {
+  const includeSnapshot = state.reportSnapshotEnabled && refs.reportSnapshot.checked;
+  const report = {
+    type: "report" as const,
+    chatId,
+    category,
+    note,
+    ...(includeSnapshot ? { includeSnapshot: true } : {})
+  };
+  if (!socketSend(report)) {
     showNotice("Still offline. Try again when the status says Online.");
     return;
   }
@@ -1963,7 +1978,11 @@ async function loadPublicConfig(): Promise<void> {
     const config = (await response.json()) as {
       maxMessageLength?: unknown;
       maxRawMessageLength?: unknown;
+      reportSnapshotEnabled?: unknown;
     };
+    if (typeof config.reportSnapshotEnabled === "boolean") {
+      state.reportSnapshotEnabled = config.reportSnapshotEnabled;
+    }
     if (typeof config.maxMessageLength === "number" && config.maxMessageLength > 0) {
       state.maxMessageLength = config.maxMessageLength;
     }

@@ -29,7 +29,6 @@ interface FakeTimer {
 }
 
 interface FakeImmediate {
-  id: number;
   fn: () => void;
   cancelled: boolean;
 }
@@ -67,7 +66,7 @@ class SimClock implements ServiceClock {
   }
 
   setImmediate(fn: () => void): ImmediateHandle {
-    const entry: FakeImmediate = { id: this.nextId++, fn, cancelled: false };
+    const entry: FakeImmediate = { fn, cancelled: false };
     this.immediates.push(entry);
     return entry as unknown as ImmediateHandle;
   }

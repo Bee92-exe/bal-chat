@@ -56,6 +56,8 @@ The bundled reference client (optional — the server works with any WebSocket c
 | :---: | :---: |
 | ![Admin page](docs/images/admin.jpg) | ![Safety page](docs/images/safety.jpg) |
 
+The reference client works in **English and Bangla** (header toggle, saved locally), can be installed from the browser (web manifest and icons), and loads only local fonts: two Latin woff2 files plus the device's Bengali fonts. [DESIGN.md](DESIGN.md) is a reusable guide for designing your own client on this server; UI strings live in `web/src/i18n.ts`.
+
 ---
 
 ## Why this server
@@ -77,7 +79,7 @@ The bundled reference client (optional — the server works with any WebSocket c
 | HTTP server | **Fastify 5** + `@fastify/static` | Static client, `/api`, `/admin`, security headers, timeouts |
 | Real-time | **`ws` 8** (raw WebSocket) | Small JSON protocol on `/ws`; no framework lock-in for clients |
 | Database | **SQLite (WAL)** via `better-sqlite3` | One file, in-place migrations, online backup; no external services |
-| Reference client | **Plain TypeScript + Vite 8**, no framework | Optional UI you can delete or replace; self-hosted fonts |
+| Reference client | **Plain TypeScript + Vite 8**, no framework | Optional UI you can delete or replace; English + Bangla, local fonts, installable manifest |
 | Tests | **Vitest 5** — 111 tests | Real HTTP + WebSocket sockets against a temporary SQLite DB |
 | Ops | **Docker / Compose**, backup · restore · load-test scripts | Single container, loopback bind by default, non-root |
 | Tooling | `tsx` for dev/scripts, GitHub Actions CI, Dependabot, CodeQL | Typecheck + tests + build on every PR |
@@ -146,7 +148,7 @@ flowchart LR
 | Bot check | Memory-mixed proof of work shared by server and browser; extra cost for repeated wrong answers | `src/pow.ts`, `src/bot-check.ts` |
 | Operations | `/admin` page + API, live settings, audit log, daily metrics, event-loop lag and memory, backup/restore, load test, soak test, server lock | `src/app.ts`, `src/admin-pages.ts`, `scripts/` |
 | Storage | SQLite WAL schema, in-place migrations, retention cleanup | `src/store.ts` |
-| Extras | Reference web client, `/safety` and `/safety/privacy` pages, Docker | `web/`, `src/safety-pages.ts` |
+| Extras | Reference web client (English + Bangla, PWA manifest), `/safety` and `/safety/privacy` pages, Docker | `web/`, `src/safety-pages.ts` |
 
 ---
 
@@ -673,6 +675,10 @@ ws.onmessage = (event) => {
 
 For a trusted internal client you can set `BOT_CHECK_DIFFICULTY=0` and skip the challenge. Everything else — protocol tables, error codes, and close codes — is above.
 
+### Design your own client
+
+The bundled page is one implementation. [DESIGN.md](DESIGN.md) is a reusable design guide: a brand worksheet, colour roles, type rules, every protocol state mapped to a screen, accessibility rules, copy rules, and a review checklist. Follow it to build a different look without losing safety or clarity. The English and Bangla strings are in `web/src/i18n.ts` if you want to add another language.
+
 ### Customize the server
 
 | To change | Edit |
@@ -759,7 +765,7 @@ bal-chat/
 │  ├─ loadtest.ts            Paired-chat load test
 │  └─ soak.ts                Repeated chats for a set time
 ├─ tests/                    Vitest integration tests and helpers
-├─ web/                      Optional reference client (Vite, no framework)
+├─ web/                      Optional reference client (Vite, English + Bangla, installable)
 ├─ docs/
 │  ├─ images/                README screenshots and mascot.svg (Balu)
 │  ├─ deploying.md           Self-hosting, CGNAT tuning, checklist, feature switches
@@ -775,7 +781,7 @@ bal-chat/
 
 ## Status & roadmap
 
-Phases 0–5 are merged and covered by tests: foundations, core random chat, safety tools, comfort features (friends, invites, backup codes), operations (admin, audit, metrics, backup/restore), and hardening (bot check, adaptive rate limits, load test). The next phases are on branches: test harness and simulation (A), operability hardening (B), safety decisions (C), adoption pack without a hosted demo (D), and the Bangla-capable reference client with a reusable design guide (E). See [CHANGELOG.md](CHANGELOG.md).
+Phases 0–5 are merged and covered by tests: foundations, core random chat, safety tools, comfort features (friends, invites, backup codes), operations (admin, audit, metrics, backup/restore), and hardening (bot check, adaptive rate limits, load test). Version 0.2.0 adds the test harness and simulation, operability hardening, safety decisions (consent snapshots and custom word lists), the adoption pack without a hosted demo, and the Bangla-capable reference client with a reusable design guide. See [CHANGELOG.md](CHANGELOG.md).
 
 Known limits, by design: single-node only (one process, one SQLite file), text only, no accounts or profiles. The step-by-step path to multi-node — shared state, Postgres, message bus, leader-only jobs — is documented in [docs/scaling.md](docs/scaling.md) for when a deployment outgrows one box.
 
@@ -791,7 +797,7 @@ Do not report security problems in a public issue — follow [SECURITY.md](SECUR
 ## Credits
 
 - UI direction was informed by [unslop](https://github.com/heydamir/unslop) (CC BY 4.0), [Impeccable](https://github.com/pbakaus/impeccable) (Apache-2.0), and [Superpowers](https://github.com/obra/superpowers) (MIT). No source code was copied from them.
-- Fonts are self-hosted through `@fontsource-variable/fraunces` and `@fontsource-variable/instrument-sans` (SIL Open Font License).
+- Fonts are self-hosted as local woff2 files for Fraunces Variable and Instrument Sans Variable (SIL Open Font License). Bangla text uses the device's Bengali fonts.
 
 ## License
 

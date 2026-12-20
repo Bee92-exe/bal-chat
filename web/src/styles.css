@@ -1,3 +1,19 @@
+@font-face {
+  font-family: "Fraunces Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url("/fonts/fraunces-latin-wght-normal.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Instrument Sans Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 400 700;
+  src: url("/fonts/instrument-sans-latin-wght-normal.woff2") format("woff2");
+}
+
 :root {
   --paper: #f4eee2;
   --paper-deep: #eae1d1;
@@ -24,6 +40,15 @@
   --ease: cubic-bezier(0.22, 0.7, 0.2, 1);
   --font-display: "Fraunces Variable", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
   --font-body: "Instrument Sans Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+:root[lang="bn"] {
+  --font-display: "Fraunces Variable", "Noto Serif Bengali", "Nirmala UI", "Hind Siliguri", serif;
+  --font-body: "Instrument Sans Variable", "Noto Sans Bengali", "Nirmala UI", "Hind Siliguri", system-ui, sans-serif;
+}
+
+:root[lang="bn"] body {
+  line-height: 1.6;
 }
 
 :root[data-theme="dusk"] {

@@ -1,6 +1,13 @@
-import "@fontsource-variable/fraunces";
-import "@fontsource-variable/instrument-sans";
 import "./styles.css";
+import {
+  applyStatic,
+  formatNumber,
+  getLang,
+  initLang,
+  serverText,
+  setLang,
+  t
+} from "./i18n";
 import type {
   ClientMessage,
   FriendRequestView,
@@ -97,7 +104,6 @@ const DEFAULT_MAX_RAW_LENGTH = 16 * 1024;
 const PENDING_RETRY_MS = 6000;
 const HEARTBEAT_MS = 25_000;
 const END_CONFIRM_MS = 3000;
-const BASE_TITLE = "BAL-Chat — Say something to a stranger";
 
 function byId<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -171,6 +177,7 @@ function loadSavedChats(): SavedChatEntry[] {
 const refs = {
   friendsBtn: byId<HTMLButtonElement>("friendsBtn"),
   friendCount: byId<HTMLSpanElement>("friendCount"),
+  langBtn: byId<HTMLButtonElement>("langBtn"),
   settingsBtn: byId<HTMLButtonElement>("settingsBtn"),
   friendBtn: byId<HTMLButtonElement>("friendBtn"),
   friendsDialog: byId<HTMLDialogElement>("friendsDialog"),
@@ -316,13 +323,24 @@ let typingActive = false;
 let typingStopTimer: number | null = null;
 let lastTypingSentAt = 0;
 
-const timeFormatter = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
-const dateTimeFormatter = new Intl.DateTimeFormat(undefined, {
-  month: "short",
-  day: "numeric",
-  hour: "2-digit",
-  minute: "2-digit"
-});
+function makeTimeFormatter(): Intl.DateTimeFormat {
+  return new Intl.DateTimeFormat(getLang() === "bn" ? "bn-BD" : undefined, {
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+}
+
+function makeDateTimeFormatter(): Intl.DateTimeFormat {
+  return new Intl.DateTimeFormat(getLang() === "bn" ? "bn-BD" : undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+}
+
+let timeFormatter = makeTimeFormatter();
+let dateTimeFormatter = makeDateTimeFormatter();
 
 function nextOrder(): number {
   orderCounter += 1;
@@ -500,7 +518,7 @@ function connect(): void {
     if (event.code === 1009) {
       // The frame exceeded the server's transport limit. Never replay it after reconnect.
       failPendingMessages(true);
-      showNotice("That message is too long to send. Shorten it and try again.");
+      showNotice(t("msgTooLongClose"));
     }
 
     setNet("reconnecting");
@@ -600,7 +618,7 @@ function handleServerMessage(message: ServerMessage): void {
       if (knownIncomingIds) {
         for (const request of message.incoming) {
           if (!knownIncomingIds.has(request.seatId) && !refs.friendsDialog.open) {
-            showNotice(`New friend request from ${request.label}. Open Friends to answer.`);
+            showNotice(t("friendReqFrom", { label: request.label }));
           }
         }
       }
@@ -617,23 +635,23 @@ function handleServerMessage(message: ServerMessage): void {
     case "invite_answered":
       showNotice(
         message.accepted
-          ? `${message.label} accepted your invite.`
-          : `${message.label} declined your invite.`
+          ? t("inviteAccepted", { label: message.label })
+          : t("inviteDeclined", { label: message.label })
       );
       break;
     case "seat_logout_done":
-      refs.backupStatus.textContent = "Other devices were signed out of this seat.";
+      refs.backupStatus.textContent = t("backupSignedOut");
       break;
     case "unbanned":
       state.bannedUntil = null;
       state.appealSent = false;
       renderAll(false);
-      showNotice("Your pause was lifted. You can find someone again.");
+      showNotice(t("unbanned"));
       break;
     case "backup_code":
       refs.backupCode.textContent = message.code;
       refs.backupCode.hidden = false;
-      refs.backupStatus.textContent = "New code created. Save it now. It replaces any older code.";
+      refs.backupStatus.textContent = t("backupNew");
       break;
     case "seat_restored":
       state.seatToken = message.seatToken;
@@ -648,8 +666,8 @@ function handleServerMessage(message: ServerMessage): void {
         banExpiryTimer = null;
       }
       if (state.bannedUntil !== null) scheduleBanExpiry(state.bannedUntil);
-      refs.backupStatus.textContent = "Seat restored. Your friends are back.";
-      showNotice("Seat restored. Your friends are back.");
+      refs.backupStatus.textContent = t("seatRestored");
+      showNotice(t("seatRestored"));
       renderAll(false);
       break;
     case "pong":
@@ -766,9 +784,9 @@ function onLeft(reason: LeftReason): void {
   persistCurrentChat(true);
   const note =
     reason === "reported"
-      ? "Report sent. You will not meet that person again."
+      ? t("reportSent")
       : reason === "blocked"
-        ? "Person blocked. You will not meet them again."
+        ? t("blockedPerson")
         : "";
   resetToIdle();
   if (note) showNotice(note);
@@ -846,16 +864,17 @@ function onAck(message: Extract<ServerMessage, { type: "ack" }>): void {
 
 function onError(message: Extract<ServerMessage, { type: "error" }>): void {
   if (message.code === "bad_code" || message.code === "friend_error") {
+    const text = serverText(message.message);
     if (message.code === "bad_code") {
-      refs.backupStatus.textContent = message.message;
+      refs.backupStatus.textContent = text;
     } else {
       // The request was rejected, so let the button be used again.
       friendRequestPending = false;
       renderComposer();
       if (refs.friendsDialog.open) {
-        refs.friendsNote.textContent = message.message;
+        refs.friendsNote.textContent = text;
       } else {
-        showNotice(message.message);
+        showNotice(text);
       }
     }
     return;
@@ -872,7 +891,7 @@ function onError(message: Extract<ServerMessage, { type: "error" }>): void {
   if (message.code === "blocked_content" && entry) {
     // The server did not store this message. Remove it from the thread and explain why.
     state.messages = state.messages.filter((candidate) => candidate !== entry);
-    showNotice(message.message);
+    showNotice(serverText(message.message));
     renderAll(true);
     return;
   }
@@ -891,7 +910,7 @@ function onError(message: Extract<ServerMessage, { type: "error" }>): void {
     setView("idle");
   }
 
-  showNotice(message.message);
+  showNotice(serverText(message.message));
   if (entry) renderMessages(false);
   renderChrome();
 }
@@ -1072,7 +1091,7 @@ function setView(view: View): void {
 // --- Rendering --------------------------------------------------------------
 
 function peopleOnlineLabel(count: number): string {
-  return count === 1 ? "1 person is online now" : `${count} people are online now`;
+  return count === 1 ? t("presenceOne") : t("presenceMany", { n: formatNumber(count) });
 }
 
 function renderChrome(): void {
@@ -1095,15 +1114,15 @@ function renderAll(scroll: boolean): void {
 
 function renderNetAndPresence(): void {
   const labels: Record<NetState, string> = {
-    connecting: "Connecting",
-    online: "Online",
-    reconnecting: "Reconnecting",
-    replaced: "Paused",
-    limited: "Wait"
+    connecting: t("netConnecting"),
+    online: t("netOnline"),
+    reconnecting: t("netReconnecting"),
+    replaced: t("netReplaced"),
+    limited: t("netLimited")
   };
   refs.netStatus.dataset.state = state.net;
   refs.netLabel.textContent = labels[state.net];
-  refs.headerOnline.textContent = `${state.online} online`;
+  refs.headerOnline.textContent = t("onlineCount", { n: formatNumber(state.online) });
   const presence = peopleOnlineLabel(state.online);
   refs.idlePresence.textContent = presence;
   refs.searchingPresence.textContent = presence;
@@ -1111,24 +1130,24 @@ function renderNetAndPresence(): void {
 
 function renderThread(): void {
   let threadState: "idle" | "searching" | "connected" | "away" = "idle";
-  let label = "Not connected";
+  let label = t("threadIdle");
 
   if (state.view === "searching") {
     threadState = "searching";
-    label = "Looking for someone";
+    label = t("threadSearching");
   } else if (state.view === "chat") {
     if (state.net !== "online") {
       threadState = "away";
-      label = "Reconnecting";
+      label = t("threadReconnect");
     } else if (state.chatEnded) {
       threadState = "away";
-      label = "Conversation ended";
+      label = t("threadEnded");
     } else if (!state.partnerPresent) {
       threadState = "away";
-      label = "They stepped away";
+      label = t("threadAway");
     } else {
       threadState = "connected";
-      label = state.partnerTyping ? "They are typing" : "Connected";
+      label = state.partnerTyping ? t("threadTyping") : t("threadConnected");
     }
   }
 
@@ -1144,27 +1163,27 @@ function renderScreens(): void {
   document.body.dataset.view = state.view;
   refs.stageNote.textContent =
     state.view === "idle"
-      ? "No account needed"
+      ? t("stageNoteIdle")
       : state.view === "searching"
-        ? "Keep this tab open"
-        : "Just the two of you";
+        ? t("stageNoteSearching")
+        : t("stageNoteChat");
 }
 
 function renderPartner(): void {
   let dotState: "here" | "away" | "gone" = "here";
-  let label = "Here with you";
+  let label = t("partnerHere");
 
   if (state.net !== "online") {
     dotState = "away";
-    label = "Reconnecting…";
+    label = t("partnerReconnecting");
   } else if (state.chatEnded) {
     dotState = "gone";
-    label = state.endedReason === "timeout" ? "Did not come back" : "Left the table";
+    label = state.endedReason === "timeout" ? t("partnerTimeout") : t("partnerLeftTable");
   } else if (!state.partnerPresent) {
     dotState = "away";
-    label = "Reconnecting…";
+    label = t("partnerReconnecting");
   } else if (state.partnerTyping) {
-    label = "Typing…";
+    label = t("partnerTyping");
   }
 
   refs.partnerDot.dataset.state = dotState;
@@ -1177,30 +1196,24 @@ function renderBanner(): void {
   let actionLabel = "";
 
   if (state.net === "replaced") {
-    text =
-      state.view === "chat"
-        ? "This chat is open in another tab or window."
-        : "This page is open in another tab or window.";
+    text = state.view === "chat" ? t("bannerReplacedChat") : t("bannerReplacedIdle");
     mode = "reconnect";
-    actionLabel = "Use this tab";
+    actionLabel = t("bannerUseTab");
   } else if (state.net === "limited") {
-    text = "Too many tabs or sessions from this network. Wait a minute and try again.";
+    text = t("bannerLimited");
     mode = "reconnect";
-    actionLabel = "Try again";
+    actionLabel = t("bannerTryAgain");
   } else if (state.view === "chat") {
     if (state.net !== "online") {
-      text = "Connection lost. Trying to reconnect…";
+      text = t("bannerLost");
       mode = "reconnect";
-      actionLabel = "Reconnect now";
+      actionLabel = t("bannerReconnectNow");
     } else if (state.chatEnded) {
-      text =
-        state.endedReason === "timeout"
-          ? "They did not come back in time. The table is free again."
-          : "The other person left. The table is free again.";
+      text = state.endedReason === "timeout" ? t("bannerTimeout") : t("bannerLeft");
       mode = "find";
-      actionLabel = "Find someone new";
+      actionLabel = t("findSomeoneNew");
     } else if (!state.partnerPresent) {
-      text = "They lost connection. We are holding their seat for a moment.";
+      text = t("bannerAway");
     }
   }
 
@@ -1213,7 +1226,7 @@ function renderBanner(): void {
 
 function renderTypingLine(): void {
   const show = state.view === "chat" && state.net === "online" && !state.chatEnded && state.partnerPresent && state.partnerTyping;
-  refs.typingLine.textContent = show ? "Stranger is typing…" : "";
+  refs.typingLine.textContent = show ? t("typingLine") : "";
 }
 
 function renderNotice(): void {
@@ -1234,12 +1247,12 @@ function renderBan(): void {
   refs.banPanel.hidden = !banned;
   if (!banned) return;
 
-  refs.banText.textContent = `You broke a safety rule. Your seat is paused until ${dateTimeFormatter.format(
-    new Date(state.bannedUntil as number)
-  )}.`;
+  refs.banText.textContent = t("banText", {
+    time: dateTimeFormatter.format(new Date(state.bannedUntil as number))
+  });
   refs.appealForm.hidden = state.appealSent;
   refs.appealStatus.hidden = !state.appealSent;
-  refs.appealStatus.textContent = state.appealSent ? "Appeal sent. We will look at it." : "";
+  refs.appealStatus.textContent = state.appealSent ? t("appealSent") : "";
   refs.appealBtn.disabled = state.net !== "online";
 }
 
@@ -1248,15 +1261,15 @@ function renderComposer(): void {
 
   refs.messageInput.disabled = !active;
   if (active) {
-    refs.messageInput.placeholder = "Write a message…";
+    refs.messageInput.placeholder = t("placeholderWrite");
   } else if (state.net !== "online" && state.net !== "connecting") {
-    refs.messageInput.placeholder = "Reconnecting…";
+    refs.messageInput.placeholder = t("placeholderReconnecting");
   } else if (state.chatEnded) {
-    refs.messageInput.placeholder = "This chat has ended";
+    refs.messageInput.placeholder = t("placeholderEnded");
   } else if (!state.partnerPresent) {
-    refs.messageInput.placeholder = "Waiting for them to reconnect…";
+    refs.messageInput.placeholder = t("placeholderWaiting");
   } else {
-    refs.messageInput.placeholder = "Write a message…";
+    refs.messageInput.placeholder = t("placeholderWrite");
   }
 
   const length = Array.from(refs.messageInput.value).length;
@@ -1269,7 +1282,7 @@ function renderComposer(): void {
   // someone who leaves right after breaking a rule can still be reported.
   const canAct = state.view === "chat" && state.net === "online" && state.chatId !== null;
   refs.friendBtn.disabled = !canChat() || friendRequestPending;
-  refs.friendBtn.textContent = friendRequestPending ? "Request sent" : "Add friend";
+  refs.friendBtn.textContent = friendRequestPending ? t("requestSent") : t("addFriend");
   refs.findBtn.disabled = state.net !== "online" || isBanned();
   refs.cancelBtn.disabled = state.net !== "online";
   refs.endBtn.disabled = !inChat;
@@ -1319,12 +1332,12 @@ function createMessageRow(entry: UiMessage): HTMLDivElement {
     status.className = "msg-status";
     status.textContent =
       entry.status === "pending"
-        ? "Sending…"
+        ? t("statusSending")
         : entry.status === "failed"
           ? entry.permanent
-            ? "Too long"
-            : "Not sent"
-          : "Sent";
+            ? t("statusTooLong")
+            : t("statusFailed")
+          : t("statusSent");
     meta.append(status);
   }
 
@@ -1338,7 +1351,7 @@ function createMessageRow(entry: UiMessage): HTMLDivElement {
     retry.type = "button";
     retry.className = "retry-btn";
     retry.dataset.retry = entry.clientMsgId;
-    retry.textContent = "Retry";
+    retry.textContent = t("retry");
     meta.append(retry);
   }
 
@@ -1372,13 +1385,13 @@ function clearNotice(): void {
 function bumpUnreadIfHidden(): void {
   if (!document.hidden) return;
   unreadCount += 1;
-  document.title = `(${unreadCount}) New message · BAL-Chat`;
+  document.title = t("titleUnread", { n: formatNumber(unreadCount) });
 }
 
 function resetTitleOnFocus(): void {
   if (unreadCount === 0) return;
   unreadCount = 0;
-  document.title = BASE_TITLE;
+  document.title = t("docTitle");
 }
 
 function disarmEnd(): void {
@@ -1387,7 +1400,7 @@ function disarmEnd(): void {
     window.clearTimeout(endArmTimer);
     endArmTimer = null;
   }
-  refs.endBtn.textContent = "End chat";
+  refs.endBtn.textContent = t("endChat");
   refs.endBtn.classList.remove("is-armed");
 }
 
@@ -1397,7 +1410,7 @@ function disarmBlock(): void {
     window.clearTimeout(blockArmTimer);
     blockArmTimer = null;
   }
-  refs.blockBtn.textContent = "Block";
+  refs.blockBtn.textContent = t("block");
   refs.blockBtn.classList.remove("is-armed");
 }
 
@@ -1424,7 +1437,7 @@ function onEndClick(): void {
 
   if (!endArmed) {
     endArmed = true;
-    refs.endBtn.textContent = "Click again to end";
+    refs.endBtn.textContent = t("clickAgainEnd");
     refs.endBtn.classList.add("is-armed");
     endArmTimer = window.setTimeout(disarmEnd, END_CONFIRM_MS);
     return;
@@ -1442,7 +1455,7 @@ function onBlockClick(): void {
 
   if (!blockArmed) {
     blockArmed = true;
-    refs.blockBtn.textContent = "Click again to block";
+    refs.blockBtn.textContent = t("clickAgainBlock");
     refs.blockBtn.classList.add("is-armed");
     blockArmTimer = window.setTimeout(disarmBlock, END_CONFIRM_MS);
     return;
@@ -1480,7 +1493,7 @@ function onReportSubmit(event: SubmitEvent): void {
     ...(includeSnapshot ? { includeSnapshot: true } : {})
   };
   if (!socketSend(report)) {
-    showNotice("Still offline. Try again when the status says Online.");
+    showNotice(t("stillOffline"));
     return;
   }
   closeReportDialog();
@@ -1492,11 +1505,11 @@ function onAppealSubmit(event: SubmitEvent): void {
 
   const text = refs.appealInput.value.trim();
   if (!text) {
-    showNotice("Write one short line for your appeal.");
+    showNotice(t("appealNeedLine"));
     return;
   }
   if (!socketSend({ type: "appeal", text })) {
-    showNotice("You are offline. Try again when the status says Online.");
+    showNotice(t("offlineRetry"));
     return;
   }
   refs.appealInput.value = "";
@@ -1524,13 +1537,13 @@ function onComposerSubmit(event: SubmitEvent): void {
   if (!text) return;
 
   if (Array.from(text).length > state.maxMessageLength) {
-    showNotice(`Keep each message to ${state.maxMessageLength} characters or fewer.`);
+    showNotice(t("msgTooLongLimit", { max: formatNumber(state.maxMessageLength) }));
     return;
   }
 
   const clientMsgId = makeClientMsgId();
   if (frameBytes({ type: "send", clientMsgId, text }) > state.maxRawMessageLength) {
-    showNotice("That message is too long to send. Shorten it and try again.");
+    showNotice(t("msgTooLongClose"));
     return;
   }
 
@@ -1586,16 +1599,14 @@ function saveSettings(): void {
 
 function renderNotifyStatus(): void {
   if (!("Notification" in window)) {
-    refs.notifyStatus.textContent = "This browser does not support notifications.";
+    refs.notifyStatus.textContent = t("notifyUnsupported");
     return;
   }
   if (Notification.permission === "denied") {
-    refs.notifyStatus.textContent = "Notifications are blocked in this browser's settings.";
+    refs.notifyStatus.textContent = t("notifyDenied");
     return;
   }
-  refs.notifyStatus.textContent = state.settings.notify
-    ? "Notifications are on for messages that arrive while this tab is in the background."
-    : "Turn on to allow notifications for messages that arrive while this tab is in the background.";
+  refs.notifyStatus.textContent = state.settings.notify ? t("notifyOn") : t("notifyOff");
 }
 
 function renderSettingsForm(): void {
@@ -1636,7 +1647,7 @@ function notifyIncoming(text: string): void {
   if (!state.settings.notify || !document.hidden) return;
   if (!("Notification" in window) || Notification.permission !== "granted") return;
   try {
-    const note = new Notification("New message on BAL-Chat", {
+    const note = new Notification(t("notifTitle"), {
       body: text.slice(0, 120),
       tag: "bal-chat-message"
     });
@@ -1685,7 +1696,7 @@ function renderSavedChats(): void {
   if (savedChats.length === 0) {
     const empty = document.createElement("p");
     empty.className = "panel-empty";
-    empty.textContent = "No saved chats yet. Turn on saving to keep chats on this device.";
+    empty.textContent = t("savedEmpty");
     box.append(empty);
     refs.clearChatsBtn.disabled = true;
     return;
@@ -1697,7 +1708,10 @@ function renderSavedChats(): void {
     details.className = "saved-chat";
 
     const summary = document.createElement("summary");
-    const count = chat.messages.length === 1 ? "1 message" : `${chat.messages.length} messages`;
+    const count =
+      chat.messages.length === 1
+        ? t("savedCountOne")
+        : t("savedCountMany", { n: formatNumber(chat.messages.length) });
     summary.textContent = `${dateTimeFormatter.format(new Date(chat.updatedAt))} · ${count}`;
     details.append(summary);
 
@@ -1706,7 +1720,7 @@ function renderSavedChats(): void {
     for (const message of chat.messages) {
       const line = document.createElement("p");
       line.className = `saved-msg saved-msg-${message.from}`;
-      line.textContent = `${message.from === "you" ? "You" : "Stranger"}: ${message.text}`;
+      line.textContent = `${message.from === "you" ? t("you") : t("stranger")}: ${message.text}`;
       thread.append(line);
     }
     details.append(thread);
@@ -1768,15 +1782,15 @@ function renderFriends(): void {
 
   if (incoming.length > 0) {
     addSection(
-      "Requests for you",
+      t("requestsForYou"),
       incoming.map((request) =>
         friendRow(
           request.label,
           [
-            friendAction("Accept", "friendAccept", request.seatId, true),
-            friendAction("Decline", "friendDecline", request.seatId)
+            friendAction(t("accept"), "friendAccept", request.seatId, true),
+            friendAction(t("decline"), "friendDecline", request.seatId)
           ],
-          "wants to be friends"
+          t("wantsFriends")
         )
       )
     );
@@ -1784,27 +1798,27 @@ function renderFriends(): void {
 
   if (friends.length > 0) {
     addSection(
-      "Your friends",
+      t("yourFriends"),
       friends.map((friend) => {
         const actions: HTMLButtonElement[] = [];
-        if (friend.online) actions.push(friendAction("Invite", "friendInvite", friend.seatId, true));
-        actions.push(friendAction("Remove", "friendRemove", friend.seatId));
-        return friendRow(friend.label, actions, friend.online ? "Online now" : "Offline");
+        if (friend.online) actions.push(friendAction(t("invite"), "friendInvite", friend.seatId, true));
+        actions.push(friendAction(t("remove"), "friendRemove", friend.seatId));
+        return friendRow(friend.label, actions, friend.online ? t("onlineNow") : t("offline"));
       })
     );
   }
 
   if (outgoing.length > 0) {
     addSection(
-      "Waiting for a reply",
-      outgoing.map((request) => friendRow(request.label, [], "Request sent"))
+      t("waitingReply"),
+      outgoing.map((request) => friendRow(request.label, [], t("requestSentStatus")))
     );
   }
 
   if (sections === 0) {
     const empty = document.createElement("p");
     empty.className = "panel-empty";
-    empty.textContent = 'No friends yet. Meet someone in a chat and press "Add friend".';
+    empty.textContent = t("noFriends");
     box.append(empty);
   }
 
@@ -1817,7 +1831,7 @@ function renderInvite(): void {
   const show = Boolean(invite) && atRest && !isBanned();
   refs.invitePanel.hidden = !show;
   if (show && invite) {
-    refs.inviteText.textContent = `${invite.label} invited you to a private chat.`;
+    refs.inviteText.textContent = t("inviteText", { label: invite.label });
     refs.inviteAccept.disabled = state.net !== "online";
     refs.inviteDecline.disabled = state.net !== "online";
   }
@@ -1838,7 +1852,7 @@ function showUndoBar(label: string, seatId: string): void {
     hideUndoBar();
   }, 8000);
   pendingUndo = { seatId, label, timer };
-  refs.undoText.textContent = `${label} removed from friends.`;
+  refs.undoText.textContent = t("removedUndo", { label });
   refs.undoBar.hidden = false;
 }
 
@@ -1847,7 +1861,7 @@ function onUndoRemove(): void {
   const { seatId } = pendingUndo;
   hideUndoBar();
   if (!socketSend({ type: "friend_restore", seatId })) {
-    refs.friendsNote.textContent = "You are offline. The friend could not be restored.";
+    refs.friendsNote.textContent = t("undoFailed");
   }
 }
 
@@ -1855,7 +1869,7 @@ function onInviteClick(accept: boolean): void {
   const invite = state.friends.invites[0];
   if (!invite) return;
   if (!socketSend({ type: "friend_invite_respond", seatId: invite.seatId, accept })) {
-    showNotice("Still offline. Try again when the status says Online.");
+    showNotice(t("stillOffline"));
   }
 }
 
@@ -1863,12 +1877,12 @@ function onFriendBtnClick(): void {
   const chatId = state.chatId;
   if (!canChat() || !chatId || friendRequestPending) return;
   if (!socketSend({ type: "friend_request", chatId })) {
-    showNotice("Still offline. Try again when the status says Online.");
+    showNotice(t("stillOffline"));
     return;
   }
   friendRequestPending = true;
   renderComposer();
-  showNotice("Friend request sent.");
+  showNotice(t("friendReqSentNotice"));
 }
 
 function onFriendsBodyClick(event: MouseEvent): void {
@@ -1886,12 +1900,14 @@ function onFriendsBodyClick(event: MouseEvent): void {
   } else if (dataset.friendInvite && dataset.friendInvite.length > 0) {
     const friend = state.friends.friends.find((item) => item.seatId === dataset.friendInvite);
     if (socketSend({ type: "friend_invite", seatId: dataset.friendInvite })) {
-      refs.friendsNote.textContent = `Invite sent to ${friend?.label ?? "your friend"}.`;
+      refs.friendsNote.textContent = t("inviteSentTo", {
+        label: friend?.label ?? t("friendFallback")
+      });
     }
   } else if (dataset.friendRemove && dataset.friendRemove.length > 0) {
     const friend = state.friends.friends.find((item) => item.seatId === dataset.friendRemove);
     if (socketSend({ type: "friend_remove", seatId: dataset.friendRemove })) {
-      showUndoBar(friend?.label ?? "Friend", dataset.friendRemove);
+      showUndoBar(friend?.label ?? t("friendLabel"), dataset.friendRemove);
     }
   }
 }
@@ -1943,23 +1959,23 @@ function onCreateBackupCode(): void {
   refs.backupCode.hidden = true;
   refs.backupCode.textContent = "";
   if (!socketSend({ type: "backup_code_create" })) {
-    refs.backupStatus.textContent = "You are offline. Try again when the status says Online.";
+    refs.backupStatus.textContent = t("offlineRetry");
     return;
   }
-  refs.backupStatus.textContent = "Creating a code…";
+  refs.backupStatus.textContent = t("backupCreating");
 }
 
 function onRedeemBackupCode(): void {
   const code = refs.backupInput.value.trim();
   if (!code) {
-    refs.backupStatus.textContent = "Type a backup code first.";
+    refs.backupStatus.textContent = t("backupTypeFirst");
     return;
   }
   if (!socketSend({ type: "backup_redeem", code })) {
-    refs.backupStatus.textContent = "You are offline. Try again when the status says Online.";
+    refs.backupStatus.textContent = t("offlineRetry");
     return;
   }
-  refs.backupStatus.textContent = "Checking code…";
+  refs.backupStatus.textContent = t("backupChecking");
 }
 
 function onClearSavedChats(): void {
@@ -1967,6 +1983,23 @@ function onClearSavedChats(): void {
   unsavedChats.clear();
   removeStorage(SAVED_CHATS_KEY);
   renderSavedChats();
+}
+
+function onLangClick(): void {
+  setLang(getLang() === "en" ? "bn" : "en");
+  disarmEnd();
+  disarmBlock();
+  hideUndoBar();
+  unreadCount = 0;
+  applyStatic();
+  timeFormatter = makeTimeFormatter();
+  dateTimeFormatter = makeDateTimeFormatter();
+  refs.backupStatus.textContent = "";
+  refs.friendsNote.textContent = "";
+  renderSettingsForm();
+  renderFriends();
+  renderSavedChats();
+  renderAll(true);
 }
 
 // --- Config and boot --------------------------------------------------------
@@ -2007,9 +2040,10 @@ refs.inviteAccept.addEventListener("click", () => onInviteClick(true));
 refs.inviteDecline.addEventListener("click", () => onInviteClick(false));
 refs.logoutOthersBtn.addEventListener("click", () => {
   refs.backupStatus.textContent = socketSend({ type: "seat_logout_others" })
-    ? "Signing out other devices…"
-    : "You are offline. Try again when the status says Online.";
+    ? t("backupSigningOut")
+    : t("offlineRetry");
 });
+refs.langBtn.addEventListener("click", onLangClick);
 refs.settingsBtn.addEventListener("click", () => {
   refs.backupStatus.textContent = "";
   renderSettingsForm();
@@ -2074,6 +2108,10 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden) resetTitleOnFocus();
 });
 
+initLang();
+applyStatic();
+timeFormatter = makeTimeFormatter();
+dateTimeFormatter = makeDateTimeFormatter();
 applyTheme(state.settings.theme);
 renderSettingsForm();
 renderFriends();

@@ -57,6 +57,8 @@
 | :---: | :---: |
 | ![অ্যাডমিন পেজ](docs/images/admin.jpg) | ![সেফটি পেজ](docs/images/safety.jpg) |
 
+রেফারেন্স ক্লায়েন্ট **ইংরেজি ও বাংলায়** চলে (হেডারে টগল, পছন্দ ব্রাউজারে থাকে), ব্রাউজার থেকে ইনস্টল করা যায় (web manifest ও আইকন), আর শুধু লোকাল ফন্ট লোড করে: দুটি Latin woff2 ফাইল আর ডিভাইসের বাংলা ফন্ট। এই সার্ভারে নিজের ক্লায়েন্ট ডিজাইন করার পুনর্ব্যবহারযোগ্য গাইড [DESIGN.md](DESIGN.md); UI-এর লেখা `web/src/i18n.ts`-এ।
+
 ---
 
 ## কেন এই সার্ভার
@@ -148,7 +150,7 @@ flowchart LR
 | Bot check | মেমোরি-মিশ্রিত proof of work, সার্ভার ও ব্রাউজার উভয়ে শেয়ার্ড; বারবার ভুল উত্তরে বাড়তি খরচ | `src/pow.ts`, `src/bot-check.ts` |
 | অপারেশন | `/admin` পেজ + API, live settings, audit log, দৈনিক metrics, event-loop lag ও memory, backup/restore, load test, soak test, server lock | `src/app.ts`, `src/admin-pages.ts`, `scripts/` |
 | স্টোরেজ | SQLite WAL schema, in-place migration, retention cleanup | `src/store.ts` |
-| অতিরিক্ত | রেফারেন্স ওয়েব ক্লায়েন্ট, `/safety` ও `/safety/privacy` পেজ, Docker | `web/`, `src/safety-pages.ts` |
+| অতিরিক্ত | রেফারেন্স ওয়েব ক্লায়েন্ট (ইংরেজি + বাংলা, PWA manifest), `/safety` ও `/safety/privacy` পেজ, Docker | `web/`, `src/safety-pages.ts` |
 
 ---
 
@@ -681,6 +683,10 @@ ws.onmessage = (event) => {
 
 বিশ্বস্ত অভ্যন্তরীণ ক্লায়েন্টের জন্য `BOT_CHECK_DIFFICULTY=0` দিয়ে challenge এড়িয়ে যেতে পারেন। বাকি সবকিছু — প্রোটোকল টেবিল, error code ও close code — উপরে আছে।
 
+### নিজের ক্লায়েন্ট ডিজাইন করুন
+
+বান্ডেল করা পেজ একটি বাস্তবায়ন। [DESIGN.md](DESIGN.md) একটি পুনর্ব্যবহারযোগ্য ডিজাইন গাইড: ব্র্যান্ড worksheet, রঙের ভূমিকা, টাইপের নিয়ম, প্রতিটি protocol state-এর স্ক্রিন, accessibility নিয়ম, লেখার নিয়ম আর রিভিউ checklist। সেফটি ও স্পষ্টতা না হারিয়ে আলাদা দেখতে এটি অনুসরণ করুন। ইংরেজি ও বাংলা লেখা `web/src/i18n.ts`-এ আছে; নতুন ভাষা যোগ করতে পারবেন।
+
 ### সার্ভার কাস্টমাইজ করুন
 
 | যা বদলাতে চান | যা সম্পাদনা করবেন |
@@ -768,7 +774,7 @@ bal-chat/
 │  ├─ loadtest.ts            জোড়া চ্যাটের load test
 │  └─ soak.ts                নির্দিষ্ট সময়ের বারবার চ্যাট
 ├─ tests/                    Vitest integration test ও helper
-├─ web/                      ঐচ্ছিক রেফারেন্স ক্লায়েন্ট (Vite, কোনো framework নেই)
+├─ web/                      ঐচ্ছিক রেফারেন্স ক্লায়েন্ট (Vite, ইংরেজি + বাংলা, ইনস্টলযোগ্য)
 ├─ docs/
 │  ├─ images/                README স্ক্রিনশট ও mascot.svg (Balu)
 │  ├─ deploying.md           Self-hosting, CGNAT টিউনিং, checklist, ফিচার সুইচ
@@ -784,7 +790,7 @@ bal-chat/
 
 ## অবস্থা ও রোডম্যাপ
 
-ফেজ ০–৫ merge হয়েছে এবং টেস্ট দ্বারা covered: ভিত্তি, মূল random চ্যাট, সেফটি টুল, আরামদায়ক ফিচার (বন্ধু, invite, backup code), অপারেশন (admin, audit, metrics, backup/restore), এবং hardening (bot check, adaptive rate limit, load test)। পরের ফেজগুলো ব্রাঞ্চে আছে: টেস্ট harness ও simulation (A), operability hardening (B), সেফটি সিদ্ধান্ত (C), hosted demo ছাড়া adoption pack (D), আর বাংলা-সহ রেফারেন্স ক্লায়েন্ট ও পুনর্ব্যবহারযোগ্য ডিজাইন গাইড (E)। দেখুন [CHANGELOG.md](CHANGELOG.md)।
+ফেজ ০–৫ merge হয়েছে এবং টেস্ট দ্বারা covered: ভিত্তি, মূল random চ্যাট, সেফটি টুল, আরামদায়ক ফিচার (বন্ধু, invite, backup code), অপারেশন (admin, audit, metrics, backup/restore), এবং hardening (bot check, adaptive rate limit, load test)। সংস্করণ 0.2.0-এ যোগ হয়েছে টেস্ট harness ও simulation, operability hardening, সেফটি সিদ্ধান্ত (consent snapshot ও কাস্টম শব্দতালিকা), hosted demo ছাড়া adoption pack, আর বাংলা-সহ রেফারেন্স ক্লায়েন্ট ও পুনর্ব্যবহারযোগ্য ডিজাইন গাইড। দেখুন [CHANGELOG.md](CHANGELOG.md)।
 
 ডিজাইন অনুযায়ী জানা সীমাবদ্ধতা: শুধু single-node (একটি প্রসেস, একটি SQLite ফাইল), শুধু টেক্সট, কোনো অ্যাকাউন্ট বা প্রোফাইল নেই। কোনো ডিপ্লয়মেন্ট এক বাক্সে না কুলালে multi-node-এর ধাপে ধাপে পথ — shared state, Postgres, message bus, leader-only job — [docs/scaling.md](docs/scaling.md)-এ লেখা আছে।
 
@@ -800,7 +806,7 @@ Issue ও pull request স্বাগত। [CONTRIBUTING.md](CONTRIBUTING.md) 
 ## কৃতজ্ঞতা
 
 - UI-র দিকনির্দেশনা প্রভাবিত হয়েছে [unslop](https://github.com/heydamir/unslop) (CC BY 4.0), [Impeccable](https://github.com/pbakaus/impeccable) (Apache-2.0) এবং [Superpowers](https://github.com/obra/superpowers) (MIT) দ্বারা। এগুলো থেকে কোনো সোর্স কোড কপি করা হয়নি।
-- ফন্টগুলো `@fontsource-variable/fraunces` ও `@fontsource-variable/instrument-sans` (SIL Open Font License) দিয়ে self-hosted।
+- ফন্টগুলো Fraunces Variable ও Instrument Sans Variable-এর লোকাল woff2 ফাইল হিসেবে self-hosted (SIL Open Font License)। বাংলা লেখা ডিভাইসের বাংলা ফন্ট ব্যবহার করে।
 
 ## লাইসেন্স
 

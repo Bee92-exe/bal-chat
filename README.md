@@ -13,7 +13,7 @@ grab it, customise it, and run your own.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Node](https://img.shields.io/badge/node-%3E%3D22-5FA04E)
 ![TypeScript](https://img.shields.io/badge/TypeScript-7-3178C6)
-![Tests](https://img.shields.io/badge/tests-107%20integration-brightgreen)
+![Tests](https://img.shields.io/badge/tests-111%20integration-brightgreen)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-orange.svg)](CONTRIBUTING.md)
 
 [Quick start](#quick-start) ·
@@ -78,7 +78,7 @@ The bundled reference client (optional — the server works with any WebSocket c
 | Real-time | **`ws` 8** (raw WebSocket) | Small JSON protocol on `/ws`; no framework lock-in for clients |
 | Database | **SQLite (WAL)** via `better-sqlite3` | One file, in-place migrations, online backup; no external services |
 | Reference client | **Plain TypeScript + Vite 8**, no framework | Optional UI you can delete or replace; self-hosted fonts |
-| Tests | **Vitest 5** — 107 integration tests | Real HTTP + WebSocket sockets against a temporary SQLite DB |
+| Tests | **Vitest 5** — 111 tests | Real HTTP + WebSocket sockets against a temporary SQLite DB |
 | Ops | **Docker / Compose**, backup · restore · load-test scripts | Single container, loopback bind by default, non-root |
 | Tooling | `tsx` for dev/scripts, GitHub Actions CI, Dependabot, CodeQL | Typecheck + tests + build on every PR |
 
@@ -623,9 +623,26 @@ erDiagram
 
 ## Deploy & scale
 
+There is no hosted demo and no deploy button. Run it yourself. The step-by-step guide is in [docs/deploying.md](docs/deploying.md): Docker and Node steps, a TLS reverse proxy, a deployer checklist, cheap hosting choices, CGNAT tuning, and ways to make the site yours.
+
 - **Single machine:** one container, one SQLite volume. Put a TLS reverse proxy in front for public use and set `TRUST_PROXY=true` only when that proxy overwrites `X-Forwarded-For`.
+- **Startup warnings:** the log warns about a short `ADMIN_TOKEN`, a public `HOST` bind, and `TRUST_PROXY=true` on a public bind. The server still starts.
 - **Locking:** the server holds `<db>.server.lock` as a SQLite exclusive lock for its lifetime; the OS releases it if the process dies, so restarts never hit a stale PID lock, and restore refuses while the server is running.
-- **Limits:** one process owns live chats, the queue, timers, and in-memory counters. Do not start two processes or replicas against one database file. See [docs/scaling.md](docs/scaling.md) for the full limit list and a step-by-step multi-node plan (shared state, Postgres, message bus, leader-only jobs).
+- **Limits:** one process owns live chats, the queue, timers, and in-memory counters. Do not start two processes or replicas against one database file. See [docs/scaling.md](docs/scaling.md) for the full limit list and a step-by-step multi-node plan.
+
+### Turn features on and off
+
+| Feature | Switch | Default |
+| --- | --- | --- |
+| Admin page and API | `ADMIN_TOKEN` | Empty (off) |
+| Moderation rules | `MODERATION_ENABLED` | `true` |
+| Auto-pause from reports | `AUTO_PAUSE_REPORTS` | `3` (`0` = off) |
+| Bot check | `BOT_CHECK_DIFFICULTY` | `2` (`0` = off) |
+| Report snapshots | `REPORT_SNAPSHOT_ENABLED` | `false` |
+| Avoid recent partners | `RECENT_PARTNER_WINDOW_MS` | `600000` (`0` = off) |
+| Extra moderation words | `MODERATION_WORDS_FILE` | Empty (off) |
+| Trust a reverse proxy | `TRUST_PROXY` | `false` |
+| Your own client | `PUBLIC_DIR` | `./web/dist` |
 
 ---
 
@@ -664,7 +681,7 @@ For a trusted internal client you can set `BOT_CHECK_DIFFICULTY=0` and skip the 
 | Matching policy or limits | `src/chat-service.ts`, `src/config.ts`, `.env.example` |
 | Storage backend | `src/store.ts` (the SQLite store is the reference implementation) |
 | Protocol messages | `src/protocol.ts` and the matching handlers in `src/chat-service.ts` |
-| Brand / UI | `web/index.html`, `web/src/main.ts`, `web/src/styles.css`, `package.json` |
+| Brand / UI | `web/index.html`, `web/src/main.ts`, `web/src/styles.css`, `web/src/i18n.ts`, `package.json`, and [DESIGN.md](DESIGN.md) |
 
 Keep the MIT notice in [LICENSE](LICENSE) for inherited code and add your own line for your changes.
 
@@ -674,7 +691,7 @@ Keep the MIT notice in [LICENSE](LICENSE) for inherited code and add your own li
 
 ```bash
 npm run typecheck   # server, tests, and web type check
-npm test            # 107 integration tests against a real HTTP + WebSocket server and temp SQLite
+npm test            # 111 tests against a real HTTP + WebSocket server and temp SQLite
 npm run build       # compiles the server and builds the reference page into web/dist
 ```
 
@@ -683,7 +700,7 @@ The tests use real sockets and a temporary database; they do not mock the chat s
 The seeded simulation uses a fixed seed set. To replay one seed, run `SIM_SEED=7 npx vitest run tests/simulation.test.ts`.
 
 <details>
-<summary>Test files (20 files, 107 tests)</summary>
+<summary>Test files (21 files, 111 tests)</summary>
 
 | File | Covers |
 | --- | --- |
@@ -707,6 +724,7 @@ The seeded simulation uses a fixed seed set. To replay one seed, run `SIM_SEED=7
 | `tests/crash-safety.test.ts` | Hard-kill server, database integrity, open chats closed on restart, saved session and retry still work |
 | `tests/operability.test.ts` | Slow-consumer close, admin event-loop lag and memory, bounded cleanup batches |
 | `tests/safety-decisions.test.ts` | Report snapshot consent and default-off, 7-day snapshot cleanup, word list file, live admin word edits |
+| `tests/startup-warnings.test.ts` | Startup warnings for short admin token, public bind, public `TRUST_PROXY`, and no secret in warning text |
 
 </details>
 
@@ -744,9 +762,10 @@ bal-chat/
 ├─ web/                      Optional reference client (Vite, no framework)
 ├─ docs/
 │  ├─ images/                README screenshots and mascot.svg (Balu)
+│  ├─ deploying.md           Self-hosting, CGNAT tuning, checklist, feature switches
 │  └─ scaling.md             Single-node limits and multi-node plan
 ├─ Dockerfile, docker-compose.yml, .env.example
-├─ CONTRIBUTING.md, CODE_OF_CONDUCT.md, SECURITY.md, LICENSE
+├─ CHANGELOG.md, DESIGN.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, SECURITY.md, LICENSE
 └─ README.md
 ```
 
@@ -756,7 +775,7 @@ bal-chat/
 
 ## Status & roadmap
 
-Phases 0–5 are merged and covered by tests: foundations, core random chat, safety tools, comfort features (friends, invites, backup codes), operations (admin, audit, metrics, backup/restore), and hardening (bot check, adaptive rate limits, load test).
+Phases 0–5 are merged and covered by tests: foundations, core random chat, safety tools, comfort features (friends, invites, backup codes), operations (admin, audit, metrics, backup/restore), and hardening (bot check, adaptive rate limits, load test). The next phases are on branches: test harness and simulation (A), operability hardening (B), safety decisions (C), adoption pack without a hosted demo (D), and the Bangla-capable reference client with a reusable design guide (E). See [CHANGELOG.md](CHANGELOG.md).
 
 Known limits, by design: single-node only (one process, one SQLite file), text only, no accounts or profiles. The step-by-step path to multi-node — shared state, Postgres, message bus, leader-only jobs — is documented in [docs/scaling.md](docs/scaling.md) for when a deployment outgrows one box.
 

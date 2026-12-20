@@ -7,7 +7,7 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 import { WebSocketServer, type WebSocket } from "ws";
 import { ADMIN_HTML, ADMIN_SCRIPT, ADMIN_STYLES } from "./admin-pages.js";
 import { ChatService, type Connection, type ConnectionState } from "./chat-service.js";
-import { loadConfig, type Config } from "./config.js";
+import { loadConfig, startupWarnings, type Config } from "./config.js";
 import { LoopLagMonitor } from "./loop-lag.js";
 import { readModerationWordFile, validateWordLists } from "./moderation.js";
 import { MAX_RAW_MESSAGE_LENGTH, PROTOCOL_VERSION, type ServerMessage } from "./protocol.js";
@@ -16,7 +16,7 @@ import { SAFETY_PAGES, SAFETY_STYLES } from "./safety-pages.js";
 import { Store } from "./store.js";
 
 export const APP_NAME = "BAL-Chat";
-export const APP_VERSION = "0.1.0";
+export const APP_VERSION = "0.2.0";
 
 export interface BuildAppOptions {
   config?: Config;
@@ -97,6 +97,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     logger: loggerOption,
     bodyLimit: 64 * 1024
   });
+
+  for (const warning of startupWarnings(config)) {
+    app.log.warn({ warning: warning.code }, warning.message);
+  }
 
   // Custom rules from the startup file, if one is set. A bad path stops startup.
   const moderationWords = config.moderationWordsFile

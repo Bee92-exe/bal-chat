@@ -13,7 +13,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Node](https://img.shields.io/badge/node-%3E%3D22-5FA04E)
 ![TypeScript](https://img.shields.io/badge/TypeScript-7-3178C6)
-![Tests](https://img.shields.io/badge/tests-107%20integration-brightgreen)
+![Tests](https://img.shields.io/badge/tests-111%20integration-brightgreen)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-orange.svg)](CONTRIBUTING.md)
 
 [দ্রুত শুরু](#quick-start) ·
@@ -630,9 +630,26 @@ erDiagram
 <a id="deploy--scale"></a>
 ## ডিপ্লয় ও Scale
 
-- **একক মেশিন:** একটি container, একটি SQLite volume। পাবলিক ব্যবহারের জন্য সামনে একটি TLS reverse proxy রাখুন, আর `TRUST_PROXY=true` শুধু তখনই দিন যখন সেই proxy `X-Forwarded-For` ওভাররাইট করে।
+কোনো hosted demo বা deploy button নেই। আপনি নিজে চালাবেন। ধাপে ধাপে নির্দেশনা [docs/deploying.md](docs/deploying.md)-এ আছে: Docker ও Node-এর ধাপ, TLS reverse proxy, deployer checklist, সস্তা হোস্টিং, CGNAT টিউনিং, আর সাইটকে নিজের মতো বানানোর উপায়।
+
+- **একক মেশিন:** একটি container, একটি SQLite volume। পাবলিক ব্যবহারের জন্য সামনে TLS reverse proxy রাখুন, আর `TRUST_PROXY=true` শুধু তখনই দিন যখন সেই proxy `X-Forwarded-For` ওভাররাইট করে।
+- **Startup warning:** লগ ছোট `ADMIN_TOKEN`, পাবলিক `HOST` bind, আর পাবলিক bind-এ `TRUST_PROXY=true` নিয়ে সতর্ক করে। সার্ভার তবু চালু হয়।
 - **Locking:** সার্ভার তার পুরো জীবনকাল `<db>.server.lock`-কে একটি SQLite exclusive lock হিসেবে ধরে রাখে; প্রসেস মরে গেলে OS সেটি ছেড়ে দেয়, ফলে রিস্টার্টে কখনও পুরোনো PID lock-এর সমস্যা হয় না, আর সার্ভার চলাকালীন restore প্রত্যাখ্যান হয়।
-- **সীমা:** একটি প্রসেস লাইভ চ্যাট, queue, timer ও in-memory counter-এর মালিক। একই ডেটাবেস ফাইলের বিপরীতে দুটি প্রসেস বা replica চালু করবেন না। পূর্ণ সীমা তালিকা ও ধাপে ধাপে multi-node পরিকল্পনার (shared state, Postgres, message bus, leader-only job) জন্য [docs/scaling.md](docs/scaling.md) দেখুন।
+- **সীমা:** একটি প্রসেস লাইভ চ্যাট, queue, timer ও in-memory counter-এর মালিক। একই ডেটাবেস ফাইলের বিপরীতে দুটি প্রসেস বা replica চালু করবেন না। পূর্ণ সীমা তালিকা ও multi-node পরিকল্পনার জন্য [docs/scaling.md](docs/scaling.md) দেখুন।
+
+### ফিচার চালু ও বন্ধ
+
+| ফিচার | সুইচ | ডিফল্ট |
+| --- | --- | --- |
+| Admin পেজ ও API | `ADMIN_TOKEN` | খালি (বন্ধ) |
+| Moderation নিয়ম | `MODERATION_ENABLED` | `true` |
+| রিপোর্ট থেকে auto-pause | `AUTO_PAUSE_REPORTS` | `3` (`0` = বন্ধ) |
+| Bot check | `BOT_CHECK_DIFFICULTY` | `2` (`0` = বন্ধ) |
+| Report snapshot | `REPORT_SNAPSHOT_ENABLED` | `false` |
+| সাম্প্রতিক পার্টনার এড়ানো | `RECENT_PARTNER_WINDOW_MS` | `600000` (`0` = বন্ধ) |
+| বাড়তি moderation শব্দ | `MODERATION_WORDS_FILE` | খালি (বন্ধ) |
+| Reverse proxy বিশ্বাস | `TRUST_PROXY` | `false` |
+| নিজের ক্লায়েন্ট | `PUBLIC_DIR` | `./web/dist` |
 
 ---
 
@@ -672,7 +689,7 @@ ws.onmessage = (event) => {
 | Matching নীতি বা সীমা | `src/chat-service.ts`, `src/config.ts`, `.env.example` |
 | স্টোরেজ ব্যাকএন্ড | `src/store.ts` (SQLite store হলো রেফারেন্স ইমপ্লিমেন্টেশন) |
 | প্রোটোকল মেসেজ | `src/protocol.ts` এবং `src/chat-service.ts`-এর মিলিয়ে থাকা handler |
-| ব্র্যান্ড / UI | `web/index.html`, `web/src/main.ts`, `web/src/styles.css`, `package.json` |
+| ব্র্যান্ড / UI | `web/index.html`, `web/src/main.ts`, `web/src/styles.css`, `web/src/i18n.ts`, `package.json`, আর [DESIGN.md](DESIGN.md) |
 
 উত্তরাধিকারসূত্রে পাওয়া কোডের জন্য [LICENSE](LICENSE)-এর MIT নোটিশ রাখুন এবং নিজের পরিবর্তনের জন্য নিজের একটি লাইন যোগ করুন।
 
@@ -683,7 +700,7 @@ ws.onmessage = (event) => {
 
 ```bash
 npm run typecheck # server, tests, and web type check
-npm test # 107 integration tests against a real HTTP + WebSocket server and temp SQLite
+npm test # 111 tests against a real HTTP + WebSocket server and temp SQLite
 npm run build # compiles the server and builds the reference page into web/dist
 ```
 
@@ -692,7 +709,7 @@ npm run build # compiles the server and builds the reference page into web/dist
 Seeded simulation একটি নির্দিষ্ট seed সেট ব্যবহার করে। একটি seed আবার চালাতে `SIM_SEED=7 npx vitest run tests/simulation.test.ts` চালান।
 
 <details>
-<summary>টেস্ট ফাইল (২০টি ফাইল, ১০৭টি টেস্ট)</summary>
+<summary>টেস্ট ফাইল (২১টি ফাইল, ১১১টি টেস্ট)</summary>
 
 | ফাইল | যা covered |
 | --- | --- |
@@ -716,6 +733,7 @@ Seeded simulation একটি নির্দিষ্ট seed সেট ব্
 | `tests/crash-safety.test.ts` | Server hard-kill, ডেটাবেস integrity, restart-এ খোলা chat বন্ধ হয়, saved session ও retry কাজ করে |
 | `tests/operability.test.ts` | Slow-consumer close, অ্যাডমিনে event-loop lag ও memory, সীমিত batch-এ cleanup |
 | `tests/safety-decisions.test.ts` | Report snapshot consent ও ডিফল্ট-বন্ধ, ৭ দিনে snapshot cleanup, শব্দতালিকা ফাইল, admin-এ লাইভ শব্দ এডিট |
+| `tests/startup-warnings.test.ts` | ছোট admin token, public bind, public `TRUST_PROXY`-এ startup warning, আর warning লেখায় কোনো secret নেই |
 
 </details>
 
@@ -753,9 +771,10 @@ bal-chat/
 ├─ web/                      ঐচ্ছিক রেফারেন্স ক্লায়েন্ট (Vite, কোনো framework নেই)
 ├─ docs/
 │  ├─ images/                README স্ক্রিনশট ও mascot.svg (Balu)
+│  ├─ deploying.md           Self-hosting, CGNAT টিউনিং, checklist, ফিচার সুইচ
 │  └─ scaling.md             Single-node সীমা ও multi-node পরিকল্পনা
 ├─ Dockerfile, docker-compose.yml, .env.example
-├─ CONTRIBUTING.md, CODE_OF_CONDUCT.md, SECURITY.md, LICENSE
+├─ CHANGELOG.md, DESIGN.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md, SECURITY.md, LICENSE
 └─ README.md
 ```
 
@@ -765,7 +784,7 @@ bal-chat/
 
 ## অবস্থা ও রোডম্যাপ
 
-ফেজ ০–৫ merge হয়েছে এবং টেস্ট দ্বারা covered: ভিত্তি, মূল random চ্যাট, সেফটি টুল, আরামদায়ক ফিচার (বন্ধু, invite, backup code), অপারেশন (admin, audit, metrics, backup/restore), এবং hardening (bot check, adaptive rate limit, load test)।
+ফেজ ০–৫ merge হয়েছে এবং টেস্ট দ্বারা covered: ভিত্তি, মূল random চ্যাট, সেফটি টুল, আরামদায়ক ফিচার (বন্ধু, invite, backup code), অপারেশন (admin, audit, metrics, backup/restore), এবং hardening (bot check, adaptive rate limit, load test)। পরের ফেজগুলো ব্রাঞ্চে আছে: টেস্ট harness ও simulation (A), operability hardening (B), সেফটি সিদ্ধান্ত (C), hosted demo ছাড়া adoption pack (D), আর বাংলা-সহ রেফারেন্স ক্লায়েন্ট ও পুনর্ব্যবহারযোগ্য ডিজাইন গাইড (E)। দেখুন [CHANGELOG.md](CHANGELOG.md)।
 
 ডিজাইন অনুযায়ী জানা সীমাবদ্ধতা: শুধু single-node (একটি প্রসেস, একটি SQLite ফাইল), শুধু টেক্সট, কোনো অ্যাকাউন্ট বা প্রোফাইল নেই। কোনো ডিপ্লয়মেন্ট এক বাক্সে না কুলালে multi-node-এর ধাপে ধাপে পথ — shared state, Postgres, message bus, leader-only job — [docs/scaling.md](docs/scaling.md)-এ লেখা আছে।
 

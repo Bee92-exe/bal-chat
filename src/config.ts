@@ -59,6 +59,41 @@ function readBool(env: NodeJS.ProcessEnv, key: string, fallback: boolean): boole
   throw new Error(`${key} must be true or false. Got "${raw}".`);
 }
 
+export interface StartupWarning {
+  code: string;
+  message: string;
+}
+
+function isLoopbackHost(host: string): boolean {
+  const value = host.trim().toLowerCase();
+  return value === "127.0.0.1" || value === "localhost" || value === "::1" || value === "[::1]";
+}
+
+/** Non-fatal checks: the server still starts, but the log names what to fix. */
+export function startupWarnings(config: Config): StartupWarning[] {
+  const warnings: StartupWarning[] = [];
+  if (config.adminToken.length > 0 && config.adminToken.length < 24) {
+    warnings.push({
+      code: "weak_admin_token",
+      message: "ADMIN_TOKEN is shorter than 24 characters. Use a long random value."
+    });
+  }
+  if (!isLoopbackHost(config.host)) {
+    warnings.push({
+      code: "public_bind",
+      message: "HOST is not loopback. Put a TLS reverse proxy in front before public traffic."
+    });
+  }
+  if (config.trustProxy && !isLoopbackHost(config.host)) {
+    warnings.push({
+      code: "trust_proxy",
+      message:
+        "TRUST_PROXY=true while HOST is public. Keep this port private to your proxy, or clients can spoof X-Forwarded-For."
+    });
+  }
+  return warnings;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const logLevel = (env.LOG_LEVEL ?? "info").trim().toLowerCase();
   if (!LOG_LEVELS.has(logLevel)) {

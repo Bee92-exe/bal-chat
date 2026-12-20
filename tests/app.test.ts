@@ -28,7 +28,7 @@ describe("HTTP app", () => {
     const body = (await response.json()) as { ok: boolean; name: string; version: string };
     expect(body.ok).toBe(true);
     expect(body.name).toBe("BAL-Chat");
-    expect(body.version).toBe("0.1.0");
+    expect(body.version).toBe("0.2.0");
   });
 
   it("serves the public chat settings", async () => {

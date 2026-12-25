@@ -290,7 +290,16 @@ function toBan(row: Record<string, unknown>): BanRecord {
 export class Store {
   readonly db: Database.Database;
 
-  constructor(dbPath: string, private readonly nowFn: () => number = () => Date.now()) {
+  /**
+   * Point persisted timestamps at the same time source the service uses for
+   * decisions about them (report windows, friend-removal undo). ChatService
+   * calls this when a clock is injected, so the two can never disagree.
+   */
+  useClock(nowFn: () => number): void {
+    this.nowFn = nowFn;
+  }
+
+  constructor(dbPath: string, private nowFn: () => number = () => Date.now()) {
     if (dbPath !== ":memory:") {
       mkdirSync(dirname(dbPath), { recursive: true });
     }

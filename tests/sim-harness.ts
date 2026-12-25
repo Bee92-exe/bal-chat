@@ -5,6 +5,11 @@
  * retry, report, block, twin tabs). Every step checks the core safety
  * invariants. The same seed always makes the same choices, so any failure can
  * be replayed by running that seed again.
+ *
+ * This in-process run drives ChatService directly for deterministic replay.
+ * The real HTTP/WebSocket lifecycle (upgrade, close event, detach, resume)
+ * is covered separately by the seeded socket simulation in
+ * tests/simulation.test.ts, which routes actors through a temporary server.
  */
 import { solveBotCheck } from "../src/bot-check.js";
 import {
@@ -280,7 +285,7 @@ export function runSimulation(seed: number, options: SimulationOptions = {}): Si
           .get(message.chatId) as
           | { a_session: string; b_session: string; a_seat: string | null; b_seat: string | null }
           | undefined;
-        if (!row) fail(`matched chat ${message.chatId} is not in the store`);
+        if (!row) fail("matched chat is not in the store");
         if (row!.a_session === row!.b_session) fail("a session matched with itself");
         if (!row!.a_seat || !row!.b_seat || row!.a_seat === row!.b_seat) {
           fail("two tabs of one seat matched");
@@ -529,7 +534,8 @@ export function runSimulation(seed: number, options: SimulationOptions = {}): Si
       return "tab";
     }
     actionName = "tick";
-      clock.advance(1_000 + Math.floor(actionRng() * 14_000));
+    clock.advance(1_000 + Math.floor(actionRng() * 14_000));
+    drain();
     return "tick";
   };
 
@@ -549,6 +555,9 @@ export function runSimulation(seed: number, options: SimulationOptions = {}): Si
       .count;
     return { seed, ok: true, error: null, log, chats, messages };
   } catch (error) {
+    // Record the step that threw. The probe path already logged its step
+    // before running, so only append when the log is short by one entry.
+    if (stepNo > 0 && log.length < stepNo) log.push(`${stepNo}:${actionName}`);
     const message = error instanceof Error ? error.message : String(error);
     return {
       seed,

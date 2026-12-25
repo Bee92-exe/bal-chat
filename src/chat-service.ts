@@ -194,6 +194,10 @@ export class ChatService {
   ) {
     this.clock = options.clock ?? REAL_CLOCK;
     this.random = options.random ?? REAL_RANDOM;
+    // One time source for persisted timestamps and the decisions that read
+    // them back. Without this, an injected service clock could disagree
+    // with the store about when a safety event happened.
+    if (options.clock) store.useClock(() => this.clock.now());
   }
 
   attach(conn: Connection): ConnectionState {

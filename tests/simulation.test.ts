@@ -53,7 +53,7 @@ describe("seeded socket simulation", () => {
       moderationEnabled: false,
       botCheckDifficulty: 1,
       recentPartnerWindowMs: 0,
-      reconnectGraceMs: 300
+      reconnectGraceMs: 5_000
     });
     const bag: TestClient[] = [];
     try {
@@ -111,10 +111,9 @@ describe("seeded socket simulation", () => {
       expect(resumedMessage.chatId).toBe(dropped.chatId);
       await resumePair[1]!.client.next("partner_back");
 
-      // Drop and stay gone: grace expiry ends the chat for the partner.
-      await dropPair[0]!.client.terminate();
-      await dropPair[1]!.client.next("partner_away");
-      await dropPair[1]!.client.next("partner_left", undefined, 3_000);
+      // The third pair stays matched; grace expiry has its own short-grace
+      // test below so this resume scenario is not racing a 300 ms deadline.
+      expect(dropPair[0]!.chatId).toBe(dropPair[1]!.chatId);
 
       const counts = server.store.db
         .prepare(
@@ -123,7 +122,30 @@ describe("seeded socket simulation", () => {
                   (SELECT COUNT(*) FROM messages) AS messages`
         )
         .get() as { chats: number; openChats: number; messages: number };
-      expect(counts).toEqual({ chats: 3, openChats: 1, messages: 6 });
+      expect(counts).toEqual({ chats: 3, openChats: 2, messages: 6 });
+    } finally {
+      for (const client of bag) await client.close().catch(() => undefined);
+      await server.close();
+    }
+  });
+  it("ends the chat when a dropped partner stays gone past grace", async () => {
+    const server = await startTestServer({
+      moderationEnabled: false,
+      botCheckDifficulty: 1,
+      recentPartnerWindowMs: 0,
+      reconnectGraceMs: 300
+    });
+    const bag: TestClient[] = [];
+    try {
+      const a = await connectClient(server, bag);
+      const b = await connectClient(server, bag);
+      a.client.send({ type: "find" });
+      b.client.send({ type: "find" });
+      await a.client.next("matched");
+      await b.client.next("matched");
+      await a.client.terminate();
+      await b.client.next("partner_away");
+      await b.client.next("partner_left", undefined, 3_000);
     } finally {
       for (const client of bag) await client.close().catch(() => undefined);
       await server.close();

@@ -542,9 +542,9 @@ describe("operability", () => {
     for (const [index, seat] of [seatA, seatB].entries()) {
       server.store.db
         .prepare(
-          "INSERT INTO strikes (id, session_id, seat_id, tier, category, created_at) VALUES (?, NULL, ?, 1, 'test', ?)"
+          "INSERT INTO strikes (id, session_id, seat_id, tier, category, created_at) VALUES (?, ?, ?, 1, 'test', ?)"
         )
-        .run(`rebind-strike-${index}`, seat.id, now - 9_000);
+        .run(`rebind-strike-${index}`, session.id, seat.id, now - 9_000);
     }
     server.store.setSessionSeat(session.id, seatA.id);
     const cutoff = now - 500;

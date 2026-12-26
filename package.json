@@ -21,7 +21,8 @@
     "test:watch": "vitest",
     "backup": "tsx scripts/backup.ts",
     "restore": "tsx scripts/restore.ts",
-    "loadtest": "tsx scripts/loadtest.ts"
+    "loadtest": "tsx scripts/loadtest.ts",
+    "soak": "tsx scripts/soak.ts"
   },
   "dependencies": {
     "@fastify/static": "^11.0.0",

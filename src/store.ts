@@ -251,10 +251,14 @@ CREATE INDEX IF NOT EXISTS idx_friend_requests_to ON friend_requests(to_seat);
 CREATE INDEX IF NOT EXISTS idx_friendships_b ON friendships(b_seat);
 CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at);
 CREATE INDEX IF NOT EXISTS idx_reports_reported ON reports(reported_session, created_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_last_seen ON sessions(last_seen_at);
+CREATE INDEX IF NOT EXISTS idx_seats_last_seen ON seats(last_seen_at);
 `;
 
 const REPORT_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
 const BAN_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
+/** Rows deleted per table in one cleanup step. Keeps each transaction short. */
+export const CLEANUP_BATCH_SIZE = 500;
 
 function hashToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
@@ -287,8 +291,26 @@ function toBan(row: Record<string, unknown>): BanRecord {
   };
 }
 
+interface CleanupPass {
+  cutoff: number;
+  sessionCursor: { lastSeenAt: number; rowid: number } | null;
+  sessionComplete: boolean;
+  seatCursor: { lastSeenAt: number; rowid: number } | null;
+  seatComplete: boolean;
+  changed: boolean;
+}
+
 export class Store {
   readonly db: Database.Database;
+  // State for one cleanupStep pass. Keyset cursors resume after the last
+  // candidate examined, so retained (protected) sessions and seats are
+  // visited once per pass instead of being rescanned for every batch.
+  // Each scan keeps its own completed flag until both finish: resetting a
+  // finished scan would restart it while the other still runs. `changed`
+  // records any deletion during the pass; deletions can release references
+  // to candidates already examined, so a pass that changed anything is
+  // followed by one more pass before cleanup reports done.
+  private cleanupPass: CleanupPass | null = null;
 
   /**
    * Point persisted timestamps at the same time source the service uses for
@@ -347,6 +369,11 @@ export class Store {
         );
       }
       // Seat-leading indexes cover isBanned, countStrikesSince, and countBansSince.
+      // Seat cleanup checks EXISTS (SELECT 1 FROM sessions WHERE seat_id = ?)
+      // per candidate; index it so retained seats do not rescan sessions.
+      // Created here, after the seat_id column migration above, so old
+      // databases without the column still open.
+      this.db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_seat ON sessions(seat_id)");
       this.db.exec("CREATE INDEX IF NOT EXISTS idx_bans_seat ON bans(seat_id, expires_at)");
       this.db.exec("CREATE INDEX IF NOT EXISTS idx_bans_seat_created ON bans(seat_id, created_at)");
       this.db.exec("CREATE INDEX IF NOT EXISTS idx_strikes_seat ON strikes(seat_id, created_at)");
@@ -536,6 +563,17 @@ export class Store {
          ON CONFLICT(seat_id) DO UPDATE SET code_hash = excluded.code_hash, created_at = excluded.created_at`
       )
       .run(seatId, codeHash, now);
+  }
+
+  getBackupCodeHash(seatId: string): string | undefined {
+    const row = this.db
+      .prepare("SELECT code_hash FROM backup_codes WHERE seat_id = ?")
+      .get(seatId) as { code_hash: string } | undefined;
+    return row?.code_hash;
+  }
+
+  deleteBackupCode(seatId: string): void {
+    this.db.prepare("DELETE FROM backup_codes WHERE seat_id = ?").run(seatId);
   }
 
   findSeatByBackupCodeHash(codeHash: string): SeatRecord | undefined {
@@ -1241,47 +1279,234 @@ export class Store {
   }
 
   /**
-   * Delete ended chats older than the cutoff, then stale sessions and their safety rows.
-   * Reports and pause history use their own retention windows (30 days), and sessions
-   * with a live connection are never deleted. Returns chats removed.
+   * Delete one bounded batch per table. Call it again until done is true.
+   * Each step is short so the caller can yield to live sockets between steps.
    */
-  cleanup(cutoff: number, liveSessionIds: readonly string[] = []): number {
+  cleanupStep(
+    cutoff: number,
+    liveSessionIds: readonly string[] = [],
+    batchSize = CLEANUP_BATCH_SIZE
+  ): { removed: number; done: boolean } {
     const now = this.nowFn();
+    const limit = Math.max(1, Math.floor(batchSize));
+    // Work on a local copy of the pass state and only commit it to
+    // this.cleanupPass after the transaction succeeds. If a statement
+    // throws, SQLite rolls the deletes back; advancing the in-memory
+    // cursors anyway would make a retry with the same cutoff skip the
+    // rolled-back candidates.
+    let nextPass: CleanupPass | null = null;
     const run = this.db.transaction(() => {
-      const removed = this.db.prepare("DELETE FROM chats WHERE ended_at IS NOT NULL AND ended_at < ?").run(cutoff);
-      // Pause history backs the 30-day escalation window, so keep expired pauses for that long.
-      this.db.prepare("DELETE FROM bans WHERE expires_at < ?").run(now - BAN_KEEP_MS);
-      this.db.prepare("DELETE FROM reports WHERE created_at < ?").run(now - REPORT_KEEP_MS);
-
-      const live = [...new Set(liveSessionIds)];
-      const liveClause = live.length > 0 ? `AND id NOT IN (${live.map(() => "?").join(", ")})` : "";
-      this.db
+      // Delete a bounded batch of messages first: messages.chat_id is
+      // ON DELETE CASCADE, so deleting chats directly would remove every
+      // message of each chat in one step, however many there are. A chat
+      // is only deleted once no messages remain, so the cascade can
+      // never fire here.
+      const messages = this.db
         .prepare(
-          `DELETE FROM sessions
-           WHERE last_seen_at < ?
-             AND id NOT IN (SELECT a_session FROM chats UNION SELECT b_session FROM chats)
-             AND id NOT IN (SELECT session_id FROM bans)
-             AND id NOT IN (SELECT session_id FROM strikes)
-             ${liveClause}`
+          `DELETE FROM messages WHERE id IN (
+             SELECT messages.id FROM messages JOIN chats ON chats.id = messages.chat_id
+             WHERE chats.ended_at IS NOT NULL AND chats.ended_at < ?
+             LIMIT ?)`
         )
-        .run(cutoff, ...live);
+        .run(cutoff, limit);
+      const chats = this.db
+        .prepare(
+          `DELETE FROM chats WHERE id IN (
+             SELECT id FROM chats
+             WHERE ended_at IS NOT NULL AND ended_at < ?
+               AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.chat_id = chats.id)
+             LIMIT ?)`
+        )
+        .run(cutoff, limit);
+      // Pause history backs the 30-day escalation window, so keep expired pauses for that long.
+      const bans = this.db
+        .prepare("DELETE FROM bans WHERE id IN (SELECT id FROM bans WHERE expires_at < ? LIMIT ?)")
+        .run(now - BAN_KEEP_MS, limit);
+      const reports = this.db
+        .prepare("DELETE FROM reports WHERE id IN (SELECT id FROM reports WHERE created_at < ? LIMIT ?)")
+        .run(now - REPORT_KEEP_MS, limit);
+
+      const live = new Set(liveSessionIds);
+
+      // Examine at most `limit` session candidates per step, resuming from
+      // the cursor. Reference predicates and the live-session exclusion are
+      // rechecked for every candidate at deletion time.
+      const pass: CleanupPass =
+        this.cleanupPass && this.cleanupPass.cutoff === cutoff
+          ? {
+              ...this.cleanupPass,
+              sessionCursor: this.cleanupPass.sessionCursor
+                ? { ...this.cleanupPass.sessionCursor }
+                : null,
+              seatCursor: this.cleanupPass.seatCursor ? { ...this.cleanupPass.seatCursor } : null
+            }
+          : {
+              cutoff,
+              sessionCursor: null,
+              sessionComplete: false,
+              seatCursor: null,
+              seatComplete: false,
+              changed: false
+            };
+      nextPass = pass;
+      const sessionAfter = pass.sessionCursor;
+      const sessionRows = pass.sessionComplete
+        ? []
+        : (this.db
+            .prepare(
+              `SELECT rowid AS rowid, id, last_seen_at FROM sessions
+               WHERE last_seen_at < ?
+                 AND (last_seen_at > ? OR (last_seen_at = ? AND rowid > ?))
+               ORDER BY last_seen_at, rowid
+               LIMIT ?`
+            )
+            .all(
+              cutoff,
+              sessionAfter?.lastSeenAt ?? -1,
+              sessionAfter?.lastSeenAt ?? -1,
+              sessionAfter?.rowid ?? 0,
+              limit
+            ) as Array<{ rowid: number; id: string; last_seen_at: number }>);
+      if (!pass.sessionComplete && sessionRows.length < limit) {
+        pass.sessionComplete = true;
+        pass.sessionCursor = null;
+      } else if (sessionRows.length > 0) {
+        const lastSessionRow = sessionRows[sessionRows.length - 1]!;
+        pass.sessionCursor = {
+          lastSeenAt: lastSessionRow.last_seen_at,
+          rowid: lastSessionRow.rowid
+        };
+      }
+      const sessionReferenced = this.db.prepare(
+        `SELECT 1 AS hit WHERE
+           EXISTS (SELECT 1 FROM chats WHERE a_session = ? OR b_session = ?)
+           OR EXISTS (SELECT 1 FROM bans WHERE session_id = ?)
+           OR EXISTS (SELECT 1 FROM strikes WHERE session_id = ?)`
+      );
+      const deleteSession = this.db.prepare("DELETE FROM sessions WHERE id = ?");
+      let sessionsRemoved = 0;
+      for (const row of sessionRows) {
+        if (live.has(row.id)) continue;
+        if (sessionReferenced.get(row.id, row.id, row.id, row.id)) continue;
+        sessionsRemoved += deleteSession.run(row.id).changes;
+      }
 
       // Seats keep friends, backup codes, tokens, and recent safety rows. Drop only long-idle seats.
-      this.db
-        .prepare(
-          `DELETE FROM seats
-           WHERE last_seen_at < ?
-             AND id NOT IN (SELECT seat_id FROM sessions WHERE seat_id IS NOT NULL)
-             AND id NOT IN (SELECT seat_id FROM bans WHERE seat_id IS NOT NULL)
-             AND id NOT IN (SELECT seat_id FROM strikes WHERE seat_id IS NOT NULL)
-             AND id NOT IN (SELECT a_seat FROM chats WHERE a_seat IS NOT NULL
-                            UNION SELECT b_seat FROM chats WHERE b_seat IS NOT NULL)`
-        )
-        .run(cutoff);
-      return removed.changes;
-    });
+      const seatAfter = pass.seatCursor;
+      const seatRows = pass.seatComplete
+        ? []
+        : (this.db
+            .prepare(
+              `SELECT rowid AS rowid, id, last_seen_at FROM seats
+               WHERE last_seen_at < ?
+                 AND (last_seen_at > ? OR (last_seen_at = ? AND rowid > ?))
+               ORDER BY last_seen_at, rowid
+               LIMIT ?`
+            )
+            .all(
+              cutoff,
+              seatAfter?.lastSeenAt ?? -1,
+              seatAfter?.lastSeenAt ?? -1,
+              seatAfter?.rowid ?? 0,
+              limit
+            ) as Array<{ rowid: number; id: string; last_seen_at: number }>);
+      if (!pass.seatComplete && seatRows.length < limit) {
+        pass.seatComplete = true;
+        pass.seatCursor = null;
+      } else if (seatRows.length > 0) {
+        const lastSeatRow = seatRows[seatRows.length - 1]!;
+        pass.seatCursor = { lastSeenAt: lastSeatRow.last_seen_at, rowid: lastSeatRow.rowid };
+      }
+      const seatReferenced = this.db.prepare(
+        `SELECT 1 AS hit WHERE
+           EXISTS (SELECT 1 FROM sessions WHERE seat_id = ?)
+           OR EXISTS (SELECT 1 FROM bans WHERE seat_id = ?)
+           OR EXISTS (SELECT 1 FROM strikes WHERE seat_id = ?)
+           OR EXISTS (SELECT 1 FROM chats WHERE a_seat = ? OR b_seat = ?)`
+      );
+      const deleteSeat = this.db.prepare("DELETE FROM seats WHERE id = ?");
+      let seatsRemoved = 0;
+      for (const row of seatRows) {
+        if (seatReferenced.get(row.id, row.id, row.id, row.id, row.id)) continue;
+        seatsRemoved += deleteSeat.run(row.id).changes;
+      }
 
-    return run();
+      const changes =
+        messages.changes +
+        chats.changes +
+        bans.changes +
+        reports.changes +
+        sessionsRemoved +
+        seatsRemoved;
+      if (changes > 0) pass.changed = true;
+      // Done only after a whole pass that deleted nothing: both scans
+      // complete, no batch table still draining, and no earlier step in
+      // this pass deleted a row that may have released a reference to a
+      // candidate examined before that deletion. If the pass changed
+      // anything, restart both scans together for one verification pass.
+      let done = false;
+      if (changes === 0 && pass.sessionComplete && pass.seatComplete) {
+        // A live operation between steps can also release a reference
+        // after the cursor passed a candidate (for example a session
+        // rebound to another seat), which a deletion-free pass would
+        // otherwise miss. Probe once, inside this transaction, for any
+        // candidate that is eligible right now; if one exists, restart
+        // both scans instead of reporting done.
+        const eligibleSessions = this.db
+          .prepare(
+            `SELECT id FROM sessions
+             WHERE last_seen_at < ?
+               AND NOT EXISTS (SELECT 1 FROM chats WHERE a_session = sessions.id OR b_session = sessions.id)
+               AND NOT EXISTS (SELECT 1 FROM bans WHERE session_id = sessions.id)
+               AND NOT EXISTS (SELECT 1 FROM strikes WHERE session_id = sessions.id)
+             LIMIT ?`
+          )
+          .all(cutoff, limit + live.size) as Array<{ id: string }>;
+        const eligibleSeat = this.db
+          .prepare(
+            `SELECT 1 AS hit FROM seats
+             WHERE last_seen_at < ?
+               AND NOT EXISTS (SELECT 1 FROM sessions WHERE seat_id = seats.id)
+               AND NOT EXISTS (SELECT 1 FROM bans WHERE seat_id = seats.id)
+               AND NOT EXISTS (SELECT 1 FROM strikes WHERE seat_id = seats.id)
+               AND NOT EXISTS (SELECT 1 FROM chats WHERE a_seat = seats.id OR b_seat = seats.id)
+             LIMIT 1`
+          )
+          .get(cutoff);
+        const releasedBetweenSteps =
+          eligibleSeat !== undefined ||
+          eligibleSessions.some((row) => !live.has(row.id));
+        if (pass.changed || releasedBetweenSteps) {
+          pass.sessionCursor = null;
+          pass.sessionComplete = false;
+          pass.seatCursor = null;
+          pass.seatComplete = false;
+          pass.changed = false;
+        } else {
+          done = true;
+        }
+      }
+      return { removed: chats.changes, done };
+    });
+    const result = run();
+    // Commit the pass state only now that the transaction has succeeded;
+    // a thrown step leaves the previous state untouched for the retry.
+    this.cleanupPass = result.done ? null : nextPass;
+    return result;
+  }
+
+  /**
+   * Delete expired data in bounded batches until nothing is left. Reports and
+   * pause history use their own retention windows (30 days), and sessions with
+   * a live connection are never deleted. Returns chats removed.
+   */
+  cleanup(cutoff: number, liveSessionIds: readonly string[] = []): number {
+    let removed = 0;
+    for (;;) {
+      const step = this.cleanupStep(cutoff, liveSessionIds);
+      removed += step.removed;
+      if (step.done) return removed;
+    }
   }
 
   close(): void {

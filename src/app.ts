@@ -2,12 +2,14 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { resolve } from "node:path";
+import type { Writable } from "node:stream";
 import fastifyStatic from "@fastify/static";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { WebSocketServer, type WebSocket } from "ws";
 import { ADMIN_HTML, ADMIN_SCRIPT, ADMIN_STYLES } from "./admin-pages.js";
 import { ChatService, type Connection, type ConnectionState } from "./chat-service.js";
 import { loadConfig, type Config } from "./config.js";
+import { LoopLagMonitor } from "./loop-lag.js";
 import { MAX_RAW_MESSAGE_LENGTH, PROTOCOL_VERSION, type ServerMessage } from "./protocol.js";
 import { AdaptiveLimiter, TokenBucket } from "./rate-limit.js";
 import { SAFETY_PAGES, SAFETY_STYLES } from "./safety-pages.js";
@@ -18,7 +20,7 @@ export const APP_VERSION = "0.1.0";
 
 export interface BuildAppOptions {
   config?: Config;
-  logger?: boolean | { level: string };
+  logger?: boolean | { level: string; stream?: Writable };
 }
 
 export interface BuiltApp {
@@ -27,6 +29,9 @@ export interface BuiltApp {
   service: ChatService;
   config: Config;
 }
+
+// Bytes queued for one socket before the server treats it as a slow consumer.
+const MAX_SOCKET_BACKLOG_BYTES = 1024 * 1024;
 
 const CSP = [
   "default-src 'self'",
@@ -40,8 +45,45 @@ const CSP = [
   "frame-ancestors 'none'"
 ].join("; ");
 
+function memoryMb(): { rssMb: number; heapUsedMb: number } {
+  const usage = process.memoryUsage();
+  return {
+    rssMb: Math.round(usage.rss / 1048576),
+    heapUsedMb: Math.round(usage.heapUsed / 1048576)
+  };
+}
+
+// Close a socket that reads too slowly. A large send buffer would hold memory and data that the peer no longer wants.
+// Exported so tests can check the guard with a fake socket.
+export function sendSocket(ws: WebSocket, payload: ServerMessage): boolean {
+  if (ws.readyState !== ws.OPEN) return false;
+  // Credential-bearing replies are small and one-time: the server has
+  // already committed the new seat/backup code, and the browser can only
+  // adopt it from this frame. Queue it ahead of any slow-consumer close
+  // instead of discarding it because earlier traffic filled the buffer.
+  const credential =
+    payload.type === "seat_restored" ||
+    payload.type === "backup_code" ||
+    payload.type === "ready";
+  if (!credential && ws.bufferedAmount > MAX_SOCKET_BACKLOG_BYTES) {
+    try {
+      ws.close(4008, "slow_consumer");
+    } catch {
+      // The socket may already be closed.
+    }
+    return false;
+  }
+  try {
+    ws.send(JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp> {
   const config = options.config ?? loadConfig();
+  const loopLag = new LoopLagMonitor();
   // Hide credentials if a request serializer ever logs headers. Bodies and tokens are not logged today.
   const loggerOption =
     options.logger === false
@@ -99,6 +141,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   };
 
   app.addHook("onReady", async () => {
+    loopLag.start();
     // Bound slow HTTP requests. Upgraded sockets have their own heartbeat.
     app.server.requestTimeout = 20_000;
     app.server.headersTimeout = 15_000;
@@ -226,6 +269,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       ...service.getLiveStats(),
       pausedSeats: store.countActiveBans(),
       queuePaused: service.isQueuePaused(),
+      eventLoopLag: loopLag.snapshot(),
+      memory: memoryMb(),
       settings: {
         moderationEnabled: readStoredBool(stored.moderation_enabled, config.moderationEnabled),
         strikeLimit: readStoredInt(stored.strike_limit, 1, 20, config.strikeLimit),
@@ -349,22 +394,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   const alive = new WeakMap<WebSocket, boolean>();
   const ipConnections = new Map<string, number>();
   const ipAttemptBuckets = new Map<string, TokenBucket>();
+  // Overflow buckets for when the per-IP map is full of live entries: new
+  // addresses share a bucket instead of evicting an active one's limit.
+  const ipAttemptOverflow = new Map<number, { ip: string; bucket: TokenBucket }>();
+  let lastIpAttemptSweep = 0;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
 
   const releaseIp = (ip: string): void => {
     const count = (ipConnections.get(ip) ?? 1) - 1;
     if (count <= 0) ipConnections.delete(ip);
     else ipConnections.set(ip, count);
-  };
-
-  const sendSocket = (ws: WebSocket, payload: ServerMessage): boolean => {
-    if (ws.readyState !== ws.OPEN) return false;
-    try {
-      ws.send(JSON.stringify(payload));
-      return true;
-    } catch {
-      return false;
-    }
   };
 
   const upgradeHandler = (request: IncomingMessage, socket: import("node:stream").Duplex, head: Buffer) => {
@@ -385,23 +424,45 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
 
     // Per-IP upgrade flood control: a small token bucket per address.
     const now = Date.now();
-    let attempts = ipAttemptBuckets.get(ip);
+    let hash = 0;
+    for (let i = 0; i < ip.length; i += 1) hash = (hash * 31 + ip.charCodeAt(i)) >>> 0;
+    const bucketKey = hash % 1024;
+    // Sweep idle buckets at most once a minute, independently of whether
+    // this request creates a bucket: when every later address finds an
+    // existing (shared) bucket, a creation-only sweep would never run and
+    // stale primary entries would block new addresses indefinitely. The
+    // once-a-minute bound keeps overflow retries from rescanning all
+    // 5,000 primary entries on every request.
+    if (
+      now - lastIpAttemptSweep >= 60_000 &&
+      (ipAttemptBuckets.size >= 5000 || ipAttemptOverflow.size > 0)
+    ) {
+      lastIpAttemptSweep = now;
+      for (const [key, bucket] of ipAttemptBuckets) {
+        if (bucket.idleFor(now) > 10 * 60 * 1000) ipAttemptBuckets.delete(key);
+      }
+      for (const [key, entry] of ipAttemptOverflow) {
+        if (entry.bucket.idleFor(now) > 10 * 60 * 1000) ipAttemptOverflow.delete(key);
+      }
+    }
+    // An existing overflow bucket is reused regardless of primary-map
+    // size, even by a colliding address that is not its recorded owner:
+    // that address may already have spent tokens from the shared bucket
+    // while the primary map was full, and handing it a fresh primary
+    // bucket once capacity frees would discard that spent quota before
+    // refill. The idle sweep above is what eventually expires the entry.
+    const overflow = ipAttemptOverflow.get(bucketKey);
+    let attempts = ipAttemptBuckets.get(ip) ?? overflow?.bucket;
     if (!attempts) {
       attempts = new TokenBucket(
         config.perIpRateMax,
         config.perIpRateMax / config.perIpRateWindowMs,
         now
       );
-      ipAttemptBuckets.set(ip, attempts);
-      if (ipAttemptBuckets.size > 5000) {
-        for (const [key, bucket] of ipAttemptBuckets) {
-          if (bucket.idleFor(now) > 10 * 60 * 1000) ipAttemptBuckets.delete(key);
-        }
-        // Hard cap: drop the oldest keys if many addresses stay active.
-        for (const key of ipAttemptBuckets.keys()) {
-          if (ipAttemptBuckets.size <= 5000) break;
-          ipAttemptBuckets.delete(key);
-        }
+      if (ipAttemptBuckets.size >= 5000) {
+        ipAttemptOverflow.set(bucketKey, { ip, bucket: attempts });
+      } else {
+        ipAttemptBuckets.set(ip, attempts);
       }
     }
     if (!attempts.take(now)) {
@@ -510,6 +571,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   // WebSockets are not tracked by the HTTP server, so they must be ended here
   // or app.close() would wait on them forever.
   app.addHook("preClose", async () => {
+    loopLag.stop();
     if (heartbeat) {
       clearInterval(heartbeat);
       heartbeat = undefined;

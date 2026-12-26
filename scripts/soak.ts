@@ -1,0 +1,296 @@
+/**
+ * Soak test against a running BAL-Chat server.
+ * Usage: npm run soak -- [ws-url]
+ * Environment: DURATION_MS (default 60000), PAIRS (default 5), MESSAGES (default 5),
+ * PAUSE_MS (default 200), SAMPLE_MS (default 5000), TIMEOUT_MS (default 30000),
+ * ADMIN_TOKEN + ADMIN_OVERVIEW=1 (optional, both required)
+ *
+ * Each pair repeats a full chat: find, match, send messages, leave, then wait
+ * PAUSE_MS. The pause keeps the client under the server's frame-flood limit.
+ * The script reports client event-loop lag. With ADMIN_TOKEN and the
+ * separate ADMIN_OVERVIEW=1 opt-in it also samples server memory from
+ * /api/admin/overview, so a flat memory line is visible. An inherited
+ * ADMIN_TOKEN alone is never sent: the WebSocket target must not select
+ * the recipient of an administrator token by itself.
+ * Raise limits on the test server (RATE_LIMIT_MAX, BOT_CHECK_DIFFICULTY=0).
+ * Run this only against a dedicated test server: pairing uses the public
+ * match queue, which this script cannot reserve. It checks that both test
+ * clients landed in the same chat before sending, and leaves at once if not.
+ */
+import WebSocket from "ws";
+import { solveBotCheck } from "../src/bot-check.js";
+import { LoopLagMonitor } from "../src/loop-lag.js";
+
+const url = process.argv[2] ?? "ws://127.0.0.1:3000/ws";
+const durationMs = Number(process.env.DURATION_MS ?? 60_000);
+const pairs = Number(process.env.PAIRS ?? 5);
+const messages = Number(process.env.MESSAGES ?? 5);
+const pauseMs = Number(process.env.PAUSE_MS ?? 200);
+const sampleMs = Number(process.env.SAMPLE_MS ?? 5000);
+const timeoutMs = Number(process.env.TIMEOUT_MS ?? 30_000);
+const adminToken = process.env.ADMIN_TOKEN?.trim();
+const adminOverviewOptIn = ["1", "true", "yes", "on"].includes(
+  (process.env.ADMIN_OVERVIEW ?? "").trim().toLowerCase()
+);
+const runId = process.pid.toString(36);
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+class Client {
+  private queue: Array<Record<string, unknown>> = [];
+  private waiters: Array<{
+    types: string[];
+    resolve: (message: Record<string, unknown>) => void;
+    reject: (error: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
+
+  constructor(readonly ws: WebSocket) {
+    ws.on("message", (data) => {
+      let message: Record<string, unknown>;
+      try {
+        message = JSON.parse(data.toString()) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      const index = this.waiters.findIndex((waiter) => waiter.types.includes(message.type as string));
+      if (index < 0) {
+        this.queue.push(message);
+        return;
+      }
+      const [waiter] = this.waiters.splice(index, 1);
+      clearTimeout(waiter!.timer);
+      waiter!.resolve(message);
+    });
+    ws.on("error", () => {
+      // A close event rejects any pending waiter.
+    });
+    ws.on("close", (code, reason) => {
+      for (const waiter of this.waiters.splice(0)) {
+        clearTimeout(waiter.timer);
+        waiter.reject(
+          new Error(`Socket closed (${code} ${reason.toString()}) while waiting for ${waiter.types.join(" or ")}`)
+        );
+      }
+    });
+  }
+
+  send(message: unknown): void {
+    this.ws.send(JSON.stringify(message));
+  }
+
+  next(types: string[]): Promise<Record<string, unknown>> {
+    const index = this.queue.findIndex((message) => types.includes(message.type as string));
+    if (index >= 0) return Promise.resolve(this.queue.splice(index, 1)[0]!);
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        types,
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          this.waiters.splice(this.waiters.indexOf(waiter), 1);
+          const queued = this.queue.map((message) => String(message.type)).join(", ");
+          reject(new Error(`Timeout waiting for ${types.join(" or ")} (queued: ${queued || "none"})`));
+        }, timeoutMs)
+      };
+      this.waiters.push(waiter);
+    });
+  }
+}
+
+async function start(): Promise<Client> {
+  const ws = new WebSocket(url, { handshakeTimeout: timeoutMs });
+  await new Promise<void>((resolve, reject) => {
+    ws.once("open", () => resolve());
+    ws.once("error", reject);
+  });
+  const client = new Client(ws);
+  client.send({ type: "hello" });
+  const first = await client.next(["ready", "challenge"]);
+  if (first.type === "challenge") {
+    const pow = solveBotCheck(first.challenge as string, first.difficulty as number);
+    client.send({ type: "hello", pow });
+    await client.next(["ready"]);
+  }
+  return client;
+}
+
+async function adminOverview(): Promise<Record<string, unknown>> {
+  const target = new URL(url);
+  target.protocol = target.protocol === "wss:" ? "https:" : "http:";
+  target.pathname = "/api/admin/overview";
+  target.search = "";
+  target.hash = "";
+  const host = target.hostname.toLowerCase();
+  const loopback = host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+  if (target.protocol !== "https:" && !loopback) {
+    throw new Error("ADMIN_TOKEN is only sent over https:// to remote hosts. Use an https:// URL or loopback.");
+  }
+  const response = await fetch(target, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  if (!response.ok) throw new Error(`Admin overview failed with status ${response.status}`);
+  return (await response.json()) as Record<string, unknown>;
+}
+
+let matchLock: Promise<void> = Promise.resolve();
+
+/** Only one pair searches at a time, so test clients never cross-match. */
+async function withMatchLock<T>(work: () => Promise<T>): Promise<T> {
+  const previous = matchLock;
+  let release!: () => void;
+  matchLock = new Promise((resolve) => {
+    release = resolve;
+  });
+  await previous;
+  try {
+    return await work();
+  } finally {
+    release();
+  }
+}
+
+async function runPair(pairIndex: number, deadline: number, stats: { chats: number; messages: number }) {
+  const a = await start();
+  const b = await start();
+  let round = 0;
+  try {
+    while (Date.now() < deadline) {
+      round += 1;
+      await withMatchLock(async () => {
+        a.send({ type: "find" });
+        await a.next(["searching"]);
+        b.send({ type: "find" });
+        await b.next(["searching"]);
+        const [matchedA, matchedB] = await Promise.all([a.next(["matched"]), b.next(["matched"])]);
+        if (matchedA.chatId !== matchedB.chatId) {
+          // The public queue paired a test client with someone else. Leave
+          // both chats before any synthetic message can be sent.
+          a.send({ type: "leave" });
+          b.send({ type: "leave" });
+          throw new Error(
+            "Soak clients matched into different chats. The queue is shared with other users; run soak against a dedicated test server."
+          );
+        }
+      });
+      for (let m = 0; m < messages && Date.now() < deadline; m += 1) {
+        a.send({ type: "send", clientMsgId: `soak-${runId}-${pairIndex}-${round}-${m}`, text: `soak ${round}-${m}` });
+        const ack = await a.next(["ack", "error"]);
+        if (ack.type === "ack") {
+          await b.next(["message"]);
+          stats.messages += 1;
+        }
+      }
+      a.send({ type: "leave" });
+      await a.next(["left"]);
+      await b.next(["partner_left"]);
+      stats.chats += 1;
+      await sleep(Math.max(0, Math.min(pauseMs, deadline - Date.now())));
+    }
+  } finally {
+    for (const client of [a, b]) {
+      try {
+        client.ws.close();
+      } catch {
+        // Already closed.
+      }
+    }
+  }
+}
+
+async function main(): Promise<void> {
+  if (!Number.isFinite(durationMs) || durationMs <= 0) {
+    throw new Error("DURATION_MS must be a positive number of milliseconds.");
+  }
+  if (!Number.isInteger(pairs) || pairs < 1) throw new Error("PAIRS must be a whole number of 1 or more.");
+  if (!Number.isInteger(messages) || messages < 1) {
+    throw new Error("MESSAGES must be a whole number of 1 or more.");
+  }
+  if (!Number.isFinite(pauseMs) || pauseMs < 0) {
+    throw new Error("PAUSE_MS must be 0 or more.");
+  }
+  if (!Number.isFinite(sampleMs) || sampleMs <= 0) {
+    throw new Error("SAMPLE_MS must be a positive number of milliseconds.");
+  }
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new Error("TIMEOUT_MS must be a positive number of milliseconds.");
+  }
+
+  const lag = new LoopLagMonitor();
+  lag.start();
+  const samples: Array<{ rssMb: number; heapUsedMb: number }> = [];
+  let sampler: ReturnType<typeof setInterval> | undefined;
+  if (adminToken && adminOverviewOptIn) {
+    const takeSample = async (): Promise<void> => {
+      const overview = await adminOverview();
+      const memory = overview.memory as { rssMb: number; heapUsedMb: number } | undefined;
+      if (memory) samples.push(memory);
+    };
+    // Best effort, like the later samples: the admin overview is optional
+    // telemetry, so a refused credential or unavailable endpoint must not
+    // stop the chat traffic this script exists to generate.
+    await takeSample().catch((error: unknown) => {
+      console.error(
+        `Admin overview sampling unavailable, continuing soak without it: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+    });
+    sampler = setInterval(() => void takeSample().catch(() => undefined), sampleMs);
+    sampler.unref();
+  }
+
+  const stats = { chats: 0, messages: 0 };
+  const deadline = Date.now() + durationMs;
+  let lagStats: ReturnType<LoopLagMonitor["snapshot"]>;
+  try {
+    await Promise.all(
+      Array.from({ length: pairs }, (_, index) => runPair(index, deadline, stats))
+    );
+    lagStats = lag.snapshot();
+  } finally {
+    if (sampler) clearInterval(sampler);
+    lag.stop();
+  }
+
+  const summary = (key: "rssMb" | "heapUsedMb") =>
+    samples.length === 0
+      ? null
+      : {
+          first: samples[0]![key],
+          last: samples[samples.length - 1]![key],
+          min: Math.min(...samples.map((sample) => sample[key])),
+          max: Math.max(...samples.map((sample) => sample[key]))
+        };
+
+  console.log(
+    JSON.stringify({
+      url,
+      mode: "soak",
+      durationMs,
+      pairs,
+      chats: stats.chats,
+      messages: stats.messages,
+      eventLoopLagMs: lagStats,
+      ...(adminToken && !adminOverviewOptIn
+        ? {
+            serverMemorySkipped:
+              "ADMIN_TOKEN is set but ADMIN_OVERVIEW is not 1, so the token was not sent."
+          }
+        : {}),
+      serverMemoryMb:
+        samples.length === 0
+          ? null
+          : { samples: samples.length, rss: summary("rssMb"), heapUsed: summary("heapUsedMb") }
+    })
+  );
+  await sleep(100);
+}
+
+main().catch((error: unknown) => {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exit(1);
+});

@@ -10,9 +10,15 @@
  * errors, retry waits, and adaptive penalty steps. With QUIET_WAIT_MS set,
  * it waits, then sends a second burst from the same seats. ADMIN_TOKEN adds
  * server metrics from /api/admin/overview before and after the wait.
+ * Every run prints client event-loop lag percentiles. With ADMIN_TOKEN and
+ * ADMIN_OVERVIEW=1 it also prints server event-loop lag and memory from
+ * /api/admin/overview. The token is only sent when the operator also sets
+ * ADMIN_OVERVIEW=1, so an ambient token is never sent to a target by
+ * accident in any mode.
  */
 import WebSocket from "ws";
 import { solveBotCheck } from "../src/bot-check.js";
+import { LoopLagMonitor } from "../src/loop-lag.js";
 
 const url = process.argv[2] ?? "ws://127.0.0.1:3000/ws";
 const pairs = Number(process.env.PAIRS ?? 20);
@@ -25,10 +31,21 @@ const pressure = ["1", "true", "yes", "on"].includes(
 );
 const quietWaitMs = Number(process.env.QUIET_WAIT_MS ?? 0);
 const adminToken = process.env.ADMIN_TOKEN?.trim();
+const adminOverviewOptIn = ["1", "true", "yes", "on"].includes(
+  (process.env.ADMIN_OVERVIEW ?? "").trim().toLowerCase()
+);
 const timeoutMs = Number(process.env.TIMEOUT_MS ?? 30_000);
 const runId = process.pid.toString(36);
 const MAX_BOT_CHECK_DIFFICULTY = 6;
 const sockets: WebSocket[] = [];
+const lag = new LoopLagMonitor();
+lag.start();
+
+interface AdminOverview {
+  metrics?: { totals?: Record<string, number> };
+  eventLoopLag?: { p50Ms: number; p95Ms: number; p99Ms: number; maxMs: number };
+  memory?: { rssMb: number; heapUsedMb: number };
+}
 
 class Inbox {
   private queue: Array<Record<string, unknown>> = [];
@@ -157,8 +174,10 @@ function isLoopbackHost(hostname: string): boolean {
   );
 }
 
-async function readAdminMetrics(): Promise<Record<string, number> | null> {
-  if (!adminToken) return null;
+async function readAdminOverview(): Promise<AdminOverview | null> {
+  // Separate opt-in: an inherited ADMIN_TOKEN alone never selects a
+  // recipient; the operator must also set ADMIN_OVERVIEW=1 for this target.
+  if (!adminToken || !adminOverviewOptIn) return null;
   let target = process.env.ADMIN_OVERVIEW_URL;
   if (!target) {
     const parsed = new URL(url);
@@ -180,8 +199,19 @@ async function readAdminMetrics(): Promise<Record<string, number> | null> {
     signal: AbortSignal.timeout(timeoutMs)
   });
   if (!response.ok) throw new Error(`Admin overview failed with status ${response.status}`);
-  const data = (await response.json()) as { metrics?: { totals?: Record<string, number> } };
-  return data.metrics?.totals ?? {};
+  return (await response.json()) as AdminOverview;
+}
+
+/** Admin telemetry must never suppress the chat report after the work ran. */
+async function readAdminOverviewSafely(): Promise<{
+  overview: AdminOverview | null;
+  error: string | null;
+}> {
+  try {
+    return { overview: await readAdminOverview(), error: null };
+  } catch (error) {
+    return { overview: null, error: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 async function main(): Promise<void> {
@@ -302,9 +332,12 @@ async function main(): Promise<void> {
     };
 
     const phase1Started = Date.now();
-    const metricsInitial = await readAdminMetrics();
+    const initial = await readAdminOverviewSafely();
+    const overviewInitial = initial.overview;
+    const metricsInitial = overviewInitial?.metrics?.totals ?? null;
     const phase1 = await runPressurePhase(1);
-    const metricsBeforeWait = await readAdminMetrics();
+    const afterPhase1 = await readAdminOverviewSafely();
+    const metricsBeforeWait = afterPhase1.overview?.metrics?.totals ?? null;
 
     const output: Record<string, unknown> = {
       url,
@@ -316,24 +349,55 @@ async function main(): Promise<void> {
       ...phase1
     };
     if (metricsInitial) output.serverMetricsInitial = metricsInitial;
+    if (overviewInitial?.eventLoopLag) {
+      output.serverEventLoopLagInitialMs = overviewInitial.eventLoopLag;
+    }
+    if (overviewInitial?.memory) output.serverMemoryInitialMb = overviewInitial.memory;
+    // Headline server measurements come from after the pressure workload,
+    // not from the baseline taken before it.
+    if (afterPhase1.overview?.eventLoopLag) {
+      output.serverEventLoopLagMs = afterPhase1.overview.eventLoopLag;
+    }
+    if (afterPhase1.overview?.memory) output.serverMemoryMb = afterPhase1.overview.memory;
+    const adminErrors = [initial.error, afterPhase1.error].filter(Boolean);
+    if (adminErrors.length > 0) output.serverMetricsError = adminErrors[0];
 
     if (quietWaitMs > 0) {
       output.quietWaitMs = quietWaitMs;
       if (metricsBeforeWait) output.serverMetricsBeforeWait = metricsBeforeWait;
       await sleep(quietWaitMs);
-      const metricsAfterQuiet = await readAdminMetrics();
+      const afterQuiet = await readAdminOverviewSafely();
+      const metricsAfterQuiet = afterQuiet.overview?.metrics?.totals ?? null;
       const phase2 = await runPressurePhase(2);
       output.phase2 = phase2;
       output.totalElapsedMs = Date.now() - phase1Started;
       if (metricsAfterQuiet) output.serverMetricsAfterQuiet = metricsAfterQuiet;
-      const metricsAfterSecondBurst = await readAdminMetrics();
+      const afterSecondBurst = await readAdminOverviewSafely();
+      const metricsAfterSecondBurst = afterSecondBurst.overview?.metrics?.totals ?? null;
       if (metricsAfterSecondBurst) {
         output.serverMetricsAfterSecondBurst = metricsAfterSecondBurst;
+      }
+      if (afterSecondBurst.overview?.eventLoopLag) {
+        output.serverEventLoopLagMs = afterSecondBurst.overview.eventLoopLag;
+      }
+      if (afterSecondBurst.overview?.memory) {
+        output.serverMemoryMb = afterSecondBurst.overview.memory;
+      }
+      const laterAdminError = afterQuiet.error ?? afterSecondBurst.error;
+      if (laterAdminError && !output.serverMetricsError) {
+        output.serverMetricsError = laterAdminError;
       }
     } else if (metricsBeforeWait) {
       output.serverMetricsAfterBurst = metricsBeforeWait;
     }
 
+    // Capture client lag after the final burst (phase two when present),
+    // so stalls during the second burst appear in the report.
+    output.eventLoopLagMs = lag.snapshot();
+    if (adminToken && !adminOverviewOptIn) {
+      output.serverMetricsSkipped =
+        "ADMIN_TOKEN is set but ADMIN_OVERVIEW is not 1, so the token was not sent.";
+    }
     console.log(JSON.stringify(output));
   } else {
     const latencies: number[] = [];
@@ -365,25 +429,35 @@ async function main(): Promise<void> {
     latencies.sort((x, y) => x - y);
     const totalMessages = latencies.length;
 
-    console.log(
-      JSON.stringify({
-        url,
-        mode: "normal",
-        pairs,
-        bothSides,
-        messagesPerPair: messages * (bothSides ? 2 : 1),
-        totalMessages,
-        setupMs,
-        elapsedMs,
-        messagesPerSecond: Math.round((totalMessages / Math.max(1, elapsedMs)) * 1000),
-        p50Ms: percentile(latencies, 0.5),
-        p95Ms: percentile(latencies, 0.95),
-        p99Ms: percentile(latencies, 0.99),
-        maxMs: latencies[latencies.length - 1] ?? 0
-      })
-    );
+    const output: Record<string, unknown> = {
+      url,
+      mode: "normal",
+      pairs,
+      bothSides,
+      messagesPerPair: messages * (bothSides ? 2 : 1),
+      totalMessages,
+      setupMs,
+      elapsedMs,
+      messagesPerSecond: Math.round((totalMessages / Math.max(1, elapsedMs)) * 1000),
+      p50Ms: percentile(latencies, 0.5),
+      p95Ms: percentile(latencies, 0.95),
+      p99Ms: percentile(latencies, 0.99),
+      maxMs: latencies[latencies.length - 1] ?? 0,
+      eventLoopLagMs: lag.snapshot()
+    };
+    if (adminToken && adminOverviewOptIn) {
+      const { overview, error } = await readAdminOverviewSafely();
+      if (overview?.eventLoopLag) output.serverEventLoopLagMs = overview.eventLoopLag;
+      if (overview?.memory) output.serverMemoryMb = overview.memory;
+      if (error) output.serverMetricsError = error;
+    } else if (adminToken) {
+      output.serverMetricsSkipped =
+        "ADMIN_TOKEN is set but ADMIN_OVERVIEW is not 1, so the token was not sent in normal mode.";
+    }
+    console.log(JSON.stringify(output));
   }
 
+  lag.stop();
   for (const ws of sockets) ws.close();
   await new Promise((resolve) => setTimeout(resolve, 100));
 }

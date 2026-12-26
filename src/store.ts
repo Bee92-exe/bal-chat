@@ -251,6 +251,8 @@ CREATE INDEX IF NOT EXISTS idx_friend_requests_to ON friend_requests(to_seat);
 CREATE INDEX IF NOT EXISTS idx_friendships_b ON friendships(b_seat);
 CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at);
 CREATE INDEX IF NOT EXISTS idx_reports_reported ON reports(reported_session, created_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_last_seen ON sessions(last_seen_at);
+CREATE INDEX IF NOT EXISTS idx_seats_last_seen ON seats(last_seen_at);
 `;
 
 const REPORT_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
@@ -291,8 +293,23 @@ function toBan(row: Record<string, unknown>): BanRecord {
 
 export class Store {
   readonly db: Database.Database;
+  // Keyset cursors for cleanupStep: each step resumes after the last
+  // candidate it examined, so retained (protected) sessions and seats are
+  // visited once per pass instead of being rescanned for every batch.
+  private sessionCleanupCursor: { cutoff: number; lastSeenAt: number; rowid: number } | null =
+    null;
+  private seatCleanupCursor: { cutoff: number; lastSeenAt: number; rowid: number } | null = null;
 
-  constructor(dbPath: string, private readonly nowFn: () => number = () => Date.now()) {
+  /**
+   * Point persisted timestamps at the same time source the service uses for
+   * decisions about them (report windows, friend-removal undo). ChatService
+   * calls this when a clock is injected, so the two can never disagree.
+   */
+  useClock(nowFn: () => number): void {
+    this.nowFn = nowFn;
+  }
+
+  constructor(dbPath: string, private nowFn: () => number = () => Date.now()) {
     if (dbPath !== ":memory:") {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
@@ -529,6 +546,17 @@ export class Store {
          ON CONFLICT(seat_id) DO UPDATE SET code_hash = excluded.code_hash, created_at = excluded.created_at`
       )
       .run(seatId, codeHash, now);
+  }
+
+  getBackupCodeHash(seatId: string): string | undefined {
+    const row = this.db
+      .prepare("SELECT code_hash FROM backup_codes WHERE seat_id = ?")
+      .get(seatId) as { code_hash: string } | undefined;
+    return row?.code_hash;
+  }
+
+  deleteBackupCode(seatId: string): void {
+    this.db.prepare("DELETE FROM backup_codes WHERE seat_id = ?").run(seatId);
   }
 
   findSeatByBackupCodeHash(codeHash: string): SeatRecord | undefined {
@@ -1258,39 +1286,98 @@ export class Store {
         .prepare("DELETE FROM reports WHERE id IN (SELECT id FROM reports WHERE created_at < ? LIMIT ?)")
         .run(now - REPORT_KEEP_MS, limit);
 
-      const live = [...new Set(liveSessionIds)];
-      const liveClause = live.length > 0 ? `AND id NOT IN (${live.map(() => "?").join(", ")})` : "";
-      const sessions = this.db
+      const live = new Set(liveSessionIds);
+
+      // Examine at most `limit` session candidates per step, resuming from
+      // the cursor. Reference predicates and the live-session exclusion are
+      // rechecked for every candidate at deletion time.
+      if (this.sessionCleanupCursor && this.sessionCleanupCursor.cutoff !== cutoff) {
+        this.sessionCleanupCursor = null;
+      }
+      const sessionAfter = this.sessionCleanupCursor;
+      const sessionRows = this.db
         .prepare(
-          `DELETE FROM sessions WHERE id IN (
-             SELECT id FROM sessions
-             WHERE last_seen_at < ?
-               AND id NOT IN (SELECT a_session FROM chats UNION SELECT b_session FROM chats)
-               AND id NOT IN (SELECT session_id FROM bans)
-               AND id NOT IN (SELECT session_id FROM strikes)
-               ${liveClause}
-             LIMIT ?)`
+          `SELECT rowid AS rowid, id, last_seen_at FROM sessions
+           WHERE last_seen_at < ?
+             AND (last_seen_at > ? OR (last_seen_at = ? AND rowid > ?))
+           ORDER BY last_seen_at, rowid
+           LIMIT ?`
         )
-        .run(cutoff, ...live, limit);
+        .all(
+          cutoff,
+          sessionAfter?.lastSeenAt ?? -1,
+          sessionAfter?.lastSeenAt ?? -1,
+          sessionAfter?.rowid ?? 0,
+          limit
+        ) as Array<{ rowid: number; id: string; last_seen_at: number }>;
+      const sessionPassComplete = sessionRows.length < limit;
+      const lastSessionRow = sessionRows[sessionRows.length - 1];
+      this.sessionCleanupCursor =
+        !sessionPassComplete && lastSessionRow
+          ? { cutoff, lastSeenAt: lastSessionRow.last_seen_at, rowid: lastSessionRow.rowid }
+          : null;
+      const sessionReferenced = this.db.prepare(
+        `SELECT 1 AS hit WHERE
+           EXISTS (SELECT 1 FROM chats WHERE a_session = ? OR b_session = ?)
+           OR EXISTS (SELECT 1 FROM bans WHERE session_id = ?)
+           OR EXISTS (SELECT 1 FROM strikes WHERE session_id = ?)`
+      );
+      const deleteSession = this.db.prepare("DELETE FROM sessions WHERE id = ?");
+      let sessionsRemoved = 0;
+      for (const row of sessionRows) {
+        if (live.has(row.id)) continue;
+        if (sessionReferenced.get(row.id, row.id, row.id, row.id)) continue;
+        sessionsRemoved += deleteSession.run(row.id).changes;
+      }
 
       // Seats keep friends, backup codes, tokens, and recent safety rows. Drop only long-idle seats.
-      const seats = this.db
+      if (this.seatCleanupCursor && this.seatCleanupCursor.cutoff !== cutoff) {
+        this.seatCleanupCursor = null;
+      }
+      const seatAfter = this.seatCleanupCursor;
+      const seatRows = this.db
         .prepare(
-          `DELETE FROM seats WHERE id IN (
-             SELECT id FROM seats
-             WHERE last_seen_at < ?
-               AND id NOT IN (SELECT seat_id FROM sessions WHERE seat_id IS NOT NULL)
-               AND id NOT IN (SELECT seat_id FROM bans WHERE seat_id IS NOT NULL)
-               AND id NOT IN (SELECT seat_id FROM strikes WHERE seat_id IS NOT NULL)
-               AND id NOT IN (SELECT a_seat FROM chats WHERE a_seat IS NOT NULL
-                              UNION SELECT b_seat FROM chats WHERE b_seat IS NOT NULL)
-             LIMIT ?)`
+          `SELECT rowid AS rowid, id, last_seen_at FROM seats
+           WHERE last_seen_at < ?
+             AND (last_seen_at > ? OR (last_seen_at = ? AND rowid > ?))
+           ORDER BY last_seen_at, rowid
+           LIMIT ?`
         )
-        .run(cutoff, limit);
+        .all(
+          cutoff,
+          seatAfter?.lastSeenAt ?? -1,
+          seatAfter?.lastSeenAt ?? -1,
+          seatAfter?.rowid ?? 0,
+          limit
+        ) as Array<{ rowid: number; id: string; last_seen_at: number }>;
+      const seatPassComplete = seatRows.length < limit;
+      const lastSeatRow = seatRows[seatRows.length - 1];
+      this.seatCleanupCursor =
+        !seatPassComplete && lastSeatRow
+          ? { cutoff, lastSeenAt: lastSeatRow.last_seen_at, rowid: lastSeatRow.rowid }
+          : null;
+      const seatReferenced = this.db.prepare(
+        `SELECT 1 AS hit WHERE
+           EXISTS (SELECT 1 FROM sessions WHERE seat_id = ?)
+           OR EXISTS (SELECT 1 FROM bans WHERE seat_id = ?)
+           OR EXISTS (SELECT 1 FROM strikes WHERE seat_id = ?)
+           OR EXISTS (SELECT 1 FROM chats WHERE a_seat = ? OR b_seat = ?)`
+      );
+      const deleteSeat = this.db.prepare("DELETE FROM seats WHERE id = ?");
+      let seatsRemoved = 0;
+      for (const row of seatRows) {
+        if (seatReferenced.get(row.id, row.id, row.id, row.id, row.id)) continue;
+        seatsRemoved += deleteSeat.run(row.id).changes;
+      }
 
       const changes =
-        chats.changes + bans.changes + reports.changes + sessions.changes + seats.changes;
-      return { removed: chats.changes, done: changes === 0 };
+        chats.changes + bans.changes + reports.changes + sessionsRemoved + seatsRemoved;
+      // Not done while a candidate pass still has rows to examine, even if
+      // this step only walked past retained rows and deleted nothing.
+      return {
+        removed: chats.changes,
+        done: changes === 0 && sessionPassComplete && seatPassComplete
+      };
     });
     return run();
   }

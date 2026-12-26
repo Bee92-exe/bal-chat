@@ -10,8 +10,10 @@
  * errors, retry waits, and adaptive penalty steps. With QUIET_WAIT_MS set,
  * it waits, then sends a second burst from the same seats. ADMIN_TOKEN adds
  * server metrics from /api/admin/overview before and after the wait.
- * Every run prints client event-loop lag percentiles. With ADMIN_TOKEN it also
- * prints server event-loop lag and memory from /api/admin/overview.
+ * Every run prints client event-loop lag percentiles. PRESSURE mode with
+ * ADMIN_TOKEN also prints server event-loop lag and memory from
+ * /api/admin/overview. Normal mode only sends ADMIN_TOKEN when the operator
+ * also sets ADMIN_OVERVIEW=1, so an ambient token is never sent by accident.
  */
 import WebSocket from "ws";
 import { solveBotCheck } from "../src/bot-check.js";
@@ -28,6 +30,9 @@ const pressure = ["1", "true", "yes", "on"].includes(
 );
 const quietWaitMs = Number(process.env.QUIET_WAIT_MS ?? 0);
 const adminToken = process.env.ADMIN_TOKEN?.trim();
+const adminOverviewOptIn = ["1", "true", "yes", "on"].includes(
+  (process.env.ADMIN_OVERVIEW ?? "").trim().toLowerCase()
+);
 const timeoutMs = Number(process.env.TIMEOUT_MS ?? 30_000);
 const runId = process.pid.toString(36);
 const MAX_BOT_CHECK_DIFFICULTY = 6;
@@ -194,10 +199,16 @@ async function readAdminOverview(): Promise<AdminOverview | null> {
   return (await response.json()) as AdminOverview;
 }
 
-async function readAdminMetrics(): Promise<Record<string, number> | null> {
-  const overview = await readAdminOverview();
-  if (!overview) return null;
-  return overview.metrics?.totals ?? {};
+/** Admin telemetry must never suppress the chat report after the work ran. */
+async function readAdminOverviewSafely(): Promise<{
+  overview: AdminOverview | null;
+  error: string | null;
+}> {
+  try {
+    return { overview: await readAdminOverview(), error: null };
+  } catch (error) {
+    return { overview: null, error: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 async function main(): Promise<void> {
@@ -318,10 +329,12 @@ async function main(): Promise<void> {
     };
 
     const phase1Started = Date.now();
-    const overviewInitial = await readAdminOverview();
+    const initial = await readAdminOverviewSafely();
+    const overviewInitial = initial.overview;
     const metricsInitial = overviewInitial?.metrics?.totals ?? null;
     const phase1 = await runPressurePhase(1);
-    const metricsBeforeWait = await readAdminMetrics();
+    const afterPhase1 = await readAdminOverviewSafely();
+    const metricsBeforeWait = afterPhase1.overview?.metrics?.totals ?? null;
 
     const output: Record<string, unknown> = {
       url,
@@ -334,21 +347,43 @@ async function main(): Promise<void> {
       ...phase1
     };
     if (metricsInitial) output.serverMetricsInitial = metricsInitial;
-    if (overviewInitial?.eventLoopLag) output.serverEventLoopLagMs = overviewInitial.eventLoopLag;
-    if (overviewInitial?.memory) output.serverMemoryMb = overviewInitial.memory;
+    if (overviewInitial?.eventLoopLag) {
+      output.serverEventLoopLagInitialMs = overviewInitial.eventLoopLag;
+    }
+    if (overviewInitial?.memory) output.serverMemoryInitialMb = overviewInitial.memory;
+    // Headline server measurements come from after the pressure workload,
+    // not from the baseline taken before it.
+    if (afterPhase1.overview?.eventLoopLag) {
+      output.serverEventLoopLagMs = afterPhase1.overview.eventLoopLag;
+    }
+    if (afterPhase1.overview?.memory) output.serverMemoryMb = afterPhase1.overview.memory;
+    const adminErrors = [initial.error, afterPhase1.error].filter(Boolean);
+    if (adminErrors.length > 0) output.serverMetricsError = adminErrors[0];
 
     if (quietWaitMs > 0) {
       output.quietWaitMs = quietWaitMs;
       if (metricsBeforeWait) output.serverMetricsBeforeWait = metricsBeforeWait;
       await sleep(quietWaitMs);
-      const metricsAfterQuiet = await readAdminMetrics();
+      const afterQuiet = await readAdminOverviewSafely();
+      const metricsAfterQuiet = afterQuiet.overview?.metrics?.totals ?? null;
       const phase2 = await runPressurePhase(2);
       output.phase2 = phase2;
       output.totalElapsedMs = Date.now() - phase1Started;
       if (metricsAfterQuiet) output.serverMetricsAfterQuiet = metricsAfterQuiet;
-      const metricsAfterSecondBurst = await readAdminMetrics();
+      const afterSecondBurst = await readAdminOverviewSafely();
+      const metricsAfterSecondBurst = afterSecondBurst.overview?.metrics?.totals ?? null;
       if (metricsAfterSecondBurst) {
         output.serverMetricsAfterSecondBurst = metricsAfterSecondBurst;
+      }
+      if (afterSecondBurst.overview?.eventLoopLag) {
+        output.serverEventLoopLagMs = afterSecondBurst.overview.eventLoopLag;
+      }
+      if (afterSecondBurst.overview?.memory) {
+        output.serverMemoryMb = afterSecondBurst.overview.memory;
+      }
+      const laterAdminError = afterQuiet.error ?? afterSecondBurst.error;
+      if (laterAdminError && !output.serverMetricsError) {
+        output.serverMetricsError = laterAdminError;
       }
     } else if (metricsBeforeWait) {
       output.serverMetricsAfterBurst = metricsBeforeWait;
@@ -401,10 +436,14 @@ async function main(): Promise<void> {
       maxMs: latencies[latencies.length - 1] ?? 0,
       eventLoopLagMs: lag.snapshot()
     };
-    if (adminToken) {
-      const overview = await readAdminOverview();
+    if (adminToken && adminOverviewOptIn) {
+      const { overview, error } = await readAdminOverviewSafely();
       if (overview?.eventLoopLag) output.serverEventLoopLagMs = overview.eventLoopLag;
       if (overview?.memory) output.serverMemoryMb = overview.memory;
+      if (error) output.serverMetricsError = error;
+    } else if (adminToken) {
+      output.serverMetricsSkipped =
+        "ADMIN_TOKEN is set but ADMIN_OVERVIEW is not 1, so the token was not sent in normal mode.";
     }
     console.log(JSON.stringify(output));
   }

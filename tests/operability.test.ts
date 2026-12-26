@@ -1,4 +1,4 @@
-import type WebSocket from "ws";
+import WebSocket, { WebSocketServer } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import { sendSocket } from "../src/app.js";
 import { startTestServer, type TestServer } from "./helpers.js";
@@ -13,25 +13,50 @@ describe("operability", () => {
     }
   });
 
-  it("closes a slow socket when its send buffer grows too large", () => {
-    const closed: Array<{ code: number; reason: string }> = [];
-    let sent = false;
-    const fake = {
-      OPEN: 1,
-      readyState: 1,
-      bufferedAmount: 2 * 1024 * 1024,
-      send: () => {
-        sent = true;
-      },
-      close: (code: number, reason: string) => {
-        closed.push({ code, reason });
-      }
-    } as unknown as WebSocket;
+  it("closes a slow socket when its send buffer grows too large", async () => {
+    // Real HTTP/WebSocket pair: the client stops reading, the server send
+    // buffer fills past the guard, and the actual socket teardown (close
+    // code 4008 at the client) is what gets asserted.
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => wss.once("listening", resolve));
+    const address = wss.address();
+    if (!address || typeof address === "string") throw new Error("No test port.");
+    const client = new WebSocket(`ws://127.0.0.1:${address.port}`);
+    try {
+      const serverSocket = await new Promise<WebSocket>((resolve) => {
+        wss.once("connection", (ws) => resolve(ws));
+      });
+      await new Promise<void>((resolve) => client.once("open", resolve));
+      // Stop reading so frames pile up in the server's send buffer. Corking
+      // the server socket keeps the pile-up in its writable queue instead of
+      // depending on how much the kernel loopback buffer happens to absorb.
+      (client as unknown as { _socket: { pause(): void } })._socket.pause();
+      (serverSocket as unknown as { _socket: { cork(): void } })._socket.cork();
 
-    expect(sendSocket(fake, { type: "online", count: 1 })).toBe(false);
-    expect(sent).toBe(false);
-    expect(closed).toEqual([{ code: 4008, reason: "slow_consumer" }]);
-  });
+      const filler = "x".repeat(16 * 1024);
+      let accepted = true;
+      for (let i = 0; i < 2000 && accepted; i += 1) {
+        accepted = sendSocket(serverSocket, {
+          type: "error",
+          code: "bad_message",
+          message: filler
+        });
+      }
+      expect(accepted).toBe(false);
+      expect(serverSocket.bufferedAmount).toBeGreaterThan(1024 * 1024);
+
+      const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+        client.once("close", (code, reason) => resolve({ code, reason: reason.toString() }));
+      });
+      (serverSocket as unknown as { _socket: { uncork(): void } })._socket.uncork();
+      (client as unknown as { _socket: { resume(): void } })._socket.resume();
+      await expect(closed).resolves.toEqual({ code: 4008, reason: "slow_consumer" });
+    } finally {
+      client.terminate();
+      for (const ws of wss.clients) ws.terminate();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    }
+  }, 30_000);
 
   it("reports event-loop lag and memory in the admin overview", async () => {
     server = await startTestServer({ adminToken: "secret" });
@@ -76,5 +101,45 @@ describe("operability", () => {
       count: number;
     };
     expect(left.count).toBe(0);
+  });
+
+  it("walks past retained sessions in cleanup instead of rescanning them", async () => {
+    server = await startTestServer();
+    const now = Date.now();
+    // Protected sessions sort first (oldest): each is referenced by a strike,
+    // so cleanup must retain it. Eligible sessions sit behind them.
+    const protectedIds: string[] = [];
+    for (let i = 0; i < 6; i += 1) {
+      const session = server.store.createSession(now - 10_000 + i).session;
+      protectedIds.push(session.id);
+      server.store.db
+        .prepare(
+          "INSERT INTO strikes (id, session_id, seat_id, tier, category, created_at) VALUES (?, ?, NULL, 1, 'test', ?)"
+        )
+        .run(`strike-${i}`, session.id, now - 10_000 + i);
+    }
+    const eligibleIds: string[] = [];
+    for (let i = 0; i < 6; i += 1) {
+      const session = server.store.createSession(now - 5_000 + i).session;
+      eligibleIds.push(session.id);
+    }
+
+    // Batch of 2: the first steps only examine retained rows and delete
+    // nothing, but must report not-done and keep making progress until the
+    // eligible rows behind them are reached.
+    let step = server.store.cleanupStep(now, [], 2);
+    expect(step.done).toBe(false);
+    let guard = 0;
+    while (!step.done && guard < 50) {
+      step = server.store.cleanupStep(now, [], 2);
+      guard += 1;
+    }
+    expect(step.done).toBe(true);
+
+    const remaining = (
+      server.store.db.prepare("SELECT id FROM sessions").all() as Array<{ id: string }>
+    ).map((row) => row.id);
+    for (const id of protectedIds) expect(remaining).toContain(id);
+    for (const id of eligibleIds) expect(remaining).not.toContain(id);
   });
 });

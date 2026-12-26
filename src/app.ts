@@ -2,6 +2,7 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { resolve } from "node:path";
+import type { Writable } from "node:stream";
 import fastifyStatic from "@fastify/static";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { WebSocketServer, type WebSocket } from "ws";
@@ -19,7 +20,7 @@ export const APP_VERSION = "0.1.0";
 
 export interface BuildAppOptions {
   config?: Config;
-  logger?: boolean | { level: string };
+  logger?: boolean | { level: string; stream?: Writable };
 }
 
 export interface BuiltApp {
@@ -385,6 +386,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   const alive = new WeakMap<WebSocket, boolean>();
   const ipConnections = new Map<string, number>();
   const ipAttemptBuckets = new Map<string, TokenBucket>();
+  // Overflow buckets for when the per-IP map is full of live entries: new
+  // addresses share a bucket instead of evicting an active one's limit.
+  const ipAttemptOverflow = new Map<number, TokenBucket>();
   let heartbeat: ReturnType<typeof setInterval> | undefined;
 
   const releaseIp = (ip: string): void => {
@@ -413,21 +417,31 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     const now = Date.now();
     let attempts = ipAttemptBuckets.get(ip);
     if (!attempts) {
-      attempts = new TokenBucket(
-        config.perIpRateMax,
-        config.perIpRateMax / config.perIpRateWindowMs,
-        now
-      );
-      ipAttemptBuckets.set(ip, attempts);
-      if (ipAttemptBuckets.size > 5000) {
+      if (ipAttemptBuckets.size >= 5000) {
         for (const [key, bucket] of ipAttemptBuckets) {
           if (bucket.idleFor(now) > 10 * 60 * 1000) ipAttemptBuckets.delete(key);
         }
-        // Hard cap: drop the oldest keys if many addresses stay active.
-        for (const key of ipAttemptBuckets.keys()) {
-          if (ipAttemptBuckets.size <= 5000) break;
-          ipAttemptBuckets.delete(key);
+      }
+      if (ipAttemptBuckets.size >= 5000) {
+        let hash = 0;
+        for (let i = 0; i < ip.length; i += 1) hash = (hash * 31 + ip.charCodeAt(i)) >>> 0;
+        const bucketKey = hash % 128;
+        attempts = ipAttemptOverflow.get(bucketKey);
+        if (!attempts) {
+          attempts = new TokenBucket(
+            config.perIpRateMax,
+            config.perIpRateMax / config.perIpRateWindowMs,
+            now
+          );
+          ipAttemptOverflow.set(bucketKey, attempts);
         }
+      } else {
+        attempts = new TokenBucket(
+          config.perIpRateMax,
+          config.perIpRateMax / config.perIpRateWindowMs,
+          now
+        );
+        ipAttemptBuckets.set(ip, attempts);
       }
     }
     if (!attempts.take(now)) {

@@ -10,6 +10,9 @@
  * The script reports client event-loop lag. With ADMIN_TOKEN it also samples
  * server memory from /api/admin/overview, so a flat memory line is visible.
  * Raise limits on the test server (RATE_LIMIT_MAX, BOT_CHECK_DIFFICULTY=0).
+ * Run this only against a dedicated test server: pairing uses the public
+ * match queue, which this script cannot reserve. It checks that both test
+ * clients landed in the same chat before sending, and leaves at once if not.
  */
 import WebSocket from "ws";
 import { solveBotCheck } from "../src/bot-check.js";
@@ -155,7 +158,17 @@ async function runPair(pairIndex: number, deadline: number, stats: { chats: numb
         a.send({ type: "find" });
         await a.next(["searching"]);
         b.send({ type: "find" });
-        await Promise.all([a.next(["matched"]), b.next(["matched"])]);
+        await b.next(["searching"]);
+        const [matchedA, matchedB] = await Promise.all([a.next(["matched"]), b.next(["matched"])]);
+        if (matchedA.chatId !== matchedB.chatId) {
+          // The public queue paired a test client with someone else. Leave
+          // both chats before any synthetic message can be sent.
+          a.send({ type: "leave" });
+          b.send({ type: "leave" });
+          throw new Error(
+            "Soak clients matched into different chats. The queue is shared with other users; run soak against a dedicated test server."
+          );
+        }
       });
       for (let m = 0; m < messages && Date.now() < deadline; m += 1) {
         a.send({ type: "send", clientMsgId: `soak-${runId}-${pairIndex}-${round}-${m}`, text: `soak ${round}-${m}` });
@@ -192,6 +205,12 @@ async function main(): Promise<void> {
   }
   if (!Number.isFinite(pauseMs) || pauseMs < 0) {
     throw new Error("PAUSE_MS must be 0 or more.");
+  }
+  if (!Number.isFinite(sampleMs) || sampleMs <= 0) {
+    throw new Error("SAMPLE_MS must be a positive number of milliseconds.");
+  }
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new Error("TIMEOUT_MS must be a positive number of milliseconds.");
   }
 
   const lag = new LoopLagMonitor();

@@ -195,6 +195,101 @@ describe("operability", () => {
     expect(remaining).toContain(d.id);
   });
 
+  it("bounds the message rows removed by each chat cleanup step", async () => {
+    server = await startTestServer();
+    const now = Date.now();
+    const a = server.store.createSession(now).session;
+    const b = server.store.createSession(now).session;
+    const chat = server.store.createChat(a.id, b.id, null, null, now - 2_000);
+    for (let i = 0; i < 5; i += 1) {
+      server.store.db
+        .prepare(
+          "INSERT INTO messages (id, chat_id, sender_session, client_msg_id, body, seq, created_at) VALUES (?, ?, ?, ?, 'hi', ?, ?)"
+        )
+        .run(`msg-${i}`, chat.id, a.id, `client-${i}`, i + 1, now - 1_500);
+    }
+    server.store.endChat(chat.id, "left", now - 1_000);
+    const countMessages = (): number =>
+      (server!.store.db.prepare("SELECT COUNT(*) AS n FROM messages").get() as { n: number }).n;
+
+    // Batch of 2: messages drain two at a time and the chat itself is
+    // only removed once none remain, so the ON DELETE CASCADE never
+    // removes more than the batch bound in one step.
+    let previous = countMessages();
+    let step = server.store.cleanupStep(now - 500, [], 2);
+    let guard = 0;
+    while (!step.done && guard < 50) {
+      expect(previous - countMessages()).toBeLessThanOrEqual(2);
+      previous = countMessages();
+      step = server.store.cleanupStep(now - 500, [], 2);
+      guard += 1;
+    }
+    expect(step.done).toBe(true);
+    expect(countMessages()).toBe(0);
+    const chatsLeft = (
+      server.store.db.prepare("SELECT COUNT(*) AS n FROM chats").get() as { n: number }
+    ).n;
+    expect(chatsLeft).toBe(0);
+  });
+
+  it("does not advance cleanup progress when a step rolls back", async () => {
+    server = await startTestServer();
+    const now = Date.now();
+    const first = server.store.createSession(now - 10_000).session;
+    const second = server.store.createSession(now - 9_999).session;
+    // Force the session delete inside the step to throw, rolling the
+    // whole transaction back after the cursor would have advanced.
+    server.store.db.exec(
+      "CREATE TRIGGER fail_session_delete BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT, 'forced'); END"
+    );
+    expect(() => server!.store.cleanupStep(now - 500, [], 2)).toThrow();
+    server.store.db.exec("DROP TRIGGER fail_session_delete");
+
+    // The retry with the same cutoff must still see both candidates.
+    let step = server.store.cleanupStep(now - 500, [], 2);
+    let guard = 0;
+    while (!step.done && guard < 50) {
+      step = server.store.cleanupStep(now - 500, [], 2);
+      guard += 1;
+    }
+    expect(step.done).toBe(true);
+    const remaining = (
+      server.store.db.prepare("SELECT id FROM sessions").all() as Array<{ id: string }>
+    ).map((row) => row.id);
+    expect(remaining).not.toContain(first.id);
+    expect(remaining).not.toContain(second.id);
+  });
+
+  it("catches a seat released by a rebind between cleanup steps", async () => {
+    server = await startTestServer();
+    const now = Date.now();
+    const oldSeat = server.store.createSeat(now - 10_000).seat;
+    const newSeat = server.store.createSeat(now - 9_000).seat;
+    const session = server.store.createSession(now - 10_000).session;
+    server.store.setSessionSeat(session.id, oldSeat.id);
+    const cutoff = now - 500;
+
+    // One step examines the old seat while the live session still
+    // references it, so it is retained and the cursor passes it.
+    let step = server.store.cleanupStep(cutoff, [session.id], 1);
+    expect(step.done).toBe(false);
+    // The session rebinds to the other seat between steps, releasing
+    // the old seat during an otherwise deletion-free pass.
+    server.store.setSessionSeat(session.id, newSeat.id);
+
+    let guard = 0;
+    while (!step.done && guard < 50) {
+      step = server.store.cleanupStep(cutoff, [session.id], 1);
+      guard += 1;
+    }
+    expect(step.done).toBe(true);
+    const remainingSeats = (
+      server.store.db.prepare("SELECT id FROM seats").all() as Array<{ id: string }>
+    ).map((row) => row.id);
+    expect(remainingSeats).not.toContain(oldSeat.id);
+    expect(remainingSeats).toContain(newSeat.id);
+  });
+
   it("delivers a credential reply queued behind a slow-consumer backlog", async () => {
     // Real socket pair again: fill the server send buffer past the guard,
     // then check the one-time seat credential is still queued (and arrives

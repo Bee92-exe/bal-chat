@@ -1480,12 +1480,19 @@ export class ChatService {
 
   /** Drop expired locks only. An active lock is never evicted for room. */
   private pruneCodeLocks(now: number): void {
-    if (this.codeLocks.size < CODE_LOCK_MAP_LIMIT) return;
+    if (this.codeLocks.size < CODE_LOCK_MAP_LIMIT && this.codeLockOverflow.size === 0) return;
     if (now - this.lastCodeLockPrune < 1000) return;
     this.lastCodeLockPrune = now;
     for (const [sessionId, entry] of this.codeLocks) {
       if ((entry.resetAt > 0 && now >= entry.resetAt) || now - entry.last > CODE_FAILURE_WINDOW_MS * 2) {
         this.codeLocks.delete(sessionId);
+      }
+    }
+    // Shared overflow locks are only ever expired here, never cleared by
+    // one session's success (see handleBackupRedeem).
+    for (const [bucket, entry] of this.codeLockOverflow) {
+      if ((entry.resetAt > 0 && now >= entry.resetAt) || now - entry.last > CODE_FAILURE_WINDOW_MS * 2) {
+        this.codeLockOverflow.delete(bucket);
       }
     }
   }
@@ -1526,10 +1533,11 @@ export class ChatService {
       return;
     }
 
+    // Clear only this session's direct entry. A shared overflow lock may
+    // also hold other sessions' failures; deleting it on this success
+    // would hand them fresh attempts before expiry. It stays until its
+    // reset time and is expired by pruneCodeLocks.
     this.codeLocks.delete(session.id);
-    if (this.codeLockOverflow.get(bucket) === lock) {
-      this.codeLockOverflow.delete(bucket);
-    }
     const oldSeatId = session.seatId;
     const changedSeat = oldSeatId !== seat.id;
     // Recovering the seat this tab is already on keeps its token, so other tabs

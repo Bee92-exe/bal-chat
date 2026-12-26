@@ -229,7 +229,16 @@ async function main(): Promise<void> {
       const memory = overview.memory as { rssMb: number; heapUsedMb: number } | undefined;
       if (memory) samples.push(memory);
     };
-    await takeSample();
+    // Best effort, like the later samples: the admin overview is optional
+    // telemetry, so a refused credential or unavailable endpoint must not
+    // stop the chat traffic this script exists to generate.
+    await takeSample().catch((error: unknown) => {
+      console.error(
+        `Admin overview sampling unavailable, continuing soak without it: ${
+          error instanceof Error ? error.message : error
+        }`
+      );
+    });
     sampler = setInterval(() => void takeSample().catch(() => undefined), sampleMs);
     sampler.unref();
   }

@@ -427,28 +427,33 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     let hash = 0;
     for (let i = 0; i < ip.length; i += 1) hash = (hash * 31 + ip.charCodeAt(i)) >>> 0;
     const bucketKey = hash % 1024;
-    // An address already in overflow keeps its own bucket even after
-    // primary capacity frees up, so its spent quota is never reset early.
-    // A bucket owned by a different address is only shared while the
-    // primary map is still full; otherwise this address gets its own.
-    const overflow = ipAttemptOverflow.get(bucketKey);
-    let attempts =
-      ipAttemptBuckets.get(ip) ??
-      (overflow && (overflow.ip === ip || ipAttemptBuckets.size >= 5000)
-        ? overflow.bucket
-        : undefined);
-    if (!attempts) {
-      // Sweep idle buckets at most once a minute. Overflow retries must
-      // not rescan all 5,000 primary entries on every request.
-      if (ipAttemptBuckets.size >= 5000 && now - lastIpAttemptSweep >= 60_000) {
-        lastIpAttemptSweep = now;
-        for (const [key, bucket] of ipAttemptBuckets) {
-          if (bucket.idleFor(now) > 10 * 60 * 1000) ipAttemptBuckets.delete(key);
-        }
-        for (const [key, entry] of ipAttemptOverflow) {
-          if (entry.bucket.idleFor(now) > 10 * 60 * 1000) ipAttemptOverflow.delete(key);
-        }
+    // Sweep idle buckets at most once a minute, independently of whether
+    // this request creates a bucket: when every later address finds an
+    // existing (shared) bucket, a creation-only sweep would never run and
+    // stale primary entries would block new addresses indefinitely. The
+    // once-a-minute bound keeps overflow retries from rescanning all
+    // 5,000 primary entries on every request.
+    if (
+      now - lastIpAttemptSweep >= 60_000 &&
+      (ipAttemptBuckets.size >= 5000 || ipAttemptOverflow.size > 0)
+    ) {
+      lastIpAttemptSweep = now;
+      for (const [key, bucket] of ipAttemptBuckets) {
+        if (bucket.idleFor(now) > 10 * 60 * 1000) ipAttemptBuckets.delete(key);
       }
+      for (const [key, entry] of ipAttemptOverflow) {
+        if (entry.bucket.idleFor(now) > 10 * 60 * 1000) ipAttemptOverflow.delete(key);
+      }
+    }
+    // An existing overflow bucket is reused regardless of primary-map
+    // size, even by a colliding address that is not its recorded owner:
+    // that address may already have spent tokens from the shared bucket
+    // while the primary map was full, and handing it a fresh primary
+    // bucket once capacity frees would discard that spent quota before
+    // refill. The idle sweep above is what eventually expires the entry.
+    const overflow = ipAttemptOverflow.get(bucketKey);
+    let attempts = ipAttemptBuckets.get(ip) ?? overflow?.bucket;
+    if (!attempts) {
       attempts = new TokenBucket(
         config.perIpRateMax,
         config.perIpRateMax / config.perIpRateWindowMs,

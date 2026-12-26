@@ -1287,10 +1287,33 @@ export class Store {
   ): { removed: number; done: boolean } {
     const now = this.nowFn();
     const limit = Math.max(1, Math.floor(batchSize));
+    // Work on a local copy of the pass state and only commit it to
+    // this.cleanupPass after the transaction succeeds. If a statement
+    // throws, SQLite rolls the deletes back; advancing the in-memory
+    // cursors anyway would make a retry with the same cutoff skip the
+    // rolled-back candidates.
+    let nextPass: typeof this.cleanupPass = null;
     const run = this.db.transaction(() => {
+      // Delete a bounded batch of messages first: messages.chat_id is
+      // ON DELETE CASCADE, so deleting chats directly would remove every
+      // message of each chat in one step, however many there are. A chat
+      // is only deleted once no messages remain, so the cascade can
+      // never fire here.
+      const messages = this.db
+        .prepare(
+          `DELETE FROM messages WHERE id IN (
+             SELECT messages.id FROM messages JOIN chats ON chats.id = messages.chat_id
+             WHERE chats.ended_at IS NOT NULL AND chats.ended_at < ?
+             LIMIT ?)`
+        )
+        .run(cutoff, limit);
       const chats = this.db
         .prepare(
-          "DELETE FROM chats WHERE id IN (SELECT id FROM chats WHERE ended_at IS NOT NULL AND ended_at < ? LIMIT ?)"
+          `DELETE FROM chats WHERE id IN (
+             SELECT id FROM chats
+             WHERE ended_at IS NOT NULL AND ended_at < ?
+               AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.chat_id = chats.id)
+             LIMIT ?)`
         )
         .run(cutoff, limit);
       // Pause history backs the 30-day escalation window, so keep expired pauses for that long.
@@ -1306,17 +1329,24 @@ export class Store {
       // Examine at most `limit` session candidates per step, resuming from
       // the cursor. Reference predicates and the live-session exclusion are
       // rechecked for every candidate at deletion time.
-      if (!this.cleanupPass || this.cleanupPass.cutoff !== cutoff) {
-        this.cleanupPass = {
-          cutoff,
-          sessionCursor: null,
-          sessionComplete: false,
-          seatCursor: null,
-          seatComplete: false,
-          changed: false
-        };
-      }
-      const pass = this.cleanupPass;
+      const pass: NonNullable<typeof this.cleanupPass> =
+        this.cleanupPass && this.cleanupPass.cutoff === cutoff
+          ? {
+              ...this.cleanupPass,
+              sessionCursor: this.cleanupPass.sessionCursor
+                ? { ...this.cleanupPass.sessionCursor }
+                : null,
+              seatCursor: this.cleanupPass.seatCursor ? { ...this.cleanupPass.seatCursor } : null
+            }
+          : {
+              cutoff,
+              sessionCursor: null,
+              sessionComplete: false,
+              seatCursor: null,
+              seatComplete: false,
+              changed: false
+            };
+      nextPass = pass;
       const sessionAfter = pass.sessionCursor;
       const sessionRows = pass.sessionComplete
         ? []
@@ -1400,7 +1430,12 @@ export class Store {
       }
 
       const changes =
-        chats.changes + bans.changes + reports.changes + sessionsRemoved + seatsRemoved;
+        messages.changes +
+        chats.changes +
+        bans.changes +
+        reports.changes +
+        sessionsRemoved +
+        seatsRemoved;
       if (changes > 0) pass.changed = true;
       // Done only after a whole pass that deleted nothing: both scans
       // complete, no batch table still draining, and no earlier step in
@@ -1409,7 +1444,37 @@ export class Store {
       // anything, restart both scans together for one verification pass.
       let done = false;
       if (changes === 0 && pass.sessionComplete && pass.seatComplete) {
-        if (pass.changed) {
+        // A live operation between steps can also release a reference
+        // after the cursor passed a candidate (for example a session
+        // rebound to another seat), which a deletion-free pass would
+        // otherwise miss. Probe once, inside this transaction, for any
+        // candidate that is eligible right now; if one exists, restart
+        // both scans instead of reporting done.
+        const eligibleSessions = this.db
+          .prepare(
+            `SELECT id FROM sessions
+             WHERE last_seen_at < ?
+               AND NOT EXISTS (SELECT 1 FROM chats WHERE a_session = sessions.id OR b_session = sessions.id)
+               AND NOT EXISTS (SELECT 1 FROM bans WHERE session_id = sessions.id)
+               AND NOT EXISTS (SELECT 1 FROM strikes WHERE session_id = sessions.id)
+             LIMIT ?`
+          )
+          .all(cutoff, limit + live.size) as Array<{ id: string }>;
+        const eligibleSeat = this.db
+          .prepare(
+            `SELECT 1 AS hit FROM seats
+             WHERE last_seen_at < ?
+               AND NOT EXISTS (SELECT 1 FROM sessions WHERE seat_id = seats.id)
+               AND NOT EXISTS (SELECT 1 FROM bans WHERE seat_id = seats.id)
+               AND NOT EXISTS (SELECT 1 FROM strikes WHERE seat_id = seats.id)
+               AND NOT EXISTS (SELECT 1 FROM chats WHERE a_seat = seats.id OR b_seat = seats.id)
+             LIMIT 1`
+          )
+          .get(cutoff);
+        const releasedBetweenSteps =
+          eligibleSeat !== undefined ||
+          eligibleSessions.some((row) => !live.has(row.id));
+        if (pass.changed || releasedBetweenSteps) {
           pass.sessionCursor = null;
           pass.sessionComplete = false;
           pass.seatCursor = null;
@@ -1417,12 +1482,15 @@ export class Store {
           pass.changed = false;
         } else {
           done = true;
-          this.cleanupPass = null;
         }
       }
       return { removed: chats.changes, done };
     });
-    return run();
+    const result = run();
+    // Commit the pass state only now that the transaction has succeeded;
+    // a thrown step leaves the previous state untouched for the retry.
+    this.cleanupPass = result.done ? null : nextPass;
+    return result;
   }
 
   /**

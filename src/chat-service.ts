@@ -1,6 +1,12 @@
 import { createHash, randomBytes, randomInt } from "node:crypto";
 import { verifyBotCheck } from "./bot-check.js";
-import { moderateText, type ModerationSettings } from "./moderation.js";
+import {
+  mergeWordLists,
+  moderateText,
+  validateWordLists,
+  type ModerationSettings,
+  type ModerationWordLists
+} from "./moderation.js";
 import { AdaptiveLimiter, TokenBucket } from "./rate-limit.js";
 import {
   PROTOCOL_VERSION,
@@ -13,7 +19,7 @@ import {
   type MessageView,
   type ServerMessage
 } from "./protocol.js";
-import type { MessageRecord, Store } from "./store.js";
+import type { MessageRecord, ReportSnapshotEntry, Store } from "./store.js";
 
 export interface Connection {
   id: string;
@@ -61,6 +67,10 @@ export interface ChatServiceOptions {
   rateLimitWindowMs: number;
   rateLimitMax: number;
   moderation: ModerationSettings;
+  /** Extra rules from the startup file. Admin edits live in the settings table. */
+  moderationWords?: ModerationWordLists;
+  /** Attach chat messages to a report only when the reporter asks and this is on. */
+  reportSnapshotEnabled?: boolean;
   perIpSessionLimit: number;
   perIpSessionWindowMs: number;
   botCheckDifficulty: number;
@@ -118,6 +128,9 @@ const FRAME_REFILL_PER_MS = 0.15;
 const MAX_MATCH_SCAN = 100;
 const MAX_PAIR_CHECKS = 1000;
 const COOLDOWN_MAP_LIMIT = 5000;
+const IP_WINDOW_MAP_LIMIT = 5000;
+const CODE_LOCK_MAP_LIMIT = 1000;
+const REPORT_SNAPSHOT_MESSAGES = 10;
 
 interface PendingWrite {
   chatId: string;
@@ -180,6 +193,7 @@ export class ChatService {
   // Backup-code failure state lives outside SessionState so a short reconnect cannot clear a lock.
   private readonly codeLocks = new Map<string, { failures: number; resetAt: number; last: number }>();
   private lastIpWindowSweep = 0;
+  private wordListsCache: { key: string; lists: ModerationWordLists } | null = null;
   private queue: string[] = [];
   private readonly pendingWrites: PendingWrite[] = [];
   private readonly pendingWriteKeys = new Map<string, PendingWrite>();
@@ -416,6 +430,11 @@ export class ChatService {
     for (const [ip, entry] of this.powFailures) {
       if (now - entry.last > POW_COST_WINDOW_MS) this.powFailures.delete(ip);
     }
+    while (this.powFailures.size >= COOLDOWN_MAP_LIMIT) {
+      const oldest = this.powFailures.keys().next();
+      if (oldest.done) break;
+      this.powFailures.delete(oldest.value);
+    }
   }
 
   private notePowFailure(ip: string, now: number): void {
@@ -428,6 +447,15 @@ export class ChatService {
     this.powFailures.set(ip, { count, last: now });
     // One metric row per failure burst, not one per wrong answer.
     if (count === 1) this.incrementMetricSafely("bot_check_failed", 1, now);
+  }
+
+  /** Drop the oldest IP window when the map reaches its cap. */
+  private capIpSessionWindows(): void {
+    while (this.ipSessionWindows.size > IP_WINDOW_MAP_LIMIT) {
+      const oldest = this.ipSessionWindows.keys().next();
+      if (oldest.done) break;
+      this.ipSessionWindows.delete(oldest.value);
+    }
   }
 
   private allowNewSessionFromIp(ip: string, now = this.clock.now()): boolean {
@@ -444,10 +472,12 @@ export class ChatService {
     const recent = (this.ipSessionWindows.get(ip) ?? []).filter((at) => at > windowStart);
     if (recent.length >= this.options.perIpSessionLimit) {
       this.ipSessionWindows.set(ip, recent);
+      this.capIpSessionWindows();
       return false;
     }
     recent.push(now);
     this.ipSessionWindows.set(ip, recent);
+    this.capIpSessionWindows();
     return true;
   }
 
@@ -999,10 +1029,11 @@ export class ChatService {
 
   /** Returns true when the message was blocked (and reports the reason to the sender). */
   private checkContent(session: SessionState, text: string, clientMsgId: string): boolean {
-    const settings = this.moderationSettings();
+    const stored = this.store.getSettings();
+    const settings = this.moderationSettings(stored);
     if (!settings.enabled) return false;
 
-    const hit = moderateText(text);
+    const hit = moderateText(text, this.activeWordLists(stored.moderation_words));
     if (!hit) return false;
 
     const now = this.clock.now();
@@ -1080,9 +1111,44 @@ export class ChatService {
     };
   }
 
-  private moderationSettings(): ModerationSettings {
+  /** Custom rules saved from the admin page. Empty when the admin list is unset. */
+  getAdminWordLists(): ModerationWordLists {
+    return this.adminWordLists(this.store.getSettings().moderation_words);
+  }
+
+  private adminWordLists(stored: string | undefined): ModerationWordLists {
+    if (!stored) return { severe: [], abuse: [] };
+    try {
+      const parsed = validateWordLists(JSON.parse(stored));
+      return parsed.ok ? parsed.lists : { severe: [], abuse: [] };
+    } catch {
+      return { severe: [], abuse: [] };
+    }
+  }
+
+  /** Rules from the startup file plus live admin edits. Cached until the admin list changes. */
+  private activeWordLists(storedAdminWords: string | undefined): ModerationWordLists {
+    const key = storedAdminWords ?? "";
+    if (this.wordListsCache?.key === key) return this.wordListsCache.lists;
+    const lists = mergeWordLists(
+      this.options.moderationWords ?? { severe: [], abuse: [] },
+      this.adminWordLists(storedAdminWords)
+    );
+    this.wordListsCache = { key, lists };
+    return lists;
+  }
+
+  /** Last few messages of a chat, labelled by side for the moderator. */
+  private buildReportSnapshot(chatId: string, reporterSessionId: string): ReportSnapshotEntry[] {
+    return this.store.getMessages(chatId, REPORT_SNAPSHOT_MESSAGES).map((message) => ({
+      seq: message.seq,
+      from: message.senderSession === reporterSessionId ? "reporter" : "reported",
+      text: message.body
+    }));
+  }
+
+  private moderationSettings(stored: Record<string, string> = this.store.getSettings()): ModerationSettings {
     const base = this.options.moderation;
-    const stored = this.store.getSettings();
 
     const enabledValue = stored.moderation_enabled;
     const enabled =
@@ -1265,6 +1331,10 @@ export class ChatService {
 
     // A message queued just before report must be written and delivered while the chat is still open.
     this.flushWrites();
+    const snapshot =
+      message.includeSnapshot && this.options.reportSnapshotEnabled
+        ? this.buildReportSnapshot(target.chatId, session.id)
+        : null;
     this.store.addReportWithBlock(
       {
         chatId: target.chatId,
@@ -1273,7 +1343,8 @@ export class ChatService {
         reporterSeat: session.seatId,
         reportedSeat: target.partnerSeatId,
         category: message.category,
-        note: message.note.replace(/\r\n/g, "\n").trim()
+        note: message.note.replace(/\r\n/g, "\n").trim(),
+        snapshot
       },
       session.id,
       target.partnerId
@@ -1287,6 +1358,11 @@ export class ChatService {
         const now = this.clock.now();
         for (const [seatId, until] of this.reportCooldowns) {
           if (until <= now) this.reportCooldowns.delete(seatId);
+        }
+        while (this.reportCooldowns.size >= COOLDOWN_MAP_LIMIT) {
+          const oldest = this.reportCooldowns.keys().next();
+          if (oldest.done) break;
+          this.reportCooldowns.delete(oldest.value);
         }
       }
       this.reportCooldowns.set(session.seatId, this.clock.now() + this.options.reportCooldownMs);
@@ -1380,11 +1456,16 @@ export class ChatService {
   }
 
   private pruneCodeLocks(now: number): void {
-    if (this.codeLocks.size < 1000) return;
+    if (this.codeLocks.size < CODE_LOCK_MAP_LIMIT) return;
     for (const [sessionId, entry] of this.codeLocks) {
       if ((entry.resetAt > 0 && now >= entry.resetAt) || now - entry.last > CODE_FAILURE_WINDOW_MS * 2) {
         this.codeLocks.delete(sessionId);
       }
+    }
+    while (this.codeLocks.size >= CODE_LOCK_MAP_LIMIT) {
+      const oldest = this.codeLocks.keys().next();
+      if (oldest.done) break;
+      this.codeLocks.delete(oldest.value);
     }
   }
 

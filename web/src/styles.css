@@ -782,6 +782,19 @@ h1 {
   color: var(--ink-soft);
 }
 
+.report-snapshot-label {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  margin-top: 10px;
+  font-size: 0.875rem;
+  color: var(--ink-soft);
+}
+
+.report-snapshot-label input {
+  margin-top: 2px;
+}
+
 .report-dialog select,
 .report-dialog textarea {
   width: 100%;

@@ -31,6 +31,8 @@ export async function startTestServer(overrides: Partial<Config> = {}): Promise<
     moderationEnabled: true,
     strikeLimit: 3,
     strikeWindowHours: 24,
+    moderationWordsFile: "",
+    reportSnapshotEnabled: false,
     adminToken: "",
     trustProxy: false,
     perIpMaxConnections: 1000,

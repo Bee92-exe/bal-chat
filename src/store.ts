@@ -59,6 +59,12 @@ export interface SessionRecordWithSeat extends SessionRecord {
   seatTokenHash: string | null;
 }
 
+export interface ReportSnapshotEntry {
+  seq: number;
+  from: "reporter" | "reported";
+  text: string;
+}
+
 export interface ReportRecord {
   id: string;
   chatId: string;
@@ -68,6 +74,7 @@ export interface ReportRecord {
   reportedSeat?: string;
   category: string;
   note: string;
+  snapshot?: ReportSnapshotEntry[] | null;
   createdAt: number;
 }
 
@@ -201,6 +208,7 @@ CREATE TABLE IF NOT EXISTS reports (
   reported_seat TEXT,
   category TEXT NOT NULL,
   note TEXT NOT NULL,
+  snapshot TEXT,
   created_at INTEGER NOT NULL
 );
 
@@ -254,7 +262,10 @@ CREATE INDEX IF NOT EXISTS idx_reports_reported ON reports(reported_session, cre
 `;
 
 const REPORT_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
+export const REPORT_SNAPSHOT_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
 const BAN_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
+/** Rows deleted per table in one cleanup step. Keeps each transaction short. */
+export const CLEANUP_BATCH_SIZE = 500;
 
 function hashToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
@@ -358,6 +369,9 @@ export class Store {
       }
       if (!hasColumn(reportColumns, "reported_seat")) {
         this.db.exec("ALTER TABLE reports ADD COLUMN reported_seat TEXT");
+      }
+      if (!hasColumn(reportColumns, "snapshot")) {
+        this.db.exec("ALTER TABLE reports ADD COLUMN snapshot TEXT");
       }
       this.db.exec(
         `UPDATE reports SET
@@ -998,10 +1012,12 @@ export class Store {
       record.reporterSeat ?? this.getSeatIdForSession(record.reporterSession) ?? record.reporterSession;
     const reportedSeat =
       record.reportedSeat ?? this.getSeatIdForSession(record.reportedSession) ?? record.reportedSession;
+    const snapshot =
+      record.snapshot && record.snapshot.length > 0 ? JSON.stringify(record.snapshot) : null;
     this.db
       .prepare(
-        `INSERT INTO reports (id, chat_id, reporter_session, reported_session, reporter_seat, reported_seat, category, note, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO reports (id, chat_id, reporter_session, reported_session, reporter_seat, reported_seat, category, note, snapshot, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         record.id,
@@ -1012,6 +1028,7 @@ export class Store {
         reportedSeat,
         record.category,
         record.note,
+        snapshot,
         record.createdAt
       );
     return record;
@@ -1060,23 +1077,35 @@ export class Store {
     reportedSession: string;
     category: string;
     note: string;
+    snapshot: ReportSnapshotEntry[] | null;
     createdAt: number;
   }> {
     const rows = this.db
       .prepare(
-        `SELECT id, chat_id, reporter_session, reported_session, category, note, created_at
+        `SELECT id, chat_id, reporter_session, reported_session, category, note, snapshot, created_at
          FROM reports ORDER BY created_at DESC LIMIT ?`
       )
       .all(limit) as Array<Record<string, unknown>>;
-    return rows.map((row) => ({
-      id: row.id as string,
-      chatId: row.chat_id as string,
-      reporterSession: row.reporter_session as string,
-      reportedSession: row.reported_session as string,
-      category: row.category as string,
-      note: row.note as string,
-      createdAt: row.created_at as number
-    }));
+    return rows.map((row) => {
+      let snapshot: ReportSnapshotEntry[] | null = null;
+      if (typeof row.snapshot === "string" && row.snapshot.length > 0) {
+        try {
+          snapshot = JSON.parse(row.snapshot) as ReportSnapshotEntry[];
+        } catch {
+          snapshot = null;
+        }
+      }
+      return {
+        id: row.id as string,
+        chatId: row.chat_id as string,
+        reporterSession: row.reporter_session as string,
+        reportedSession: row.reported_session as string,
+        category: row.category as string,
+        note: row.note as string,
+        snapshot,
+        createdAt: row.created_at as number
+      };
+    });
   }
 
   getAppeals(status?: string, limit = 100): Array<{
@@ -1241,47 +1270,90 @@ export class Store {
   }
 
   /**
-   * Delete ended chats older than the cutoff, then stale sessions and their safety rows.
-   * Reports and pause history use their own retention windows (30 days), and sessions
-   * with a live connection are never deleted. Returns chats removed.
+   * Delete one bounded batch per table. Call it again until done is true.
+   * Each step is short so the caller can yield to live sockets between steps.
    */
-  cleanup(cutoff: number, liveSessionIds: readonly string[] = []): number {
+  cleanupStep(
+    cutoff: number,
+    liveSessionIds: readonly string[] = [],
+    batchSize = CLEANUP_BATCH_SIZE
+  ): { removed: number; done: boolean } {
     const now = this.nowFn();
+    const limit = Math.max(1, Math.floor(batchSize));
     const run = this.db.transaction(() => {
-      const removed = this.db.prepare("DELETE FROM chats WHERE ended_at IS NOT NULL AND ended_at < ?").run(cutoff);
+      const chats = this.db
+        .prepare(
+          "DELETE FROM chats WHERE id IN (SELECT id FROM chats WHERE ended_at IS NOT NULL AND ended_at < ? LIMIT ?)"
+        )
+        .run(cutoff, limit);
       // Pause history backs the 30-day escalation window, so keep expired pauses for that long.
-      this.db.prepare("DELETE FROM bans WHERE expires_at < ?").run(now - BAN_KEEP_MS);
-      this.db.prepare("DELETE FROM reports WHERE created_at < ?").run(now - REPORT_KEEP_MS);
+      const bans = this.db
+        .prepare("DELETE FROM bans WHERE id IN (SELECT id FROM bans WHERE expires_at < ? LIMIT ?)")
+        .run(now - BAN_KEEP_MS, limit);
+      const reports = this.db
+        .prepare("DELETE FROM reports WHERE id IN (SELECT id FROM reports WHERE created_at < ? LIMIT ?)")
+        .run(now - REPORT_KEEP_MS, limit);
+      // Snapshots are short-lived: clear the message text after 7 days, but keep the report.
+      const snapshots = this.db
+        .prepare(
+          "UPDATE reports SET snapshot = NULL WHERE id IN (SELECT id FROM reports WHERE snapshot IS NOT NULL AND created_at < ? LIMIT ?)"
+        )
+        .run(now - REPORT_SNAPSHOT_KEEP_MS, limit);
 
       const live = [...new Set(liveSessionIds)];
       const liveClause = live.length > 0 ? `AND id NOT IN (${live.map(() => "?").join(", ")})` : "";
-      this.db
+      const sessions = this.db
         .prepare(
-          `DELETE FROM sessions
-           WHERE last_seen_at < ?
-             AND id NOT IN (SELECT a_session FROM chats UNION SELECT b_session FROM chats)
-             AND id NOT IN (SELECT session_id FROM bans)
-             AND id NOT IN (SELECT session_id FROM strikes)
-             ${liveClause}`
+          `DELETE FROM sessions WHERE id IN (
+             SELECT id FROM sessions
+             WHERE last_seen_at < ?
+               AND id NOT IN (SELECT a_session FROM chats UNION SELECT b_session FROM chats)
+               AND id NOT IN (SELECT session_id FROM bans)
+               AND id NOT IN (SELECT session_id FROM strikes)
+               ${liveClause}
+             LIMIT ?)`
         )
-        .run(cutoff, ...live);
+        .run(cutoff, ...live, limit);
 
       // Seats keep friends, backup codes, tokens, and recent safety rows. Drop only long-idle seats.
-      this.db
+      const seats = this.db
         .prepare(
-          `DELETE FROM seats
-           WHERE last_seen_at < ?
-             AND id NOT IN (SELECT seat_id FROM sessions WHERE seat_id IS NOT NULL)
-             AND id NOT IN (SELECT seat_id FROM bans WHERE seat_id IS NOT NULL)
-             AND id NOT IN (SELECT seat_id FROM strikes WHERE seat_id IS NOT NULL)
-             AND id NOT IN (SELECT a_seat FROM chats WHERE a_seat IS NOT NULL
-                            UNION SELECT b_seat FROM chats WHERE b_seat IS NOT NULL)`
+          `DELETE FROM seats WHERE id IN (
+             SELECT id FROM seats
+             WHERE last_seen_at < ?
+               AND id NOT IN (SELECT seat_id FROM sessions WHERE seat_id IS NOT NULL)
+               AND id NOT IN (SELECT seat_id FROM bans WHERE seat_id IS NOT NULL)
+               AND id NOT IN (SELECT seat_id FROM strikes WHERE seat_id IS NOT NULL)
+               AND id NOT IN (SELECT a_seat FROM chats WHERE a_seat IS NOT NULL
+                              UNION SELECT b_seat FROM chats WHERE b_seat IS NOT NULL)
+             LIMIT ?)`
         )
-        .run(cutoff);
-      return removed.changes;
-    });
+        .run(cutoff, limit);
 
+      const changes =
+        chats.changes +
+        bans.changes +
+        reports.changes +
+        snapshots.changes +
+        sessions.changes +
+        seats.changes;
+      return { removed: chats.changes, done: changes === 0 };
+    });
     return run();
+  }
+
+  /**
+   * Delete expired data in bounded batches until nothing is left. Reports and
+   * pause history use their own retention windows (30 days), and sessions with
+   * a live connection are never deleted. Returns chats removed.
+   */
+  cleanup(cutoff: number, liveSessionIds: readonly string[] = []): number {
+    let removed = 0;
+    for (;;) {
+      const step = this.cleanupStep(cutoff, liveSessionIds);
+      removed += step.removed;
+      if (step.done) return removed;
+    }
   }
 
   close(): void {

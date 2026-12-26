@@ -8,6 +8,8 @@ import { WebSocketServer, type WebSocket } from "ws";
 import { ADMIN_HTML, ADMIN_SCRIPT, ADMIN_STYLES } from "./admin-pages.js";
 import { ChatService, type Connection, type ConnectionState } from "./chat-service.js";
 import { loadConfig, type Config } from "./config.js";
+import { LoopLagMonitor } from "./loop-lag.js";
+import { readModerationWordFile, validateWordLists } from "./moderation.js";
 import { MAX_RAW_MESSAGE_LENGTH, PROTOCOL_VERSION, type ServerMessage } from "./protocol.js";
 import { AdaptiveLimiter, TokenBucket } from "./rate-limit.js";
 import { SAFETY_PAGES, SAFETY_STYLES } from "./safety-pages.js";
@@ -28,6 +30,9 @@ export interface BuiltApp {
   config: Config;
 }
 
+// Bytes queued for one socket before the server treats it as a slow consumer.
+const MAX_SOCKET_BACKLOG_BYTES = 1024 * 1024;
+
 const CSP = [
   "default-src 'self'",
   "script-src 'self'",
@@ -40,8 +45,37 @@ const CSP = [
   "frame-ancestors 'none'"
 ].join("; ");
 
+function memoryMb(): { rssMb: number; heapUsedMb: number } {
+  const usage = process.memoryUsage();
+  return {
+    rssMb: Math.round(usage.rss / 1048576),
+    heapUsedMb: Math.round(usage.heapUsed / 1048576)
+  };
+}
+
+// Close a socket that reads too slowly. A large send buffer would hold memory and data that the peer no longer wants.
+// Exported so tests can check the guard with a fake socket.
+export function sendSocket(ws: WebSocket, payload: ServerMessage): boolean {
+  if (ws.readyState !== ws.OPEN) return false;
+  if (ws.bufferedAmount > MAX_SOCKET_BACKLOG_BYTES) {
+    try {
+      ws.close(4008, "slow_consumer");
+    } catch {
+      // The socket may already be closed.
+    }
+    return false;
+  }
+  try {
+    ws.send(JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp> {
   const config = options.config ?? loadConfig();
+  const loopLag = new LoopLagMonitor();
   // Hide credentials if a request serializer ever logs headers. Bodies and tokens are not logged today.
   const loggerOption =
     options.logger === false
@@ -64,6 +98,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     bodyLimit: 64 * 1024
   });
 
+  // Custom rules from the startup file, if one is set. A bad path stops startup.
+  const moderationWords = config.moderationWordsFile
+    ? readModerationWordFile(resolve(config.moderationWordsFile))
+    : { severe: [], abuse: [] };
+
   const store = new Store(config.dbPath);
   // Single-process deployment: any chat still open from a crash cannot be resumed in memory.
   store.endAllActiveChats("server_restart");
@@ -78,6 +117,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       strikeLimit: config.strikeLimit,
       strikeWindowHours: config.strikeWindowHours
     },
+    moderationWords,
+    reportSnapshotEnabled: config.reportSnapshotEnabled,
     perIpSessionLimit: config.perIpSessionLimit,
     perIpSessionWindowMs: config.perIpSessionWindowMs,
     botCheckDifficulty: config.botCheckDifficulty,
@@ -99,6 +140,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   };
 
   app.addHook("onReady", async () => {
+    loopLag.start();
     // Bound slow HTTP requests. Upgraded sockets have their own heartbeat.
     app.server.requestTimeout = 20_000;
     app.server.headersTimeout = 15_000;
@@ -146,7 +188,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     maxMessageLength: config.messageMaxLength,
     maxRawMessageLength: MAX_RAW_MESSAGE_LENGTH,
     reconnectGraceMs: config.reconnectGraceMs,
-    retentionHours: config.retentionHours
+    retentionHours: config.retentionHours,
+    reportSnapshotEnabled: config.reportSnapshotEnabled
   }));
 
   // Shareable safety and privacy pages. They need no JavaScript and stay under the page CSP.
@@ -226,6 +269,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       ...service.getLiveStats(),
       pausedSeats: store.countActiveBans(),
       queuePaused: service.isQueuePaused(),
+      moderationWords: service.getAdminWordLists(),
+      eventLoopLag: loopLag.snapshot(),
+      memory: memoryMb(),
       settings: {
         moderationEnabled: readStoredBool(stored.moderation_enabled, config.moderationEnabled),
         strikeLimit: readStoredInt(stored.strike_limit, 1, 20, config.strikeLimit),
@@ -273,6 +319,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     if (!adminAllowed(request, reply)) return reply;
     const body = (request.body ?? {}) as Record<string, unknown>;
     const updates: Record<string, string> = {};
+    let wordCounts: { severe: number; abuse: number } | null = null;
 
     if (body.moderation_enabled !== undefined) {
       if (typeof body.moderation_enabled !== "boolean") {
@@ -326,12 +373,21 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       }
       updates.rate_limit_window_ms = String(body.rate_limit_window_ms);
     }
+    if (body.moderation_words !== undefined) {
+      const parsed = validateWordLists(body.moderation_words);
+      if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
+      updates.moderation_words = JSON.stringify(parsed.lists);
+      wordCounts = { severe: parsed.lists.severe.length, abuse: parsed.lists.abuse.length };
+    }
     if (Object.keys(updates).length === 0) {
       return reply.code(400).send({ error: "Send at least one setting." });
     }
     for (const [key, value] of Object.entries(updates)) store.setSetting(key, value);
     if (updates.queue_paused === "true") service.pauseQueue();
-    store.addAudit("admin", "settings.update", updates);
+    const auditDetail: Record<string, unknown> = { ...updates };
+    // Keep the audit row short when a large word list changes.
+    if (wordCounts) auditDetail.moderation_words = wordCounts;
+    store.addAudit("admin", "settings.update", auditDetail);
     return { ok: true, settings: updates };
   });
 
@@ -355,16 +411,6 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     const count = (ipConnections.get(ip) ?? 1) - 1;
     if (count <= 0) ipConnections.delete(ip);
     else ipConnections.set(ip, count);
-  };
-
-  const sendSocket = (ws: WebSocket, payload: ServerMessage): boolean => {
-    if (ws.readyState !== ws.OPEN) return false;
-    try {
-      ws.send(JSON.stringify(payload));
-      return true;
-    } catch {
-      return false;
-    }
   };
 
   const upgradeHandler = (request: IncomingMessage, socket: import("node:stream").Duplex, head: Buffer) => {
@@ -510,6 +556,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   // WebSockets are not tracked by the HTTP server, so they must be ended here
   // or app.close() would wait on them forever.
   app.addHook("preClose", async () => {
+    loopLag.stop();
     if (heartbeat) {
       clearInterval(heartbeat);
       heartbeat = undefined;

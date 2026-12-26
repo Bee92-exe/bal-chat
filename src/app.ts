@@ -55,8 +55,61 @@ function memoryMb(): { rssMb: number; heapUsedMb: number } {
 
 // Close a socket that reads too slowly. A large send buffer would hold memory and data that the peer no longer wants.
 // Exported so tests can check the guard with a fake socket.
-export function sendSocket(ws: WebSocket, payload: ServerMessage): boolean {
+//
+// A credential reply queued behind an over-limit backlog is the one frame
+// the client must not lose: the seat or backup code behind it is already
+// committed. Calling ws.close() at once would arm the ws close timer,
+// which destroys the socket after 30 seconds unless the close handshake
+// completes; a client draining the backlog more slowly than that would
+// lose the credential queued ahead of the close frame. So the close is
+// deferred until the backlog has fully drained, with a bounded deadline
+// after which the socket is closed anyway. While the close is pending no
+// further frame is queued, so repeated credential replies cannot grow the
+// backlog either; a refused backup code rolls back in the caller.
+const CREDENTIAL_CLOSE_POLL_MS = 250;
+const CREDENTIAL_CLOSE_DEADLINE_MS = 5 * 60_000;
+const pendingCredentialCloses = new WeakSet<WebSocket>();
+
+/** True while a credential-bearing backlog is draining before its close. */
+export function hasPendingCredentialClose(ws: WebSocket): boolean {
+  return pendingCredentialCloses.has(ws);
+}
+
+function scheduleCredentialClose(
+  ws: WebSocket,
+  pollMs: number,
+  deadlineMs: number
+): void {
+  pendingCredentialCloses.add(ws);
+  const deadline = Date.now() + deadlineMs;
+  const timer = setInterval(() => {
+    if (ws.readyState !== ws.OPEN) {
+      clearInterval(timer);
+      pendingCredentialCloses.delete(ws);
+      return;
+    }
+    if (ws.bufferedAmount > 0 && Date.now() < deadline) return;
+    clearInterval(timer);
+    pendingCredentialCloses.delete(ws);
+    try {
+      ws.close(4008, "slow_consumer");
+    } catch {
+      // The socket may already be closed.
+    }
+  }, pollMs);
+  timer.unref?.();
+}
+
+export function sendSocket(
+  ws: WebSocket,
+  payload: ServerMessage,
+  options: { credentialClosePollMs?: number; credentialCloseDeadlineMs?: number } = {}
+): boolean {
   if (ws.readyState !== ws.OPEN) return false;
+  // A credential close is already pending: queue nothing more behind the
+  // backlog, and do not close early, which would arm the close timer
+  // while the queued credential is still draining.
+  if (pendingCredentialCloses.has(ws)) return false;
   // Credential-bearing replies are small and one-time: the server has
   // already committed the new seat/backup code, and the browser can only
   // adopt it from this frame. Queue it ahead of any slow-consumer close
@@ -77,14 +130,14 @@ export function sendSocket(ws: WebSocket, payload: ServerMessage): boolean {
     ws.send(JSON.stringify(payload));
     // The credential is queued, so still report success (the caller must
     // not roll back the committed code), but a backlog that stays over
-    // the limit after it means this client is not keeping up: close now
-    // instead of letting repeated credential replies grow it further.
+    // the limit after it means this client is not keeping up: close once
+    // it has drained instead of letting the backlog grow further.
     if (credential && ws.bufferedAmount > MAX_SOCKET_BACKLOG_BYTES) {
-      try {
-        ws.close(4008, "slow_consumer");
-      } catch {
-        // The socket may already be closed.
-      }
+      scheduleCredentialClose(
+        ws,
+        options.credentialClosePollMs ?? CREDENTIAL_CLOSE_POLL_MS,
+        options.credentialCloseDeadlineMs ?? CREDENTIAL_CLOSE_DEADLINE_MS
+      );
     }
     return true;
   } catch {
@@ -564,6 +617,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
 
   heartbeat = setInterval(() => {
     for (const ws of wss.clients) {
+      // A socket draining a queued credential is closed by
+      // scheduleCredentialClose once its backlog empties (or at its
+      // deadline). Its ping would sit behind that backlog, so the
+      // heartbeat must not terminate it for a pong it cannot send yet.
+      if (hasPendingCredentialClose(ws)) {
+        alive.set(ws, true);
+        continue;
+      }
       if (alive.get(ws) === false) {
         ws.terminate();
         continue;

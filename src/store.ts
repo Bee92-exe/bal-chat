@@ -240,12 +240,15 @@ CREATE TABLE IF NOT EXISTS blocked_messages (
 CREATE INDEX IF NOT EXISTS idx_chats_a ON chats(a_session, ended_at);
 CREATE INDEX IF NOT EXISTS idx_chats_b ON chats(b_session, ended_at);
 CREATE INDEX IF NOT EXISTS idx_chats_ended ON chats(ended_at);
+CREATE INDEX IF NOT EXISTS idx_chats_ended_id ON chats(ended_at, id);
 CREATE INDEX IF NOT EXISTS idx_messages_chat_seq ON messages(chat_id, seq);
 CREATE INDEX IF NOT EXISTS idx_strikes_session ON strikes(session_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_bans_session ON bans(session_id, expires_at);
+CREATE INDEX IF NOT EXISTS idx_bans_expires ON bans(expires_at, id);
 CREATE INDEX IF NOT EXISTS idx_blocks_blocker_seat ON seat_blocks(blocker_seat);
 CREATE INDEX IF NOT EXISTS idx_blocks_blocked ON blocks(blocked_session);
 CREATE INDEX IF NOT EXISTS idx_reports_created ON reports(created_at);
+CREATE INDEX IF NOT EXISTS idx_reports_created_id ON reports(created_at, id);
 CREATE INDEX IF NOT EXISTS idx_seat_tokens_seat ON seat_tokens(seat_id);
 CREATE INDEX IF NOT EXISTS idx_friend_requests_to ON friend_requests(to_seat);
 CREATE INDEX IF NOT EXISTS idx_friendships_b ON friendships(b_seat);
@@ -501,7 +504,12 @@ export class Store {
     this.db
       .prepare("UPDATE sessions SET seat_id = ?, seat_token_hash = ? WHERE id = ?")
       .run(seatId, seatToken ? hashToken(seatToken) : null, sessionId);
-    if (current && current.seat_id !== seatId) this.referenceVersion += 1;
+    // Only a rebind releases an old seat cleanup may have passed. A first
+    // assignment (seat_id NULL) releases nothing, so it must not restart
+    // verification passes under a steady stream of new sessions.
+    if (current && current.seat_id !== null && current.seat_id !== seatId) {
+      this.referenceVersion += 1;
+    }
   }
 
   // --- Comfort: seats, backup codes, friends --------------------------------
@@ -1315,15 +1323,29 @@ export class Store {
       // message of each chat in one step, however many there are. A chat
       // is only deleted once no messages remain, so the cascade can
       // never fire here.
-      const messages = this.db
+      // Walk a bounded window of the oldest expired chats first (the
+      // (ended_at, id) index makes this traversal index-ordered even when
+      // many chats share an ended_at, as endAllActiveChats produces),
+      // then drain each candidate's messages through the (chat_id, seq)
+      // index. Joining and sorting every expired chat's messages before
+      // LIMIT would repeat that sort for every batch.
+      const candidateChats = this.db
         .prepare(
-          `DELETE FROM messages WHERE id IN (
-             SELECT messages.id FROM messages JOIN chats ON chats.id = messages.chat_id
-             WHERE chats.ended_at IS NOT NULL AND chats.ended_at < ?
-             ORDER BY chats.ended_at, chats.id, messages.seq
-             LIMIT ?)`
+          `SELECT id FROM chats
+           WHERE ended_at IS NOT NULL AND ended_at < ?
+           ORDER BY ended_at, id
+           LIMIT ?`
         )
-        .run(cutoff, limit);
+        .all(cutoff, limit) as Array<{ id: string }>;
+      const deleteMessages = this.db.prepare(
+        `DELETE FROM messages WHERE id IN (
+           SELECT id FROM messages WHERE chat_id = ? ORDER BY seq LIMIT ?)`
+      );
+      let messagesRemoved = 0;
+      for (const candidate of candidateChats) {
+        if (messagesRemoved >= limit) break;
+        messagesRemoved += deleteMessages.run(candidate.id, limit - messagesRemoved).changes;
+      }
       // Bound the candidate window before the message check, so a step
       // never examines every remaining expired chat while messages
       // drain. Candidates are the oldest expired chats, the same window
@@ -1342,10 +1364,14 @@ export class Store {
         .run(cutoff, limit);
       // Pause history backs the 30-day escalation window, so keep expired pauses for that long.
       const bans = this.db
-        .prepare("DELETE FROM bans WHERE id IN (SELECT id FROM bans WHERE expires_at < ? LIMIT ?)")
+        .prepare(
+          "DELETE FROM bans WHERE id IN (SELECT id FROM bans WHERE expires_at < ? ORDER BY expires_at, id LIMIT ?)"
+        )
         .run(now - BAN_KEEP_MS, limit);
       const reports = this.db
-        .prepare("DELETE FROM reports WHERE id IN (SELECT id FROM reports WHERE created_at < ? LIMIT ?)")
+        .prepare(
+          "DELETE FROM reports WHERE id IN (SELECT id FROM reports WHERE created_at < ? ORDER BY created_at, id LIMIT ?)"
+        )
         .run(now - REPORT_KEEP_MS, limit);
 
       const live = new Set(liveSessionIds);
@@ -1456,7 +1482,7 @@ export class Store {
       }
 
       const changes =
-        messages.changes +
+        messagesRemoved +
         chats.changes +
         bans.changes +
         reports.changes +

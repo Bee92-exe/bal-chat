@@ -138,14 +138,22 @@ async function adminOverview(signal?: AbortSignal): Promise<Record<string, unkno
   );
   const onAbort = (): void => controller.abort(signal?.reason);
   signal?.addEventListener("abort", onAbort, { once: true });
+  let completed = false;
   try {
     const response = await fetch(target, {
       headers: { Authorization: `Bearer ${adminToken}` },
       signal: controller.signal
     });
     if (!response.ok) throw new Error(`Admin overview failed with status ${response.status}`);
-    return (await response.json()) as Record<string, unknown>;
+    const overview = (await response.json()) as Record<string, unknown>;
+    completed = true;
+    return overview;
   } finally {
+    // A non-2xx or unparseable response can leave its body open. Abort
+    // before removing the timer and the caller's listener, so that body
+    // cannot keep the process alive after the summary is printed. A
+    // successful read keeps its deadline for the whole body.
+    if (!completed) controller.abort();
     clearTimeout(timer);
     signal?.removeEventListener("abort", onAbort);
   }
@@ -236,7 +244,17 @@ async function main(): Promise<void> {
 
   const lag = new LoopLagMonitor();
   lag.start();
-  const samples: Array<{ rssMb: number; heapUsedMb: number }> = [];
+  // Aggregate as samples arrive instead of retaining the series: a long
+  // or frequently sampled run must not spread every sample into
+  // Math.min/Math.max (argument-limit throw) before printing results.
+  interface MemoryAggregate {
+    count: number;
+    first: { rssMb: number; heapUsedMb: number };
+    last: { rssMb: number; heapUsedMb: number };
+    min: { rssMb: number; heapUsedMb: number };
+    max: { rssMb: number; heapUsedMb: number };
+  }
+  let memoryAggregate: MemoryAggregate | null = null;
   let sampler: ReturnType<typeof setInterval> | undefined;
   const sampleAbort = new AbortController();
   if (adminToken && adminOverviewOptIn) {
@@ -253,7 +271,29 @@ async function main(): Promise<void> {
         typeof memory.heapUsedMb === "number" &&
         Number.isFinite(memory.heapUsedMb)
       ) {
-        samples.push({ rssMb: memory.rssMb, heapUsedMb: memory.heapUsedMb });
+        const sample = { rssMb: memory.rssMb, heapUsedMb: memory.heapUsedMb };
+        if (!memoryAggregate) {
+          memoryAggregate = {
+            count: 1,
+            first: sample,
+            last: sample,
+            min: { ...sample },
+            max: { ...sample }
+          };
+        } else {
+          memoryAggregate.count += 1;
+          memoryAggregate.last = sample;
+          memoryAggregate.min.rssMb = Math.min(memoryAggregate.min.rssMb, sample.rssMb);
+          memoryAggregate.min.heapUsedMb = Math.min(
+            memoryAggregate.min.heapUsedMb,
+            sample.heapUsedMb
+          );
+          memoryAggregate.max.rssMb = Math.max(memoryAggregate.max.rssMb, sample.rssMb);
+          memoryAggregate.max.heapUsedMb = Math.max(
+            memoryAggregate.max.heapUsedMb,
+            sample.heapUsedMb
+          );
+        }
       }
     };
     // Best effort, like the later samples: the admin overview is optional
@@ -285,14 +325,15 @@ async function main(): Promise<void> {
     lag.stop();
   }
 
+  const aggregate = memoryAggregate as MemoryAggregate | null;
   const summary = (key: "rssMb" | "heapUsedMb") =>
-    samples.length === 0
+    !aggregate
       ? null
       : {
-          first: samples[0]![key],
-          last: samples[samples.length - 1]![key],
-          min: Math.min(...samples.map((sample) => sample[key])),
-          max: Math.max(...samples.map((sample) => sample[key]))
+          first: aggregate.first[key],
+          last: aggregate.last[key],
+          min: aggregate.min[key],
+          max: aggregate.max[key]
         };
 
   console.log(
@@ -310,10 +351,13 @@ async function main(): Promise<void> {
               "ADMIN_TOKEN is set but ADMIN_OVERVIEW is not 1, so the token was not sent."
           }
         : {}),
-      serverMemoryMb:
-        samples.length === 0
-          ? null
-          : { samples: samples.length, rss: summary("rssMb"), heapUsed: summary("heapUsedMb") }
+      serverMemoryMb: !aggregate
+        ? null
+        : {
+            samples: aggregate.count,
+            rss: summary("rssMb"),
+            heapUsed: summary("heapUsedMb")
+          }
     })
   );
   await sleep(100);

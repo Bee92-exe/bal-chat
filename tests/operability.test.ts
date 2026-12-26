@@ -1,6 +1,6 @@
 import WebSocket, { WebSocketServer } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
-import { sendSocket } from "../src/app.js";
+import { hasPendingCredentialClose, sendSocket } from "../src/app.js";
 import { startTestServer, type TestServer } from "./helpers.js";
 
 describe("operability", () => {
@@ -326,10 +326,20 @@ describe("operability", () => {
       expect(
         sendSocket(serverSocket, { type: "seat_restored", seatToken: "recovered-token" })
       ).toBe(true);
-      // Ordinary traffic still trips the slow-consumer guard.
+      // The credential send alone schedules the slow-consumer close, but
+      // does not start it while the backlog is still stuck: starting the
+      // close now would arm the ws close timer, and a drain slower than
+      // that timer would destroy the socket with the credential still
+      // queued. No ordinary send is needed (or allowed) to trigger it.
+      expect(serverSocket.readyState).toBe(WebSocket.OPEN);
+      expect(hasPendingCredentialClose(serverSocket)).toBe(true);
       expect(
         sendSocket(serverSocket, { type: "error", code: "bad_message", message: "late" })
       ).toBe(false);
+      expect(
+        sendSocket(serverSocket, { type: "backup_code", code: "another-code" })
+      ).toBe(false);
+      expect(serverSocket.readyState).toBe(WebSocket.OPEN);
 
       const received: string[] = [];
       client.on("message", (data) => {
@@ -346,10 +356,129 @@ describe("operability", () => {
       (client as unknown as { _socket: { resume(): void } })._socket.resume();
       await expect(closed).resolves.toEqual({ code: 4008, reason: "slow_consumer" });
       expect(received).toContain("seat_restored");
+      expect(hasPendingCredentialClose(serverSocket)).toBe(false);
     } finally {
       client.terminate();
       for (const ws of wss.clients) ws.terminate();
       await new Promise<void>((resolve) => wss.close(() => resolve()));
     }
   }, 30_000);
+
+  it("closes a credential backlog at its deadline even if it never drains", async () => {
+    // Fake socket: the backlog never empties, so only the bounded
+    // deadline can close it. A close started at queue time would also
+    // pass a plain closure check, so assert it stays open first.
+    const sent: string[] = [];
+    const closes: Array<{ code: number; reason: string }> = [];
+    const fake = {
+      OPEN: 1,
+      readyState: 1,
+      bufferedAmount: 2 * 1024 * 1024,
+      send(data: string) {
+        sent.push(data);
+      },
+      close(code: number, reason: string) {
+        closes.push({ code, reason });
+        this.readyState = 2;
+      }
+    };
+    expect(
+      sendSocket(fake as never, { type: "backup_code", code: "only-copy" }, {
+        credentialClosePollMs: 5,
+        credentialCloseDeadlineMs: 40
+      })
+    ).toBe(true);
+    expect(sent).toHaveLength(1);
+    expect(closes).toEqual([]);
+    expect(hasPendingCredentialClose(fake as never)).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(closes).toEqual([{ code: 4008, reason: "slow_consumer" }]);
+    expect(hasPendingCredentialClose(fake as never)).toBe(false);
+  });
+
+  it("does not restart cleanup verification for an initial seat assignment", async () => {
+    server = await startTestServer();
+    const now = Date.now();
+    // A retained seat (referenced by its session) keeps the seat scan
+    // busy; a second session has no seat yet, as a fresh hello leaves it.
+    const retainedSeat = server.store.createSeat(now - 10_000).seat;
+    const holder = server.store.createSession(now - 10_000).session;
+    server.store.setSessionSeat(holder.id, retainedSeat.id);
+    const fresh = server.store.createSession(now - 9_000).session;
+    // Recent, so cleanup does not delete it before the assignment.
+    const freshSeat = server.store.createSeat(now).seat;
+    const cutoff = now - 500;
+
+    // Walk into the verification pass first (batch of 1 over two
+    // sessions and two seats, then the restart step), so the assignment
+    // lands where an invalidation would force another whole walk.
+    let step = server.store.cleanupStep(cutoff, [holder.id, fresh.id], 1);
+    step = server.store.cleanupStep(cutoff, [holder.id, fresh.id], 1);
+    step = server.store.cleanupStep(cutoff, [holder.id, fresh.id], 1);
+    // First assignment releases no old seat, so it must not invalidate
+    // the pass. If it did, verification would restart and cleanup would
+    // need extra steps beyond the bounded walks below.
+    server.store.setSessionSeat(fresh.id, freshSeat.id);
+    let steps = 3;
+    let guard = 0;
+    while (!step.done && guard < 50) {
+      step = server.store.cleanupStep(cutoff, [holder.id, fresh.id], 1);
+      steps += 1;
+      guard += 1;
+    }
+    expect(step.done).toBe(true);
+    const remainingSeats = (
+      server.store.db.prepare("SELECT id FROM seats").all() as Array<{ id: string }>
+    ).map((row) => row.id);
+    expect(remainingSeats).toContain(retainedSeat.id);
+    expect(remainingSeats).toContain(freshSeat.id);
+    // Record the step count so a reverted invalidation (extra restarted
+    // verification walk) fails here instead of passing silently.
+    expect(steps).toBe(6);
+  });
+
+  it("drains expired messages oldest chat first when chats share an end time", async () => {
+    server = await startTestServer();
+    const now = Date.now();
+    const a = server.store.createSession(now).session;
+    const b = server.store.createSession(now).session;
+    // Same ended_at for both chats, as endAllActiveChats produces. The
+    // bounded candidate walk must still drain in (ended_at, id) order.
+    const chatIds: string[] = [];
+    for (let i = 0; i < 2; i += 1) {
+      const chat = server.store.createChat(a.id, b.id, null, null, now - 2_000);
+      chatIds.push(chat.id);
+      for (let seq = 1; seq <= 3; seq += 1) {
+        server.store.db
+          .prepare(
+            "INSERT INTO messages (id, chat_id, sender_session, client_msg_id, body, seq, created_at) VALUES (?, ?, ?, ?, 'hi', ?, ?)"
+          )
+          .run(`shared-${i}-${seq}`, chat.id, a.id, `shared-client-${i}-${seq}`, seq, now - 1_500);
+      }
+      server.store.endChat(chat.id, "left", now - 1_000);
+    }
+    const [oldestChatId] = [...chatIds].sort();
+    const countFor = (chatId: string): number =>
+      (
+        server!.store.db
+          .prepare("SELECT COUNT(*) AS n FROM messages WHERE chat_id = ?")
+          .get(chatId) as { n: number }
+      ).n;
+
+    // Batch of 2 drains the oldest candidate chat's messages first.
+    server.store.cleanupStep(now - 500, [], 2);
+    expect(countFor(oldestChatId!)).toBe(1);
+    for (const chatId of chatIds) {
+      if (chatId !== oldestChatId) expect(countFor(chatId)).toBe(3);
+    }
+    let step = server.store.cleanupStep(now - 500, [], 2);
+    let guard = 0;
+    while (!step.done && guard < 50) {
+      step = server.store.cleanupStep(now - 500, [], 2);
+      guard += 1;
+    }
+    expect(step.done).toBe(true);
+    expect(countFor(chatIds[0]!)).toBe(0);
+    expect(countFor(chatIds[1]!)).toBe(0);
+  });
 });

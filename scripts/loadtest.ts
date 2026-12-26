@@ -194,12 +194,24 @@ async function readAdminOverview(): Promise<AdminOverview | null> {
       "ADMIN_TOKEN is only sent over https:// to remote hosts. Use an https:// URL or a loopback address."
     );
   }
-  const response = await fetch(target, {
-    headers: { Authorization: `Bearer ${adminToken}` },
-    signal: AbortSignal.timeout(timeoutMs)
-  });
-  if (!response.ok) throw new Error(`Admin overview failed with status ${response.status}`);
-  return (await response.json()) as AdminOverview;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let completed = false;
+  try {
+    const response = await fetch(target, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+      signal: controller.signal
+    });
+    if (!response.ok) throw new Error(`Admin overview failed with status ${response.status}`);
+    const overview = (await response.json()) as AdminOverview;
+    completed = true;
+    return overview;
+  } finally {
+    // Abort an unread or unparseable body before removing its deadline,
+    // so its socket cannot keep the process alive after the report.
+    if (!completed) controller.abort();
+    clearTimeout(timer);
+  }
 }
 
 /** Admin telemetry must never suppress the chat report after the work ran. */

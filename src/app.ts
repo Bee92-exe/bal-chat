@@ -145,6 +145,34 @@ export function sendSocket(
   }
 }
 
+/**
+ * Route one inbound frame, unless the socket is draining a queued
+ * credential before its deferred close. Such a socket is terminal: no
+ * reply can be queued behind the backlog, so routing a frame could
+ * commit state the client never learns about (a different-seat backup
+ * redemption creating a token whose seat_restored is refused, or a find
+ * matching a healthy peer to someone who cannot receive the matched
+ * frame). Refusing every frame keeps the queued credential and its
+ * deferred close unchanged; the client retries after reconnecting.
+ */
+export function routeInboundFrame(
+  ws: WebSocket,
+  data: string,
+  isBinary: boolean,
+  route: (raw: string) => void
+): void {
+  if (pendingCredentialCloses.has(ws)) return;
+  if (isBinary) {
+    sendSocket(ws, {
+      type: "error",
+      code: "bad_message",
+      message: "Send text JSON messages only."
+    });
+    return;
+  }
+  route(data);
+}
+
 export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp> {
   const config = options.config ?? loadConfig();
   const loopLag = new LoopLagMonitor();
@@ -598,15 +626,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     const state: ConnectionState = service.attach(connection);
 
     ws.on("message", (data, isBinary) => {
-      if (isBinary) {
-        sendSocket(ws, {
-          type: "error",
-          code: "bad_message",
-          message: "Send text JSON messages only."
-        });
-        return;
-      }
-      service.handleRaw(state, data.toString());
+      routeInboundFrame(ws, data.toString(), isBinary, (raw) =>
+        service.handleRaw(state, raw)
+      );
     });
 
     ws.on("close", () => service.detach(state));

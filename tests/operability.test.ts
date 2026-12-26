@@ -1,6 +1,10 @@
 import WebSocket, { WebSocketServer } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
-import { hasPendingCredentialClose, sendSocket } from "../src/app.js";
+import {
+  hasPendingCredentialClose,
+  routeInboundFrame,
+  sendSocket
+} from "../src/app.js";
 import { startTestServer, type TestServer } from "./helpers.js";
 
 describe("operability", () => {
@@ -365,36 +369,124 @@ describe("operability", () => {
   }, 30_000);
 
   it("closes a credential backlog at its deadline even if it never drains", async () => {
-    // Fake socket: the backlog never empties, so only the bounded
-    // deadline can close it. A close started at queue time would also
-    // pass a plain closure check, so assert it stays open first.
-    const sent: string[] = [];
-    const closes: Array<{ code: number; reason: string }> = [];
-    const fake = {
-      OPEN: 1,
-      readyState: 1,
-      bufferedAmount: 2 * 1024 * 1024,
-      send(data: string) {
-        sent.push(data);
-      },
-      close(code: number, reason: string) {
-        closes.push({ code, reason });
-        this.readyState = 2;
+    // Real socket pair with reads paused and the server socket corked,
+    // so the backlog never empties and only the bounded deadline can
+    // close it. A close started on the first poll would also pass a
+    // plain closure check, so assert the socket is still open, with
+    // the close still pending, after several polls before the deadline.
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => wss.once("listening", resolve));
+    const address = wss.address();
+    if (!address || typeof address === "string") throw new Error("No test port.");
+    const client = new WebSocket(`ws://127.0.0.1:${address.port}`);
+    try {
+      const serverSocket = await new Promise<WebSocket>((resolve) => {
+        wss.once("connection", (ws) => resolve(ws));
+      });
+      await new Promise<void>((resolve) => client.once("open", resolve));
+      (client as unknown as { _socket: { pause(): void } })._socket.pause();
+      (serverSocket as unknown as { _socket: { cork(): void } })._socket.cork();
+      const filler = JSON.stringify({
+        type: "error",
+        code: "bad_message",
+        message: "x".repeat(16 * 1024)
+      });
+      for (let i = 0; i < 2000 && serverSocket.bufferedAmount <= 1024 * 1024; i += 1) {
+        serverSocket.send(filler);
       }
-    };
-    expect(
-      sendSocket(fake as never, { type: "backup_code", code: "only-copy" }, {
-        credentialClosePollMs: 5,
-        credentialCloseDeadlineMs: 40
-      })
-    ).toBe(true);
-    expect(sent).toHaveLength(1);
-    expect(closes).toEqual([]);
-    expect(hasPendingCredentialClose(fake as never)).toBe(true);
-    await new Promise((resolve) => setTimeout(resolve, 120));
-    expect(closes).toEqual([{ code: 4008, reason: "slow_consumer" }]);
-    expect(hasPendingCredentialClose(fake as never)).toBe(false);
-  });
+      expect(serverSocket.bufferedAmount).toBeGreaterThan(1024 * 1024);
+      expect(
+        sendSocket(serverSocket, { type: "backup_code", code: "only-copy" }, {
+          credentialClosePollMs: 5,
+          credentialCloseDeadlineMs: 200
+        })
+      ).toBe(true);
+      expect(hasPendingCredentialClose(serverSocket)).toBe(true);
+
+      let clientClosed = false;
+      const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+        client.once("close", (code, reason) => {
+          clientClosed = true;
+          resolve({ code, reason: reason.toString() });
+        });
+      });
+      // Several 5 ms polls pass with the backlog still blocked, well
+      // before the 200 ms deadline: no close may start yet.
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(serverSocket.readyState).toBe(WebSocket.OPEN);
+      expect(hasPendingCredentialClose(serverSocket)).toBe(true);
+      expect(clientClosed).toBe(false);
+
+      // Past the deadline the close starts even though nothing drained.
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      expect(hasPendingCredentialClose(serverSocket)).toBe(false);
+      expect(serverSocket.readyState).not.toBe(WebSocket.OPEN);
+      (serverSocket as unknown as { _socket: { uncork(): void } })._socket.uncork();
+      (client as unknown as { _socket: { resume(): void } })._socket.resume();
+      await expect(closed).resolves.toEqual({ code: 4008, reason: "slow_consumer" });
+    } finally {
+      client.terminate();
+      for (const ws of wss.clients) ws.terminate();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    }
+  }, 30_000);
+
+  it("refuses inbound frames while a credential close is pending", async () => {
+    // A draining socket can queue no reply, so routing its frames could
+    // commit state the client never learns about: a different-seat
+    // backup redemption would create a token whose seat_restored is
+    // refused, and a find could match a healthy peer to this socket.
+    // Frames route normally before the close is pending, and none
+    // route after it.
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => wss.once("listening", resolve));
+    const address = wss.address();
+    if (!address || typeof address === "string") throw new Error("No test port.");
+    const client = new WebSocket(`ws://127.0.0.1:${address.port}`);
+    try {
+      const serverSocket = await new Promise<WebSocket>((resolve) => {
+        wss.once("connection", (ws) => resolve(ws));
+      });
+      await new Promise<void>((resolve) => client.once("open", resolve));
+      const routed: string[] = [];
+      const route = (raw: string): void => {
+        routed.push(raw);
+      };
+      routeInboundFrame(serverSocket, JSON.stringify({ type: "find" }), false, route);
+      expect(routed).toHaveLength(1);
+
+      (client as unknown as { _socket: { pause(): void } })._socket.pause();
+      (serverSocket as unknown as { _socket: { cork(): void } })._socket.cork();
+      const filler = JSON.stringify({
+        type: "error",
+        code: "bad_message",
+        message: "x".repeat(16 * 1024)
+      });
+      for (let i = 0; i < 2000 && serverSocket.bufferedAmount <= 1024 * 1024; i += 1) {
+        serverSocket.send(filler);
+      }
+      expect(
+        sendSocket(serverSocket, { type: "seat_restored", seatToken: "queued-token" })
+      ).toBe(true);
+      expect(hasPendingCredentialClose(serverSocket)).toBe(true);
+
+      routeInboundFrame(
+        serverSocket,
+        JSON.stringify({ type: "backup_redeem", code: "ABCD-EFGH-IJKL-MNOP" }),
+        false,
+        route
+      );
+      routeInboundFrame(serverSocket, JSON.stringify({ type: "find" }), false, route);
+      routeInboundFrame(serverSocket, "binary", true, route);
+      expect(routed).toHaveLength(1);
+      expect(serverSocket.readyState).toBe(WebSocket.OPEN);
+      expect(hasPendingCredentialClose(serverSocket)).toBe(true);
+    } finally {
+      client.terminate();
+      for (const ws of wss.clients) ws.terminate();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    }
+  }, 30_000);
 
   it("does not restart cleanup verification for an initial seat assignment", async () => {
     server = await startTestServer();
@@ -435,6 +527,51 @@ describe("operability", () => {
     // Record the step count so a reverted invalidation (extra restarted
     // verification walk) fails here instead of passing silently.
     expect(steps).toBe(6);
+  });
+
+  it("bounds cleanup verification restarts under continual seat rebinds", async () => {
+    server = await startTestServer();
+    const now = Date.now();
+    // Both seats are retained by strikes, so no pass deletes anything;
+    // the only reason to restart verification is the session rebinding
+    // between steps. Without a bound that restarts for ever and the
+    // cutoff never finishes, blocking every later cleanup run.
+    const seatA = server.store.createSeat(now - 10_000).seat;
+    const seatB = server.store.createSeat(now - 9_000).seat;
+    const session = server.store.createSession(now - 10_000).session;
+    for (const [index, seat] of [seatA, seatB].entries()) {
+      server.store.db
+        .prepare(
+          "INSERT INTO strikes (id, session_id, seat_id, tier, category, created_at) VALUES (?, NULL, ?, 1, 'test', ?)"
+        )
+        .run(`rebind-strike-${index}`, seat.id, now - 9_000);
+    }
+    server.store.setSessionSeat(session.id, seatA.id);
+    const cutoff = now - 500;
+
+    let step = server.store.cleanupStep(cutoff, [session.id], 1);
+    let steps = 1;
+    let onA = true;
+    while (!step.done && steps < 100) {
+      onA = !onA;
+      server.store.setSessionSeat(session.id, onA ? seatA.id : seatB.id);
+      step = server.store.cleanupStep(cutoff, [session.id], 1);
+      steps += 1;
+    }
+    expect(step.done).toBe(true);
+    // Initial pass plus a bounded number of verification restarts, each
+    // a few bounded steps over one session and two seats.
+    expect(steps).toBeLessThanOrEqual(24);
+
+    // The next run, with a fresh cutoff and no rebinds, proceeds and
+    // finishes instead of inheriting the interrupted verification.
+    step = server.store.cleanupStep(now, [session.id], 1);
+    let guard = 0;
+    while (!step.done && guard < 50) {
+      step = server.store.cleanupStep(now, [session.id], 1);
+      guard += 1;
+    }
+    expect(step.done).toBe(true);
   });
 
   it("drains expired messages oldest chat first when chats share an end time", async () => {

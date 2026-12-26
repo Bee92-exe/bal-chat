@@ -262,6 +262,15 @@ const REPORT_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
 const BAN_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
 /** Rows deleted per table in one cleanup step. Keeps each transaction short. */
 export const CLEANUP_BATCH_SIZE = 500;
+/**
+ * Verification restarts allowed for seat rebinds alone. Ordinary rebinds
+ * during every pass must not keep one cutoff alive for ever (the caller
+ * skips later runs while this one is unfinished, so newer expiries would
+ * never enter a cutoff): after this many restarts the run finishes and
+ * any seat released too late for its cursor is caught by the next run's
+ * fresh cutoff instead.
+ */
+const MAX_CLEANUP_VERSION_RESTARTS = 3;
 
 function hashToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
@@ -306,6 +315,10 @@ interface CleanupPass {
   // when the reference version stayed put for the whole pass.
   verification: boolean;
   versionAtStart: number;
+  // Restarts caused only by a reference-version change during a
+  // deletion-free verification pass; bounded so continual rebinds
+  // cannot restart verification without limit.
+  versionRestarts: number;
 }
 
 export class Store {
@@ -1396,7 +1409,8 @@ export class Store {
               seatComplete: false,
               changed: false,
               verification: false,
-              versionAtStart: this.referenceVersion
+              versionAtStart: this.referenceVersion,
+              versionRestarts: 0
             };
       nextPass = pass;
       const sessionAfter = pass.sessionCursor;
@@ -1503,11 +1517,22 @@ export class Store {
         // re-walks retained rows in bounded steps, unlike a final
         // eligibility query, whose LIMIT bounds rows returned rather
         // than rows examined.
+        const versionChanged = pass.versionAtStart !== this.referenceVersion;
+        // A deletion-free verification pass interrupted only by rebinds
+        // restarts a bounded number of times. Past that bound this run
+        // finishes anyway: a seat released after its cursor passed is
+        // still idle at the next run, whose fresh cutoff examines it,
+        // while holding this cutoff open would block that run entirely.
+        const rebindOnlyRestart =
+          pass.verification && !pass.changed && versionChanged;
         if (
           pass.changed ||
           !pass.verification ||
-          pass.versionAtStart !== this.referenceVersion
+          (versionChanged &&
+            (!rebindOnlyRestart ||
+              pass.versionRestarts < MAX_CLEANUP_VERSION_RESTARTS))
         ) {
+          if (rebindOnlyRestart) pass.versionRestarts += 1;
           pass.sessionCursor = null;
           pass.sessionComplete = false;
           pass.seatCursor = null;

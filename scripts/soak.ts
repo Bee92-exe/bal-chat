@@ -235,7 +235,7 @@ async function main(): Promise<void> {
     await takeSample().catch((error: unknown) => {
       console.error(
         `Admin overview sampling unavailable, continuing soak without it: ${
-          error instanceof Error ? error.message : error
+          error instanceof Error ? error.message : String(error)
         }`
       );
     });
@@ -291,6 +291,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : error);
+  console.error(error instanceof Error ? error.message : String(error));
   process.exit(1);
 });

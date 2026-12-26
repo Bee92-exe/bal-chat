@@ -291,6 +291,15 @@ function toBan(row: Record<string, unknown>): BanRecord {
   };
 }
 
+interface CleanupPass {
+  cutoff: number;
+  sessionCursor: { lastSeenAt: number; rowid: number } | null;
+  sessionComplete: boolean;
+  seatCursor: { lastSeenAt: number; rowid: number } | null;
+  seatComplete: boolean;
+  changed: boolean;
+}
+
 export class Store {
   readonly db: Database.Database;
   // State for one cleanupStep pass. Keyset cursors resume after the last
@@ -301,14 +310,7 @@ export class Store {
   // records any deletion during the pass; deletions can release references
   // to candidates already examined, so a pass that changed anything is
   // followed by one more pass before cleanup reports done.
-  private cleanupPass: {
-    cutoff: number;
-    sessionCursor: { lastSeenAt: number; rowid: number } | null;
-    sessionComplete: boolean;
-    seatCursor: { lastSeenAt: number; rowid: number } | null;
-    seatComplete: boolean;
-    changed: boolean;
-  } | null = null;
+  private cleanupPass: CleanupPass | null = null;
 
   /**
    * Point persisted timestamps at the same time source the service uses for
@@ -1292,7 +1294,7 @@ export class Store {
     // throws, SQLite rolls the deletes back; advancing the in-memory
     // cursors anyway would make a retry with the same cutoff skip the
     // rolled-back candidates.
-    let nextPass: typeof this.cleanupPass = null;
+    let nextPass: CleanupPass | null = null;
     const run = this.db.transaction(() => {
       // Delete a bounded batch of messages first: messages.chat_id is
       // ON DELETE CASCADE, so deleting chats directly would remove every
@@ -1329,7 +1331,7 @@ export class Store {
       // Examine at most `limit` session candidates per step, resuming from
       // the cursor. Reference predicates and the live-session exclusion are
       // rechecked for every candidate at deletion time.
-      const pass: NonNullable<typeof this.cleanupPass> =
+      const pass: CleanupPass =
         this.cleanupPass && this.cleanupPass.cutoff === cutoff
           ? {
               ...this.cleanupPass,

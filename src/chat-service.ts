@@ -123,8 +123,12 @@ const CODE_LOCK_MAP_LIMIT = 1000;
 // When a restriction map is full of live entries, new keys share one of a
 // fixed number of overflow buckets instead of evicting an active restriction.
 // Sharing can only make a limit stricter for the keys in that bucket; it can
-// never forget a lock, cooldown, window, or bot-check penalty early.
-const OVERFLOW_BUCKETS = 128;
+// never forget a lock, cooldown, window, or bot-check penalty early. Reads
+// always consult the overflow bucket when a key has no direct entry, even
+// after primary capacity frees up, so overflow history is never skipped.
+// When a key migrates back to the primary map its overflow copy is older
+// than the direct entry and expires first, so it cannot resurrect a limit.
+const OVERFLOW_BUCKETS = 1024;
 
 function overflowBucket(key: string): number {
   let hash = 0;
@@ -200,6 +204,9 @@ export class ChatService {
     { failures: number; resetAt: number; last: number }
   >();
   private lastIpWindowSweep = 0;
+  private lastPowPrune = 0;
+  private lastCodeLockPrune = 0;
+  private lastReportCooldownPrune = 0;
   private queue: string[] = [];
   private readonly pendingWrites: PendingWrite[] = [];
   private readonly pendingWriteKeys = new Map<string, PendingWrite>();
@@ -422,13 +429,14 @@ export class ChatService {
   }
 
   private powCostForIp(ip: string, now: number): number {
-    let entry = this.powFailures.get(ip);
-    if (!entry && this.powFailures.size >= COOLDOWN_MAP_LIMIT) {
-      entry = this.powFailureOverflow.get(overflowBucket(ip));
-    }
+    const bucket = overflowBucket(ip);
+    const entry = this.powFailures.get(ip) ?? this.powFailureOverflow.get(bucket);
     if (!entry) return 0;
     if (now - entry.last > POW_COST_WINDOW_MS) {
       this.powFailures.delete(ip);
+      if (this.powFailureOverflow.get(bucket) === entry) {
+        this.powFailureOverflow.delete(bucket);
+      }
       return 0;
     }
     return Math.min(3, Math.floor(entry.count / 2));
@@ -437,6 +445,10 @@ export class ChatService {
   /** Drop expired penalties only. A live penalty is never evicted for room. */
   private prunePowFailures(now: number): void {
     if (this.powFailures.size < COOLDOWN_MAP_LIMIT) return;
+    // At most one full scan per second; overflow retries must not rescan
+    // the whole primary map on every request while it stays full.
+    if (now - this.lastPowPrune < 1000) return;
+    this.lastPowPrune = now;
     for (const [ip, entry] of this.powFailures) {
       if (now - entry.last > POW_COST_WINDOW_MS) this.powFailures.delete(ip);
     }
@@ -446,11 +458,7 @@ export class ChatService {
     this.prunePowFailures(now);
     const direct = this.powFailures.get(ip);
     const bucket = overflowBucket(ip);
-    const entry =
-      direct ??
-      (this.powFailures.size >= COOLDOWN_MAP_LIMIT
-        ? this.powFailureOverflow.get(bucket)
-        : undefined);
+    const entry = direct ?? this.powFailureOverflow.get(bucket);
     // A failure after a quiet window starts a fresh count instead of restoring the old penalty.
     const fresh = entry && now - entry.last <= POW_COST_WINDOW_MS ? entry : undefined;
     if (direct && !fresh) this.powFailures.delete(ip);
@@ -485,10 +493,12 @@ export class ChatService {
     }
     const direct = this.ipSessionWindows.get(ip);
     const bucket = overflowBucket(ip);
+    // Read overflow history even when primary capacity has freed up; only
+    // the storage choice depends on whether the primary map is still full.
     const useOverflow = !direct && this.ipSessionWindows.size >= IP_WINDOW_MAP_LIMIT;
-    const recent = (
-      direct ?? (useOverflow ? this.ipSessionWindowOverflow.get(bucket) : undefined) ?? []
-    ).filter((at) => at > windowStart);
+    const recent = (direct ?? this.ipSessionWindowOverflow.get(bucket) ?? []).filter(
+      (at) => at > windowStart
+    );
     const store = (): void => {
       if (useOverflow) {
         this.ipSessionWindowOverflow.set(bucket, recent);
@@ -691,10 +701,12 @@ export class ChatService {
       return;
     }
     const now = this.clock.now();
-    const cooldownUntil = Math.max(
-      this.reportCooldowns.get(session.seatId) ?? 0,
-      this.reportCooldownOverflow.get(overflowBucket(session.seatId)) ?? 0
-    );
+    // A seat with its own entry is judged by that entry alone; the shared
+    // overflow bucket only applies to seats that had to be stored there.
+    const cooldownUntil =
+      this.reportCooldowns.get(session.seatId) ??
+      this.reportCooldownOverflow.get(overflowBucket(session.seatId)) ??
+      0;
     if (cooldownUntil > 0) {
       if (now < cooldownUntil) {
         const wait = Math.max(1, Math.ceil((cooldownUntil - now) / 1000));
@@ -1348,7 +1360,11 @@ export class ChatService {
     this.sendFriendsToSeat(target.partnerSeatId);
     if (this.options.reportCooldownMs > 0) {
       const now = this.clock.now();
-      if (this.reportCooldowns.size >= COOLDOWN_MAP_LIMIT) {
+      if (
+        this.reportCooldowns.size >= COOLDOWN_MAP_LIMIT &&
+        now - this.lastReportCooldownPrune >= 1000
+      ) {
+        this.lastReportCooldownPrune = now;
         for (const [seatId, until] of this.reportCooldowns) {
           if (until <= now) this.reportCooldowns.delete(seatId);
         }
@@ -1465,6 +1481,8 @@ export class ChatService {
   /** Drop expired locks only. An active lock is never evicted for room. */
   private pruneCodeLocks(now: number): void {
     if (this.codeLocks.size < CODE_LOCK_MAP_LIMIT) return;
+    if (now - this.lastCodeLockPrune < 1000) return;
+    this.lastCodeLockPrune = now;
     for (const [sessionId, entry] of this.codeLocks) {
       if ((entry.resetAt > 0 && now >= entry.resetAt) || now - entry.last > CODE_FAILURE_WINDOW_MS * 2) {
         this.codeLocks.delete(sessionId);
@@ -1478,9 +1496,7 @@ export class ChatService {
     const bucket = overflowBucket(session.id);
     const lock =
       this.codeLocks.get(session.id) ??
-      (this.codeLocks.size >= CODE_LOCK_MAP_LIMIT
-        ? this.codeLockOverflow.get(bucket)
-        : undefined) ?? { failures: 0, resetAt: 0, last: now };
+      this.codeLockOverflow.get(bucket) ?? { failures: 0, resetAt: 0, last: now };
     // Only clear the failure count when a lock was set and has now expired.
     if (lock.resetAt > 0 && now >= lock.resetAt) {
       lock.failures = 0;
@@ -1511,6 +1527,9 @@ export class ChatService {
     }
 
     this.codeLocks.delete(session.id);
+    if (this.codeLockOverflow.get(bucket) === lock) {
+      this.codeLockOverflow.delete(bucket);
+    }
     const oldSeatId = session.seatId;
     const changedSeat = oldSeatId !== seat.id;
     // Recovering the seat this tab is already on keeps its token, so other tabs

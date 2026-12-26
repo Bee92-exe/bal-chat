@@ -27,9 +27,12 @@ describe("log redaction", () => {
       logger: { level: "info", stream }
     });
     try {
-      // Pass the exact shapes the redact paths name. If the redact
-      // configuration is removed, these secrets reach the stream verbatim
-      // and this test fails, unlike a plain request-log absence check.
+      // Pass the exact shapes the redact paths name. The absence checks
+      // below prove none of these secrets reach the stream; they do not
+      // prove each req/res path ran, since the aggregate [redacted]
+      // assertion could be satisfied by the top-level headers object and
+      // a serializer omitting req/res headers would also pass. The
+      // defensive req/res redact paths in src/app.ts stay regardless.
       built.app.log.info(
         {
           req: {

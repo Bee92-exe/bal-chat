@@ -126,15 +126,25 @@ describe("operability", () => {
 
     // Batch of 2: the first steps only examine retained rows and delete
     // nothing, but must report not-done and keep making progress until the
-    // eligible rows behind them are reached.
-    let step = server.store.cleanupStep(now, [], 2);
-    expect(step.done).toBe(false);
+    // eligible rows behind them are reached. Count those idle steps: a
+    // single-DELETE implementation that filters retained rows in SQL
+    // would report done with no idle walk, and a rescan would never
+    // finish. Three idle steps walk the six retained sessions, then the
+    // verification pass (required because the first pass deleted rows)
+    // walks them again: one restart step plus three retained steps.
+    const countSessions = (): number =>
+      (server!.store.db.prepare("SELECT COUNT(*) AS n FROM sessions").get() as { n: number }).n;
+    let idleSteps = 0;
     let guard = 0;
-    while (!step.done && guard < 50) {
+    let step: { removed: number; done: boolean };
+    do {
+      const before = countSessions();
       step = server.store.cleanupStep(now, [], 2);
+      if (!step.done && countSessions() === before) idleSteps += 1;
       guard += 1;
-    }
+    } while (!step.done && guard < 50);
     expect(step.done).toBe(true);
+    expect(idleSteps).toBe(7);
 
     const remaining = (
       server.store.db.prepare("SELECT id FROM sessions").all() as Array<{ id: string }>
@@ -142,4 +152,102 @@ describe("operability", () => {
     for (const id of protectedIds) expect(remaining).toContain(id);
     for (const id of eligibleIds) expect(remaining).not.toContain(id);
   });
+
+  it("revisits candidates whose referencing chat is deleted later in the pass", async () => {
+    server = await startTestServer();
+    const now = Date.now();
+    // A and B sort first and are referenced by the third expired chat.
+    // C and D sit behind them and are protected by strikes.
+    const a = server.store.createSession(now - 10_000).session;
+    const b = server.store.createSession(now - 9_999).session;
+    const c = server.store.createSession(now - 9_998).session;
+    const d = server.store.createSession(now - 9_997).session;
+    for (const [index, session] of [c, d].entries()) {
+      server.store.db
+        .prepare(
+          "INSERT INTO strikes (id, session_id, seat_id, tier, category, created_at) VALUES (?, ?, NULL, 1, 'test', ?)"
+        )
+        .run(`revisit-strike-${index}`, session.id, now - 9_000);
+    }
+    // Two filler expired chats are deleted in the first batch of 2, while
+    // A and B are examined and retained. Their referencing chat is only
+    // deleted in the second batch, after the cursor has passed them.
+    for (let i = 0; i < 2; i += 1) {
+      const filler = server.store.createChat(c.id, d.id, null, null, now - 2_000);
+      server.store.endChat(filler.id, "left", now - 1_000);
+    }
+    const referencing = server.store.createChat(a.id, b.id, null, null, now - 2_000);
+    server.store.endChat(referencing.id, "left", now - 1_000);
+
+    let step = server.store.cleanupStep(now - 500, [], 2);
+    let guard = 0;
+    while (!step.done && guard < 50) {
+      step = server.store.cleanupStep(now - 500, [], 2);
+      guard += 1;
+    }
+    expect(step.done).toBe(true);
+    const remaining = (
+      server.store.db.prepare("SELECT id FROM sessions").all() as Array<{ id: string }>
+    ).map((row) => row.id);
+    expect(remaining).not.toContain(a.id);
+    expect(remaining).not.toContain(b.id);
+    expect(remaining).toContain(c.id);
+    expect(remaining).toContain(d.id);
+  });
+
+  it("delivers a credential reply queued behind a slow-consumer backlog", async () => {
+    // Real socket pair again: fill the server send buffer past the guard,
+    // then check the one-time seat credential is still queued (and arrives
+    // before the slow-consumer close) instead of being discarded after
+    // the server already committed the recovered seat.
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => wss.once("listening", resolve));
+    const address = wss.address();
+    if (!address || typeof address === "string") throw new Error("No test port.");
+    const client = new WebSocket(`ws://127.0.0.1:${address.port}`);
+    try {
+      const serverSocket = await new Promise<WebSocket>((resolve) => {
+        wss.once("connection", (ws) => resolve(ws));
+      });
+      await new Promise<void>((resolve) => client.once("open", resolve));
+      (client as unknown as { _socket: { pause(): void } })._socket.pause();
+      (serverSocket as unknown as { _socket: { cork(): void } })._socket.cork();
+      const filler = JSON.stringify({
+        type: "error",
+        code: "bad_message",
+        message: "x".repeat(16 * 1024)
+      });
+      for (let i = 0; i < 2000 && serverSocket.bufferedAmount <= 1024 * 1024; i += 1) {
+        serverSocket.send(filler);
+      }
+      expect(serverSocket.bufferedAmount).toBeGreaterThan(1024 * 1024);
+      expect(
+        sendSocket(serverSocket, { type: "seat_restored", seatToken: "recovered-token" })
+      ).toBe(true);
+      // Ordinary traffic still trips the slow-consumer guard.
+      expect(
+        sendSocket(serverSocket, { type: "error", code: "bad_message", message: "late" })
+      ).toBe(false);
+
+      const received: string[] = [];
+      client.on("message", (data) => {
+        try {
+          received.push((JSON.parse(data.toString()) as { type: string }).type);
+        } catch {
+          // Ignore unparseable frames; only the credential matters here.
+        }
+      });
+      const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+        client.once("close", (code, reason) => resolve({ code, reason: reason.toString() }));
+      });
+      (serverSocket as unknown as { _socket: { uncork(): void } })._socket.uncork();
+      (client as unknown as { _socket: { resume(): void } })._socket.resume();
+      await expect(closed).resolves.toEqual({ code: 4008, reason: "slow_consumer" });
+      expect(received).toContain("seat_restored");
+    } finally {
+      client.terminate();
+      for (const ws of wss.clients) ws.terminate();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    }
+  }, 30_000);
 });

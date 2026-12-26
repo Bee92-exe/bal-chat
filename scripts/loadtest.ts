@@ -10,10 +10,11 @@
  * errors, retry waits, and adaptive penalty steps. With QUIET_WAIT_MS set,
  * it waits, then sends a second burst from the same seats. ADMIN_TOKEN adds
  * server metrics from /api/admin/overview before and after the wait.
- * Every run prints client event-loop lag percentiles. PRESSURE mode with
- * ADMIN_TOKEN also prints server event-loop lag and memory from
- * /api/admin/overview. Normal mode only sends ADMIN_TOKEN when the operator
- * also sets ADMIN_OVERVIEW=1, so an ambient token is never sent by accident.
+ * Every run prints client event-loop lag percentiles. With ADMIN_TOKEN and
+ * ADMIN_OVERVIEW=1 it also prints server event-loop lag and memory from
+ * /api/admin/overview. The token is only sent when the operator also sets
+ * ADMIN_OVERVIEW=1, so an ambient token is never sent to a target by
+ * accident in any mode.
  */
 import WebSocket from "ws";
 import { solveBotCheck } from "../src/bot-check.js";
@@ -174,7 +175,9 @@ function isLoopbackHost(hostname: string): boolean {
 }
 
 async function readAdminOverview(): Promise<AdminOverview | null> {
-  if (!adminToken) return null;
+  // Separate opt-in: an inherited ADMIN_TOKEN alone never selects a
+  // recipient; the operator must also set ADMIN_OVERVIEW=1 for this target.
+  if (!adminToken || !adminOverviewOptIn) return null;
   let target = process.env.ADMIN_OVERVIEW_URL;
   if (!target) {
     const parsed = new URL(url);
@@ -343,7 +346,6 @@ async function main(): Promise<void> {
       bothSides,
       messagesPerSide: messages,
       setupMs,
-      eventLoopLagMs: lag.snapshot(),
       ...phase1
     };
     if (metricsInitial) output.serverMetricsInitial = metricsInitial;
@@ -389,6 +391,13 @@ async function main(): Promise<void> {
       output.serverMetricsAfterBurst = metricsBeforeWait;
     }
 
+    // Capture client lag after the final burst (phase two when present),
+    // so stalls during the second burst appear in the report.
+    output.eventLoopLagMs = lag.snapshot();
+    if (adminToken && !adminOverviewOptIn) {
+      output.serverMetricsSkipped =
+        "ADMIN_TOKEN is set but ADMIN_OVERVIEW is not 1, so the token was not sent.";
+    }
     console.log(JSON.stringify(output));
   } else {
     const latencies: number[] = [];

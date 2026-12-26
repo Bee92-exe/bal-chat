@@ -3,12 +3,15 @@
  * Usage: npm run soak -- [ws-url]
  * Environment: DURATION_MS (default 60000), PAIRS (default 5), MESSAGES (default 5),
  * PAUSE_MS (default 200), SAMPLE_MS (default 5000), TIMEOUT_MS (default 30000),
- * ADMIN_TOKEN (optional)
+ * ADMIN_TOKEN + ADMIN_OVERVIEW=1 (optional, both required)
  *
  * Each pair repeats a full chat: find, match, send messages, leave, then wait
  * PAUSE_MS. The pause keeps the client under the server's frame-flood limit.
- * The script reports client event-loop lag. With ADMIN_TOKEN it also samples
- * server memory from /api/admin/overview, so a flat memory line is visible.
+ * The script reports client event-loop lag. With ADMIN_TOKEN and the
+ * separate ADMIN_OVERVIEW=1 opt-in it also samples server memory from
+ * /api/admin/overview, so a flat memory line is visible. An inherited
+ * ADMIN_TOKEN alone is never sent: the WebSocket target must not select
+ * the recipient of an administrator token by itself.
  * Raise limits on the test server (RATE_LIMIT_MAX, BOT_CHECK_DIFFICULTY=0).
  * Run this only against a dedicated test server: pairing uses the public
  * match queue, which this script cannot reserve. It checks that both test
@@ -26,6 +29,9 @@ const pauseMs = Number(process.env.PAUSE_MS ?? 200);
 const sampleMs = Number(process.env.SAMPLE_MS ?? 5000);
 const timeoutMs = Number(process.env.TIMEOUT_MS ?? 30_000);
 const adminToken = process.env.ADMIN_TOKEN?.trim();
+const adminOverviewOptIn = ["1", "true", "yes", "on"].includes(
+  (process.env.ADMIN_OVERVIEW ?? "").trim().toLowerCase()
+);
 const runId = process.pid.toString(36);
 
 function sleep(ms: number): Promise<void> {
@@ -217,7 +223,7 @@ async function main(): Promise<void> {
   lag.start();
   const samples: Array<{ rssMb: number; heapUsedMb: number }> = [];
   let sampler: ReturnType<typeof setInterval> | undefined;
-  if (adminToken) {
+  if (adminToken && adminOverviewOptIn) {
     const takeSample = async (): Promise<void> => {
       const overview = await adminOverview();
       const memory = overview.memory as { rssMb: number; heapUsedMb: number } | undefined;
@@ -260,6 +266,12 @@ async function main(): Promise<void> {
       chats: stats.chats,
       messages: stats.messages,
       eventLoopLagMs: lagStats,
+      ...(adminToken && !adminOverviewOptIn
+        ? {
+            serverMemorySkipped:
+              "ADMIN_TOKEN is set but ADMIN_OVERVIEW is not 1, so the token was not sent."
+          }
+        : {}),
       serverMemoryMb:
         samples.length === 0
           ? null

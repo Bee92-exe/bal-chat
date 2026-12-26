@@ -57,7 +57,15 @@ function memoryMb(): { rssMb: number; heapUsedMb: number } {
 // Exported so tests can check the guard with a fake socket.
 export function sendSocket(ws: WebSocket, payload: ServerMessage): boolean {
   if (ws.readyState !== ws.OPEN) return false;
-  if (ws.bufferedAmount > MAX_SOCKET_BACKLOG_BYTES) {
+  // Credential-bearing replies are small and one-time: the server has
+  // already committed the new seat/backup code, and the browser can only
+  // adopt it from this frame. Queue it ahead of any slow-consumer close
+  // instead of discarding it because earlier traffic filled the buffer.
+  const credential =
+    payload.type === "seat_restored" ||
+    payload.type === "backup_code" ||
+    payload.type === "ready";
+  if (!credential && ws.bufferedAmount > MAX_SOCKET_BACKLOG_BYTES) {
     try {
       ws.close(4008, "slow_consumer");
     } catch {
@@ -388,7 +396,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   const ipAttemptBuckets = new Map<string, TokenBucket>();
   // Overflow buckets for when the per-IP map is full of live entries: new
   // addresses share a bucket instead of evicting an active one's limit.
-  const ipAttemptOverflow = new Map<number, TokenBucket>();
+  const ipAttemptOverflow = new Map<number, { ip: string; bucket: TokenBucket }>();
+  let lastIpAttemptSweep = 0;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
 
   const releaseIp = (ip: string): void => {
@@ -415,32 +424,39 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
 
     // Per-IP upgrade flood control: a small token bucket per address.
     const now = Date.now();
-    let attempts = ipAttemptBuckets.get(ip);
+    let hash = 0;
+    for (let i = 0; i < ip.length; i += 1) hash = (hash * 31 + ip.charCodeAt(i)) >>> 0;
+    const bucketKey = hash % 1024;
+    // An address already in overflow keeps its own bucket even after
+    // primary capacity frees up, so its spent quota is never reset early.
+    // A bucket owned by a different address is only shared while the
+    // primary map is still full; otherwise this address gets its own.
+    const overflow = ipAttemptOverflow.get(bucketKey);
+    let attempts =
+      ipAttemptBuckets.get(ip) ??
+      (overflow && (overflow.ip === ip || ipAttemptBuckets.size >= 5000)
+        ? overflow.bucket
+        : undefined);
     if (!attempts) {
-      if (ipAttemptBuckets.size >= 5000) {
+      // Sweep idle buckets at most once a minute. Overflow retries must
+      // not rescan all 5,000 primary entries on every request.
+      if (ipAttemptBuckets.size >= 5000 && now - lastIpAttemptSweep >= 60_000) {
+        lastIpAttemptSweep = now;
         for (const [key, bucket] of ipAttemptBuckets) {
           if (bucket.idleFor(now) > 10 * 60 * 1000) ipAttemptBuckets.delete(key);
         }
-      }
-      if (ipAttemptBuckets.size >= 5000) {
-        let hash = 0;
-        for (let i = 0; i < ip.length; i += 1) hash = (hash * 31 + ip.charCodeAt(i)) >>> 0;
-        const bucketKey = hash % 128;
-        attempts = ipAttemptOverflow.get(bucketKey);
-        if (!attempts) {
-          attempts = new TokenBucket(
-            config.perIpRateMax,
-            config.perIpRateMax / config.perIpRateWindowMs,
-            now
-          );
-          ipAttemptOverflow.set(bucketKey, attempts);
+        for (const [key, entry] of ipAttemptOverflow) {
+          if (entry.bucket.idleFor(now) > 10 * 60 * 1000) ipAttemptOverflow.delete(key);
         }
+      }
+      attempts = new TokenBucket(
+        config.perIpRateMax,
+        config.perIpRateMax / config.perIpRateWindowMs,
+        now
+      );
+      if (ipAttemptBuckets.size >= 5000) {
+        ipAttemptOverflow.set(bucketKey, { ip, bucket: attempts });
       } else {
-        attempts = new TokenBucket(
-          config.perIpRateMax,
-          config.perIpRateMax / config.perIpRateWindowMs,
-          now
-        );
         ipAttemptBuckets.set(ip, attempts);
       }
     }

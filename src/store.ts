@@ -293,12 +293,22 @@ function toBan(row: Record<string, unknown>): BanRecord {
 
 export class Store {
   readonly db: Database.Database;
-  // Keyset cursors for cleanupStep: each step resumes after the last
-  // candidate it examined, so retained (protected) sessions and seats are
+  // State for one cleanupStep pass. Keyset cursors resume after the last
+  // candidate examined, so retained (protected) sessions and seats are
   // visited once per pass instead of being rescanned for every batch.
-  private sessionCleanupCursor: { cutoff: number; lastSeenAt: number; rowid: number } | null =
-    null;
-  private seatCleanupCursor: { cutoff: number; lastSeenAt: number; rowid: number } | null = null;
+  // Each scan keeps its own completed flag until both finish: resetting a
+  // finished scan would restart it while the other still runs. `changed`
+  // records any deletion during the pass; deletions can release references
+  // to candidates already examined, so a pass that changed anything is
+  // followed by one more pass before cleanup reports done.
+  private cleanupPass: {
+    cutoff: number;
+    sessionCursor: { lastSeenAt: number; rowid: number } | null;
+    sessionComplete: boolean;
+    seatCursor: { lastSeenAt: number; rowid: number } | null;
+    seatComplete: boolean;
+    changed: boolean;
+  } | null = null;
 
   /**
    * Point persisted timestamps at the same time source the service uses for
@@ -357,6 +367,11 @@ export class Store {
         );
       }
       // Seat-leading indexes cover isBanned, countStrikesSince, and countBansSince.
+      // Seat cleanup checks EXISTS (SELECT 1 FROM sessions WHERE seat_id = ?)
+      // per candidate; index it so retained seats do not rescan sessions.
+      // Created here, after the seat_id column migration above, so old
+      // databases without the column still open.
+      this.db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_seat ON sessions(seat_id)");
       this.db.exec("CREATE INDEX IF NOT EXISTS idx_bans_seat ON bans(seat_id, expires_at)");
       this.db.exec("CREATE INDEX IF NOT EXISTS idx_bans_seat_created ON bans(seat_id, created_at)");
       this.db.exec("CREATE INDEX IF NOT EXISTS idx_strikes_seat ON strikes(seat_id, created_at)");
@@ -1291,31 +1306,45 @@ export class Store {
       // Examine at most `limit` session candidates per step, resuming from
       // the cursor. Reference predicates and the live-session exclusion are
       // rechecked for every candidate at deletion time.
-      if (this.sessionCleanupCursor && this.sessionCleanupCursor.cutoff !== cutoff) {
-        this.sessionCleanupCursor = null;
-      }
-      const sessionAfter = this.sessionCleanupCursor;
-      const sessionRows = this.db
-        .prepare(
-          `SELECT rowid AS rowid, id, last_seen_at FROM sessions
-           WHERE last_seen_at < ?
-             AND (last_seen_at > ? OR (last_seen_at = ? AND rowid > ?))
-           ORDER BY last_seen_at, rowid
-           LIMIT ?`
-        )
-        .all(
+      if (!this.cleanupPass || this.cleanupPass.cutoff !== cutoff) {
+        this.cleanupPass = {
           cutoff,
-          sessionAfter?.lastSeenAt ?? -1,
-          sessionAfter?.lastSeenAt ?? -1,
-          sessionAfter?.rowid ?? 0,
-          limit
-        ) as Array<{ rowid: number; id: string; last_seen_at: number }>;
-      const sessionPassComplete = sessionRows.length < limit;
-      const lastSessionRow = sessionRows[sessionRows.length - 1];
-      this.sessionCleanupCursor =
-        !sessionPassComplete && lastSessionRow
-          ? { cutoff, lastSeenAt: lastSessionRow.last_seen_at, rowid: lastSessionRow.rowid }
-          : null;
+          sessionCursor: null,
+          sessionComplete: false,
+          seatCursor: null,
+          seatComplete: false,
+          changed: false
+        };
+      }
+      const pass = this.cleanupPass;
+      const sessionAfter = pass.sessionCursor;
+      const sessionRows = pass.sessionComplete
+        ? []
+        : (this.db
+            .prepare(
+              `SELECT rowid AS rowid, id, last_seen_at FROM sessions
+               WHERE last_seen_at < ?
+                 AND (last_seen_at > ? OR (last_seen_at = ? AND rowid > ?))
+               ORDER BY last_seen_at, rowid
+               LIMIT ?`
+            )
+            .all(
+              cutoff,
+              sessionAfter?.lastSeenAt ?? -1,
+              sessionAfter?.lastSeenAt ?? -1,
+              sessionAfter?.rowid ?? 0,
+              limit
+            ) as Array<{ rowid: number; id: string; last_seen_at: number }>);
+      if (!pass.sessionComplete && sessionRows.length < limit) {
+        pass.sessionComplete = true;
+        pass.sessionCursor = null;
+      } else if (sessionRows.length > 0) {
+        const lastSessionRow = sessionRows[sessionRows.length - 1]!;
+        pass.sessionCursor = {
+          lastSeenAt: lastSessionRow.last_seen_at,
+          rowid: lastSessionRow.rowid
+        };
+      }
       const sessionReferenced = this.db.prepare(
         `SELECT 1 AS hit WHERE
            EXISTS (SELECT 1 FROM chats WHERE a_session = ? OR b_session = ?)
@@ -1331,31 +1360,31 @@ export class Store {
       }
 
       // Seats keep friends, backup codes, tokens, and recent safety rows. Drop only long-idle seats.
-      if (this.seatCleanupCursor && this.seatCleanupCursor.cutoff !== cutoff) {
-        this.seatCleanupCursor = null;
+      const seatAfter = pass.seatCursor;
+      const seatRows = pass.seatComplete
+        ? []
+        : (this.db
+            .prepare(
+              `SELECT rowid AS rowid, id, last_seen_at FROM seats
+               WHERE last_seen_at < ?
+                 AND (last_seen_at > ? OR (last_seen_at = ? AND rowid > ?))
+               ORDER BY last_seen_at, rowid
+               LIMIT ?`
+            )
+            .all(
+              cutoff,
+              seatAfter?.lastSeenAt ?? -1,
+              seatAfter?.lastSeenAt ?? -1,
+              seatAfter?.rowid ?? 0,
+              limit
+            ) as Array<{ rowid: number; id: string; last_seen_at: number }>);
+      if (!pass.seatComplete && seatRows.length < limit) {
+        pass.seatComplete = true;
+        pass.seatCursor = null;
+      } else if (seatRows.length > 0) {
+        const lastSeatRow = seatRows[seatRows.length - 1]!;
+        pass.seatCursor = { lastSeenAt: lastSeatRow.last_seen_at, rowid: lastSeatRow.rowid };
       }
-      const seatAfter = this.seatCleanupCursor;
-      const seatRows = this.db
-        .prepare(
-          `SELECT rowid AS rowid, id, last_seen_at FROM seats
-           WHERE last_seen_at < ?
-             AND (last_seen_at > ? OR (last_seen_at = ? AND rowid > ?))
-           ORDER BY last_seen_at, rowid
-           LIMIT ?`
-        )
-        .all(
-          cutoff,
-          seatAfter?.lastSeenAt ?? -1,
-          seatAfter?.lastSeenAt ?? -1,
-          seatAfter?.rowid ?? 0,
-          limit
-        ) as Array<{ rowid: number; id: string; last_seen_at: number }>;
-      const seatPassComplete = seatRows.length < limit;
-      const lastSeatRow = seatRows[seatRows.length - 1];
-      this.seatCleanupCursor =
-        !seatPassComplete && lastSeatRow
-          ? { cutoff, lastSeenAt: lastSeatRow.last_seen_at, rowid: lastSeatRow.rowid }
-          : null;
       const seatReferenced = this.db.prepare(
         `SELECT 1 AS hit WHERE
            EXISTS (SELECT 1 FROM sessions WHERE seat_id = ?)
@@ -1372,12 +1401,26 @@ export class Store {
 
       const changes =
         chats.changes + bans.changes + reports.changes + sessionsRemoved + seatsRemoved;
-      // Not done while a candidate pass still has rows to examine, even if
-      // this step only walked past retained rows and deleted nothing.
-      return {
-        removed: chats.changes,
-        done: changes === 0 && sessionPassComplete && seatPassComplete
-      };
+      if (changes > 0) pass.changed = true;
+      // Done only after a whole pass that deleted nothing: both scans
+      // complete, no batch table still draining, and no earlier step in
+      // this pass deleted a row that may have released a reference to a
+      // candidate examined before that deletion. If the pass changed
+      // anything, restart both scans together for one verification pass.
+      let done = false;
+      if (changes === 0 && pass.sessionComplete && pass.seatComplete) {
+        if (pass.changed) {
+          pass.sessionCursor = null;
+          pass.sessionComplete = false;
+          pass.seatCursor = null;
+          pass.seatComplete = false;
+          pass.changed = false;
+        } else {
+          done = true;
+          this.cleanupPass = null;
+        }
+      }
+      return { removed: chats.changes, done };
     });
     return run();
   }

@@ -245,8 +245,15 @@ describe("operability", () => {
     expect(() => server!.store.cleanupStep(now - 500, [], 2)).toThrow();
     server.store.db.exec("DROP TRIGGER fail_session_delete");
 
-    // The retry with the same cutoff must still see both candidates.
+    // The retry with the same cutoff must still see both candidates and
+    // remove them in that first step; a cursor advanced by the rolled
+    // back step would skip them until a later pass.
     let step = server.store.cleanupStep(now - 500, [], 2);
+    const afterRetry = (
+      server.store.db.prepare("SELECT id FROM sessions").all() as Array<{ id: string }>
+    ).map((row) => row.id);
+    expect(afterRetry).not.toContain(first.id);
+    expect(afterRetry).not.toContain(second.id);
     let guard = 0;
     while (!step.done && guard < 50) {
       step = server.store.cleanupStep(now - 500, [], 2);

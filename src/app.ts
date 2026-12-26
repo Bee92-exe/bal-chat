@@ -75,6 +75,17 @@ export function sendSocket(ws: WebSocket, payload: ServerMessage): boolean {
   }
   try {
     ws.send(JSON.stringify(payload));
+    // The credential is queued, so still report success (the caller must
+    // not roll back the committed code), but a backlog that stays over
+    // the limit after it means this client is not keeping up: close now
+    // instead of letting repeated credential replies grow it further.
+    if (credential && ws.bufferedAmount > MAX_SOCKET_BACKLOG_BYTES) {
+      try {
+        ws.close(4008, "slow_consumer");
+      } catch {
+        // The socket may already be closed.
+      }
+    }
     return true;
   } catch {
     return false;

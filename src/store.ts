@@ -298,6 +298,11 @@ interface CleanupPass {
   seatCursor: { lastSeenAt: number; rowid: number } | null;
   seatComplete: boolean;
   changed: boolean;
+  // A verification pass re-walks both scans in bounded steps after a
+  // pass that deleted rows or saw a reference change. It only counts
+  // when the reference version stayed put for the whole pass.
+  verification: boolean;
+  versionAtStart: number;
 }
 
 export class Store {
@@ -311,6 +316,11 @@ export class Store {
   // to candidates already examined, so a pass that changed anything is
   // followed by one more pass before cleanup reports done.
   private cleanupPass: CleanupPass | null = null;
+  // Bumped when a session rebinds to a different seat, which can release
+  // the old seat after a cleanup cursor has already passed it. Cleanup
+  // compares it across a pass instead of rescanning retained rows in
+  // one unbounded final check.
+  private referenceVersion = 0;
 
   /**
    * Point persisted timestamps at the same time source the service uses for
@@ -485,9 +495,13 @@ export class Store {
   }
 
   setSessionSeat(sessionId: string, seatId: string, seatToken?: string): void {
+    const current = this.db
+      .prepare("SELECT seat_id FROM sessions WHERE id = ?")
+      .get(sessionId) as { seat_id: string | null } | undefined;
     this.db
       .prepare("UPDATE sessions SET seat_id = ?, seat_token_hash = ? WHERE id = ?")
       .run(seatId, seatToken ? hashToken(seatToken) : null, sessionId);
+    if (current && current.seat_id !== seatId) this.referenceVersion += 1;
   }
 
   // --- Comfort: seats, backup codes, friends --------------------------------
@@ -1306,16 +1320,24 @@ export class Store {
           `DELETE FROM messages WHERE id IN (
              SELECT messages.id FROM messages JOIN chats ON chats.id = messages.chat_id
              WHERE chats.ended_at IS NOT NULL AND chats.ended_at < ?
+             ORDER BY chats.ended_at, chats.id, messages.seq
              LIMIT ?)`
         )
         .run(cutoff, limit);
+      // Bound the candidate window before the message check, so a step
+      // never examines every remaining expired chat while messages
+      // drain. Candidates are the oldest expired chats, the same window
+      // the message batch above drains first.
       const chats = this.db
         .prepare(
           `DELETE FROM chats WHERE id IN (
-             SELECT id FROM chats
-             WHERE ended_at IS NOT NULL AND ended_at < ?
-               AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.chat_id = chats.id)
-             LIMIT ?)`
+             SELECT candidate.id FROM (
+               SELECT id FROM chats
+               WHERE ended_at IS NOT NULL AND ended_at < ?
+               ORDER BY ended_at, id
+               LIMIT ?
+             ) AS candidate
+             WHERE NOT EXISTS (SELECT 1 FROM messages WHERE messages.chat_id = candidate.id))`
         )
         .run(cutoff, limit);
       // Pause history backs the 30-day escalation window, so keep expired pauses for that long.
@@ -1346,7 +1368,9 @@ export class Store {
               sessionComplete: false,
               seatCursor: null,
               seatComplete: false,
-              changed: false
+              changed: false,
+              verification: false,
+              versionAtStart: this.referenceVersion
             };
       nextPass = pass;
       const sessionAfter = pass.sessionCursor;
@@ -1446,42 +1470,25 @@ export class Store {
       // anything, restart both scans together for one verification pass.
       let done = false;
       if (changes === 0 && pass.sessionComplete && pass.seatComplete) {
-        // A live operation between steps can also release a reference
-        // after the cursor passed a candidate (for example a session
-        // rebound to another seat), which a deletion-free pass would
-        // otherwise miss. Probe once, inside this transaction, for any
-        // candidate that is eligible right now; if one exists, restart
-        // both scans instead of reporting done.
-        const eligibleSessions = this.db
-          .prepare(
-            `SELECT id FROM sessions
-             WHERE last_seen_at < ?
-               AND NOT EXISTS (SELECT 1 FROM chats WHERE a_session = sessions.id OR b_session = sessions.id)
-               AND NOT EXISTS (SELECT 1 FROM bans WHERE session_id = sessions.id)
-               AND NOT EXISTS (SELECT 1 FROM strikes WHERE session_id = sessions.id)
-             LIMIT ?`
-          )
-          .all(cutoff, limit + live.size) as Array<{ id: string }>;
-        const eligibleSeat = this.db
-          .prepare(
-            `SELECT 1 AS hit FROM seats
-             WHERE last_seen_at < ?
-               AND NOT EXISTS (SELECT 1 FROM sessions WHERE seat_id = seats.id)
-               AND NOT EXISTS (SELECT 1 FROM bans WHERE seat_id = seats.id)
-               AND NOT EXISTS (SELECT 1 FROM strikes WHERE seat_id = seats.id)
-               AND NOT EXISTS (SELECT 1 FROM chats WHERE a_seat = seats.id OR b_seat = seats.id)
-             LIMIT 1`
-          )
-          .get(cutoff);
-        const releasedBetweenSteps =
-          eligibleSeat !== undefined ||
-          eligibleSessions.some((row) => !live.has(row.id));
-        if (pass.changed || releasedBetweenSteps) {
+        // Done only after a verification pass that deleted nothing and
+        // saw no reference change: a deletion in an earlier pass, or a
+        // session rebound to another seat between steps, can release a
+        // candidate the cursor already passed. Restarting both scans
+        // re-walks retained rows in bounded steps, unlike a final
+        // eligibility query, whose LIMIT bounds rows returned rather
+        // than rows examined.
+        if (
+          pass.changed ||
+          !pass.verification ||
+          pass.versionAtStart !== this.referenceVersion
+        ) {
           pass.sessionCursor = null;
           pass.sessionComplete = false;
           pass.seatCursor = null;
           pass.seatComplete = false;
           pass.changed = false;
+          pass.verification = true;
+          pass.versionAtStart = this.referenceVersion;
         } else {
           done = true;
         }

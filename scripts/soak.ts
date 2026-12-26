@@ -117,7 +117,7 @@ async function start(): Promise<Client> {
   return client;
 }
 
-async function adminOverview(): Promise<Record<string, unknown>> {
+async function adminOverview(signal?: AbortSignal): Promise<Record<string, unknown>> {
   const target = new URL(url);
   target.protocol = target.protocol === "wss:" ? "https:" : "http:";
   target.pathname = "/api/admin/overview";
@@ -128,12 +128,27 @@ async function adminOverview(): Promise<Record<string, unknown>> {
   if (target.protocol !== "https:" && !loopback) {
     throw new Error("ADMIN_TOKEN is only sent over https:// to remote hosts. Use an https:// URL or loopback.");
   }
-  const response = await fetch(target, {
-    headers: { Authorization: `Bearer ${adminToken}` },
-    signal: AbortSignal.timeout(timeoutMs)
-  });
-  if (!response.ok) throw new Error(`Admin overview failed with status ${response.status}`);
-  return (await response.json()) as Record<string, unknown>;
+  // One controller carries both the request timeout and the caller's
+  // cleanup abort, so a sample still in flight at the end of the run
+  // cannot keep the process alive after the summary is printed.
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new Error(`Admin overview timed out after ${timeoutMs}ms`)),
+    timeoutMs
+  );
+  const onAbort = (): void => controller.abort(signal?.reason);
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    const response = await fetch(target, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+      signal: controller.signal
+    });
+    if (!response.ok) throw new Error(`Admin overview failed with status ${response.status}`);
+    return (await response.json()) as Record<string, unknown>;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
 }
 
 let matchLock: Promise<void> = Promise.resolve();
@@ -223,11 +238,23 @@ async function main(): Promise<void> {
   lag.start();
   const samples: Array<{ rssMb: number; heapUsedMb: number }> = [];
   let sampler: ReturnType<typeof setInterval> | undefined;
+  const sampleAbort = new AbortController();
   if (adminToken && adminOverviewOptIn) {
     const takeSample = async (): Promise<void> => {
-      const overview = await adminOverview();
-      const memory = overview.memory as { rssMb: number; heapUsedMb: number } | undefined;
-      if (memory) samples.push(memory);
+      const overview = await adminOverview(sampleAbort.signal);
+      const memory = overview.memory as { rssMb: unknown; heapUsedMb: unknown } | undefined;
+      // Only finite numbers reach the summary: a parseable response with
+      // an unconvertible memory field must not throw during aggregation
+      // and lose the chat results with it.
+      if (
+        memory &&
+        typeof memory.rssMb === "number" &&
+        Number.isFinite(memory.rssMb) &&
+        typeof memory.heapUsedMb === "number" &&
+        Number.isFinite(memory.heapUsedMb)
+      ) {
+        samples.push({ rssMb: memory.rssMb, heapUsedMb: memory.heapUsedMb });
+      }
     };
     // Best effort, like the later samples: the admin overview is optional
     // telemetry, so a refused credential or unavailable endpoint must not
@@ -253,6 +280,8 @@ async function main(): Promise<void> {
     lagStats = lag.snapshot();
   } finally {
     if (sampler) clearInterval(sampler);
+    // Abort any sample still in flight; its result would be discarded.
+    sampleAbort.abort();
     lag.stop();
   }
 

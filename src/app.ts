@@ -42,8 +42,25 @@ const CSP = [
 
 export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp> {
   const config = options.config ?? loadConfig();
+  // Hide credentials if a request serializer ever logs headers. Bodies and tokens are not logged today.
+  const loggerOption =
+    options.logger === false
+      ? false
+      : {
+          ...(typeof options.logger === "object" ? options.logger : { level: config.logLevel }),
+          redact: {
+            paths: [
+              "req.headers.authorization",
+              "req.headers.cookie",
+              "res.headers.set-cookie",
+              "headers.authorization",
+              "headers.cookie"
+            ],
+            censor: "[redacted]"
+          }
+        };
   const app = Fastify({
-    logger: options.logger ?? { level: config.logLevel },
+    logger: loggerOption,
     bodyLimit: 64 * 1024
   });
 

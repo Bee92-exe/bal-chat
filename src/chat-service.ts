@@ -35,7 +35,27 @@ export interface ConnectionState {
   closing: boolean;
 }
 
+export type TimerHandle = ReturnType<typeof setTimeout>;
+export type ImmediateHandle = ReturnType<typeof setImmediate>;
+
+/** Time source for the service. Tests swap in a fake clock to run time forward. */
+export interface ServiceClock {
+  now(): number;
+  setTimeout(fn: () => void, ms: number): TimerHandle;
+  clearTimeout(handle: TimerHandle): void;
+  setImmediate(fn: () => void): ImmediateHandle;
+  clearImmediate(handle: ImmediateHandle): void;
+}
+
+/** Random source for service values (bot-check challenges and backup codes). */
+export interface ServiceRandom {
+  bytes(size: number): Buffer;
+  int(max: number): number;
+}
+
 export interface ChatServiceOptions {
+  clock?: ServiceClock;
+  random?: ServiceRandom;
   graceMs: number;
   maxMessageLength: number;
   rateLimitWindowMs: number;
@@ -59,8 +79,8 @@ interface SessionState {
   conn: Connection | null;
   chatId: string | null;
   inQueue: boolean;
-  graceTimer: ReturnType<typeof setTimeout> | null;
-  idleTimer: ReturnType<typeof setTimeout> | null;
+  graceTimer: TimerHandle | null;
+  idleTimer: TimerHandle | null;
   ban: { id: string; until: number; reason: string } | null;
   lastChat: {
     chatId: string;
@@ -118,9 +138,9 @@ function normalizeBackupCode(input: string): string {
   return input.toUpperCase().replace(/[^A-Z0-9]/g, "");
 }
 
-function makeBackupCode(): string {
+function makeBackupCode(random: ServiceRandom): string {
   let raw = "";
-  for (let i = 0; i < 16; i += 1) raw += CODE_ALPHABET[randomInt(CODE_ALPHABET.length)];
+  for (let i = 0; i < 16; i += 1) raw += CODE_ALPHABET[random.int(CODE_ALPHABET.length)];
   return `${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}-${raw.slice(12, 16)}`;
 }
 
@@ -136,6 +156,19 @@ function seatForMember(chat: ChatState, sessionId: string): string | null {
   return chat.a === sessionId ? chat.aSeat : chat.bSeat;
 }
 
+const REAL_CLOCK: ServiceClock = {
+  now: () => Date.now(),
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: (handle) => clearTimeout(handle),
+  setImmediate: (fn) => setImmediate(fn),
+  clearImmediate: (handle) => clearImmediate(handle)
+};
+
+const REAL_RANDOM: ServiceRandom = {
+  bytes: (size) => randomBytes(size),
+  int: (max) => randomInt(max)
+};
+
 export class ChatService {
   private readonly sessions = new Map<string, SessionState>();
   private readonly chats = new Map<string, ChatState>();
@@ -150,13 +183,22 @@ export class ChatService {
   private queue: string[] = [];
   private readonly pendingWrites: PendingWrite[] = [];
   private readonly pendingWriteKeys = new Map<string, PendingWrite>();
-  private writeFlushHandle: ReturnType<typeof setImmediate> | null = null;
+  private writeFlushHandle: ImmediateHandle | null = null;
   private closed = false;
+  private readonly clock: ServiceClock;
+  private readonly random: ServiceRandom;
 
   constructor(
     private readonly store: Store,
     private readonly options: ChatServiceOptions
-  ) {}
+  ) {
+    this.clock = options.clock ?? REAL_CLOCK;
+    this.random = options.random ?? REAL_RANDOM;
+    // One time source for persisted timestamps and the decisions that read
+    // them back. Without this, an injected service clock could disagree
+    // with the store about when a safety event happened.
+    if (options.clock) store.useClock(() => this.clock.now());
+  }
 
   attach(conn: Connection): ConnectionState {
     const state: ConnectionState = {
@@ -166,7 +208,7 @@ export class ChatService {
       challenge: null,
       challengeDifficulty: 0,
       challengeIssuedAt: 0,
-      frameBucket: new TokenBucket(FRAME_BUCKET_CAPACITY, FRAME_REFILL_PER_MS),
+      frameBucket: new TokenBucket(FRAME_BUCKET_CAPACITY, FRAME_REFILL_PER_MS, this.clock.now()),
       closing: false
     };
     this.connections.set(state.id, state);
@@ -177,7 +219,7 @@ export class ChatService {
     if (this.closed || state.closing) return;
 
     // A flood of tiny frames is dropped before JSON parsing or any database work.
-    if (!state.frameBucket.take()) {
+    if (!state.frameBucket.take(this.clock.now())) {
       state.closing = true;
       this.incrementMetricSafely("frame_floods");
       state.conn.send({
@@ -304,7 +346,7 @@ export class ChatService {
         }
 
         this.clearGraceTimer(session);
-        session.graceTimer = setTimeout(() => {
+        session.graceTimer = this.clock.setTimeout(() => {
           session.graceTimer = null;
           this.expireDisconnect(chat.id, session.id);
         }, this.options.graceMs);
@@ -388,7 +430,7 @@ export class ChatService {
     if (count === 1) this.incrementMetricSafely("bot_check_failed", 1, now);
   }
 
-  private allowNewSessionFromIp(ip: string, now = Date.now()): boolean {
+  private allowNewSessionFromIp(ip: string, now = this.clock.now()): boolean {
     const windowStart = now - this.options.perIpSessionWindowMs;
     // Evict expired windows for other IPs at most once a minute, not on every attempt.
     if (this.ipSessionWindows.size > 500 && now - this.lastIpWindowSweep >= 60_000) {
@@ -427,7 +469,7 @@ export class ChatService {
       // Each wrong answer raises the cost for that IP for a few minutes.
       const baseDifficulty = this.options.botCheckDifficulty;
       if (baseDifficulty > 0) {
-        const now = Date.now();
+        const now = this.clock.now();
         const challenge = state.challenge;
         const fresh = now - state.challengeIssuedAt <= CHALLENGE_TTL_MS;
         const valid =
@@ -438,7 +480,7 @@ export class ChatService {
         if (!valid) {
           if (challenge) this.notePowFailure(state.conn.ip, now);
           const cost = this.powCostForIp(state.conn.ip, now);
-          const next = randomBytes(18).toString("base64url");
+          const next = this.random.bytes(18).toString("base64url");
           const difficulty = Math.min(6, Math.max(1, baseDifficulty) + cost);
           state.challenge = next;
           state.challengeDifficulty = difficulty;
@@ -592,7 +634,7 @@ export class ChatService {
       this.sendErrorToSession(session, "queue_paused", "Matching is paused right now. Try again soon.");
       return;
     }
-    const now = Date.now();
+    const now = this.clock.now();
     const cooldownUntil = this.reportCooldowns.get(session.seatId);
     if (cooldownUntil !== undefined) {
       if (now < cooldownUntil) {
@@ -657,7 +699,7 @@ export class ChatService {
       return valid;
     });
 
-    const now = Date.now();
+    const now = this.clock.now();
     const recentSince = now - this.options.recentPartnerWindowMs;
 
     while (this.queue.length >= 2) {
@@ -729,7 +771,7 @@ export class ChatService {
       }
     }
 
-    const now = Date.now();
+    const now = this.clock.now();
     const record = this.store.createChat(a.id, b.id, a.seatId, b.seatId, now);
     const chat: ChatState = {
       id: record.id,
@@ -823,7 +865,7 @@ export class ChatService {
       return;
     }
 
-    const now = Date.now();
+    const now = this.clock.now();
     const limit = this.messageLimiter.take(`seat:${session.seatId}`, this.effectiveRateLimit(), now);
     if (!limit.allowed) {
       // Count the first hit only, so a flood does not add database work.
@@ -856,7 +898,7 @@ export class ChatService {
 
   private scheduleWriteFlush(): void {
     if (this.writeFlushHandle) return;
-    this.writeFlushHandle = setImmediate(() => {
+    this.writeFlushHandle = this.clock.setImmediate(() => {
       this.writeFlushHandle = null;
       this.flushWrites();
     });
@@ -868,7 +910,7 @@ export class ChatService {
    */
   private flushWrites(): void {
     if (this.writeFlushHandle) {
-      clearImmediate(this.writeFlushHandle);
+      this.clock.clearImmediate(this.writeFlushHandle);
       this.writeFlushHandle = null;
     }
     if (this.pendingWrites.length === 0) return;
@@ -947,7 +989,7 @@ export class ChatService {
   }
 
   /** Metrics must never break message delivery after a committed batch. */
-  private incrementMetricSafely(name: string, amount = 1, now = Date.now()): void {
+  private incrementMetricSafely(name: string, amount = 1, now = this.clock.now()): void {
     try {
       this.store.incrementMetric(name, amount, now);
     } catch {
@@ -963,7 +1005,7 @@ export class ChatService {
     const hit = moderateText(text);
     if (!hit) return false;
 
-    const now = Date.now();
+    const now = this.clock.now();
 
     if (hit.tier === 1) {
       this.rejectContent(
@@ -1104,7 +1146,7 @@ export class ChatService {
     return ban.expiresAt;
   }
 
-  private isBanned(session: SessionState, now = Date.now()): boolean {
+  private isBanned(session: SessionState, now = this.clock.now()): boolean {
     // Read the stored pause on every check, so every tab and an admin lift are seen at once.
     const active = this.store.getActiveBan(session.seatId, now);
     if (!active) {
@@ -1143,7 +1185,7 @@ export class ChatService {
   private maybeAutoPause(partnerSessionId: string, partnerSeatId: string): void {
     const { reports, windowHours } = this.effectiveAutoPause();
     if (reports <= 0) return;
-    const now = Date.now();
+    const now = this.clock.now();
     if (this.store.getActiveBan(partnerSeatId, now)) return;
     const count = this.store.countReportsAgainstSeatSince(partnerSeatId, now - windowHours * HOUR_MS);
     if (count < reports) return;
@@ -1242,12 +1284,12 @@ export class ChatService {
     this.sendFriendsToSeat(target.partnerSeatId);
     if (this.options.reportCooldownMs > 0) {
       if (this.reportCooldowns.size >= COOLDOWN_MAP_LIMIT) {
-        const now = Date.now();
+        const now = this.clock.now();
         for (const [seatId, until] of this.reportCooldowns) {
           if (until <= now) this.reportCooldowns.delete(seatId);
         }
       }
-      this.reportCooldowns.set(session.seatId, Date.now() + this.options.reportCooldownMs);
+      this.reportCooldowns.set(session.seatId, this.clock.now() + this.options.reportCooldownMs);
     }
     if (target.chat) {
       this.endChat(target.chat, "left", session.id, "reported");
@@ -1306,7 +1348,7 @@ export class ChatService {
         this.sendErrorToSession(session, "stale_chat", "That chat is no longer open.");
         return null;
       }
-      if (Date.now() - last.endedAt > SAFETY_WINDOW_MS) {
+      if (this.clock.now() - last.endedAt > SAFETY_WINDOW_MS) {
         session.lastChat = null;
         this.sendErrorToSession(session, "stale_chat", "That chat ended too long ago to report or block from it.");
         return null;
@@ -1332,7 +1374,7 @@ export class ChatService {
   // --- Comfort: backup code and friends -------------------------------------
 
   private handleBackupCodeCreate(session: SessionState): void {
-    const code = makeBackupCode();
+    const code = makeBackupCode(this.random);
     this.store.setBackupCode(session.seatId, hashCode(normalizeBackupCode(code)));
     this.send(session, { type: "backup_code", code });
   }
@@ -1347,7 +1389,7 @@ export class ChatService {
   }
 
   private handleBackupRedeem(session: SessionState, input: string): void {
-    const now = Date.now();
+    const now = this.clock.now();
     const lock = this.codeLocks.get(session.id) ?? { failures: 0, resetAt: 0, last: now };
     // Only clear the failure count when a lock was set and has now expired.
     if (lock.resetAt > 0 && now >= lock.resetAt) {
@@ -1477,7 +1519,7 @@ export class ChatService {
       this.sendErrorToSession(session, "friend_error", "You blocked or reported this person.");
       return;
     }
-    if (!this.store.getRecentFriendRemoval(session.seatId, seatId, Date.now() - 60_000)) {
+    if (!this.store.getRecentFriendRemoval(session.seatId, seatId, this.clock.now() - 60_000)) {
       this.sendErrorToSession(session, "friend_error", "There is nothing to undo.");
       return;
     }
@@ -1692,7 +1734,7 @@ export class ChatService {
   ): void {
     if (!this.chats.delete(chat.id)) return;
     this.store.endChat(chat.id, reason);
-    const endedAt = Date.now();
+    const endedAt = this.clock.now();
 
     for (const id of [chat.a, chat.b]) {
       const session = this.sessions.get(id);
@@ -1765,7 +1807,7 @@ export class ChatService {
 
   private clearGraceTimer(session: SessionState): void {
     if (session.graceTimer) {
-      clearTimeout(session.graceTimer);
+      this.clock.clearTimeout(session.graceTimer);
       session.graceTimer = null;
     }
   }
@@ -1783,7 +1825,7 @@ export class ChatService {
     this.clearIdleTimer(session);
     if (session.conn || session.inQueue || session.graceTimer) return;
     if (session.chatId !== null && this.chats.has(session.chatId)) return;
-    session.idleTimer = setTimeout(() => {
+    session.idleTimer = this.clock.setTimeout(() => {
       session.idleTimer = null;
       this.evictIdleSession(session.id);
     }, this.idleSessionTtlMs());
@@ -1801,7 +1843,7 @@ export class ChatService {
 
   private clearIdleTimer(session: SessionState): void {
     if (session.idleTimer) {
-      clearTimeout(session.idleTimer);
+      this.clock.clearTimeout(session.idleTimer);
       session.idleTimer = null;
     }
   }

@@ -28,6 +28,11 @@ export interface BuiltApp {
   store: Store;
   service: ChatService;
   config: Config;
+  // Live client sockets, exposed read-only so embedders and tests can
+  // observe slow-consumer state on a real connection. The set itself is
+  // the server's own; adding or removing entries does not connect or
+  // disconnect anyone.
+  sockets: ReadonlySet<WebSocket>;
 }
 
 // Bytes queued for one socket before the server treats it as a slow consumer.
@@ -687,5 +692,5 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     store.close();
   });
 
-  return { app, store, service, config };
+  return { app, store, service, config, sockets: wss.clients };
 }

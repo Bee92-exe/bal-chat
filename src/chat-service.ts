@@ -128,6 +128,8 @@ const CODE_LOCK_MAP_LIMIT = 1000;
 // after primary capacity frees up, so overflow history is never skipped.
 // When a key migrates back to the primary map its overflow copy is older
 // than the direct entry and expires first, so it cannot resurrect a limit.
+// Migration copies the counters into a fresh object: the promoted entry
+// and the overflow bucket never share mutable state afterwards.
 const OVERFLOW_BUCKETS = 1024;
 
 function overflowBucket(key: string): number {
@@ -1501,15 +1503,21 @@ export class ChatService {
     const now = this.clock.now();
     this.pruneCodeLocks(now);
     const bucket = overflowBucket(session.id);
-    const lock =
-      this.codeLocks.get(session.id) ??
-      this.codeLockOverflow.get(bucket) ?? { failures: 0, resetAt: 0, last: now };
+    const stored =
+      this.codeLocks.get(session.id) ?? this.codeLockOverflow.get(bucket);
+    // Work on local copies of the counters, never on the stored object:
+    // an overflow entry is shared with every other session in its
+    // bucket, so mutating it in place would let this session's failures
+    // lock those sessions too, even after this session is promoted to
+    // its own primary entry below.
+    let failures = stored?.failures ?? 0;
+    let resetAt = stored?.resetAt ?? 0;
     // Only clear the failure count when a lock was set and has now expired.
-    if (lock.resetAt > 0 && now >= lock.resetAt) {
-      lock.failures = 0;
-      lock.resetAt = 0;
+    if (resetAt > 0 && now >= resetAt) {
+      failures = 0;
+      resetAt = 0;
     }
-    if (lock.failures >= CODE_FAILURE_LIMIT && now < lock.resetAt) {
+    if (failures >= CODE_FAILURE_LIMIT && now < resetAt) {
       this.sendErrorToSession(session, "bad_code", "Too many tries. Wait a minute and try again.");
       return;
     }
@@ -1517,17 +1525,22 @@ export class ChatService {
     const normalized = normalizeBackupCode(input);
     const seat = normalized.length === 16 ? this.store.findSeatByBackupCodeHash(hashCode(normalized)) : undefined;
     if (!seat) {
-      lock.failures += 1;
-      lock.last = now;
-      if (lock.failures >= CODE_FAILURE_LIMIT) {
-        lock.resetAt = now + CODE_FAILURE_WINDOW_MS;
+      failures += 1;
+      if (failures >= CODE_FAILURE_LIMIT) {
+        resetAt = now + CODE_FAILURE_WINDOW_MS;
       }
+      // Store a fresh object in whichever map takes this session. When
+      // primary space has freed up, the promoted entry is a copy of the
+      // overflow counters, so later failures through either entry no
+      // longer move the other; the overflow snapshot stays as it was
+      // for the sessions still sharing that bucket.
+      const entry = { failures, resetAt, last: now };
       this.pruneCodeLocks(now);
       if (this.codeLocks.has(session.id) || this.codeLocks.size < CODE_LOCK_MAP_LIMIT) {
         this.codeLocks.delete(session.id);
-        this.codeLocks.set(session.id, lock);
+        this.codeLocks.set(session.id, entry);
       } else {
-        this.codeLockOverflow.set(bucket, lock);
+        this.codeLockOverflow.set(bucket, entry);
       }
       this.sendErrorToSession(session, "bad_code", "That backup code was not found. Check it and try again.");
       return;

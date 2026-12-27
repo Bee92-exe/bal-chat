@@ -1,11 +1,13 @@
 import WebSocket, { WebSocketServer } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
+import { hasPendingCredentialClose, sendSocket } from "../src/app.js";
 import {
-  hasPendingCredentialClose,
-  routeInboundFrame,
-  sendSocket
-} from "../src/app.js";
-import { startTestServer, type TestServer } from "./helpers.js";
+  connectClient,
+  sleep,
+  startTestServer,
+  type TestClient,
+  type TestServer
+} from "./helpers.js";
 
 describe("operability", () => {
   let server: TestServer | undefined;
@@ -436,26 +438,39 @@ describe("operability", () => {
     // commit state the client never learns about: a different-seat
     // backup redemption would create a token whose seat_restored is
     // refused, and a find could match a healthy peer to this socket.
-    // Frames route normally before the close is pending, and none
-    // route after it.
-    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
-    await new Promise<void>((resolve) => wss.once("listening", resolve));
-    const address = wss.address();
-    if (!address || typeof address === "string") throw new Error("No test port.");
-    const client = new WebSocket(`ws://127.0.0.1:${address.port}`);
+    // Drive a real application connection into that state and send the
+    // frames through the app's own message handler, so restoring a
+    // handler that forwards text straight to the service fails here:
+    // the redemption would move the session to the owner's seat and
+    // mint a token, and the find would queue it for matching.
+    server = await startTestServer();
+    const clients: TestClient[] = [];
+    let serverSocket: WebSocket | undefined;
     try {
-      const serverSocket = await new Promise<WebSocket>((resolve) => {
-        wss.once("connection", (ws) => resolve(ws));
-      });
-      await new Promise<void>((resolve) => client.once("open", resolve));
-      const routed: string[] = [];
-      const route = (raw: string): void => {
-        routed.push(raw);
-      };
-      routeInboundFrame(serverSocket, JSON.stringify({ type: "find" }), false, route);
-      expect(routed).toHaveLength(1);
+      const owner = await connectClient(server, clients);
+      owner.client.send({ type: "backup_code_create" });
+      const created = await owner.client.next("backup_code");
 
-      (client as unknown as { _socket: { pause(): void } })._socket.pause();
+      const socketsBefore = new Set(server.sockets);
+      const draining = await connectClient(server, clients);
+      serverSocket = [...server.sockets].find((ws) => !socketsBefore.has(ws));
+      if (!serverSocket) throw new Error("No server socket for the draining client.");
+      const seatBefore = server.store.getSeatIdForSession(draining.ready.sessionId);
+      expect(seatBefore).toBeTruthy();
+      expect(seatBefore).not.toBe(
+        server.store.getSeatIdForSession(owner.ready.sessionId)
+      );
+      const tokenCount = (): number =>
+        (
+          server!.store.db
+            .prepare("SELECT COUNT(*) AS count FROM seat_tokens")
+            .get() as { count: number }
+        ).count;
+      const tokensBefore = tokenCount();
+
+      // Cork the server socket so its send backlog piles up past the
+      // slow-consumer guard, then queue a credential behind it: that
+      // is what puts this connection into the pending-close state.
       (serverSocket as unknown as { _socket: { cork(): void } })._socket.cork();
       const filler = JSON.stringify({
         type: "error",
@@ -465,28 +480,83 @@ describe("operability", () => {
       for (let i = 0; i < 2000 && serverSocket.bufferedAmount <= 1024 * 1024; i += 1) {
         serverSocket.send(filler);
       }
+      expect(serverSocket.bufferedAmount).toBeGreaterThan(1024 * 1024);
       expect(
         sendSocket(serverSocket, { type: "seat_restored", seatToken: "queued-token" })
       ).toBe(true);
       expect(hasPendingCredentialClose(serverSocket)).toBe(true);
 
-      routeInboundFrame(
-        serverSocket,
-        JSON.stringify({ type: "backup_redeem", code: "ABCD-EFGH-IJKL-MNOP" }),
-        false,
-        route
+      draining.client.send({ type: "backup_redeem", code: created.code });
+      draining.client.send({ type: "find" });
+      draining.client.ws.send(Buffer.from("binary"));
+      await sleep(200);
+
+      // Nothing the draining client sent may have committed: same seat,
+      // no new seat token, and it is not waiting to be matched.
+      expect(server.store.getSeatIdForSession(draining.ready.sessionId)).toBe(
+        seatBefore
       );
-      routeInboundFrame(serverSocket, JSON.stringify({ type: "find" }), false, route);
-      routeInboundFrame(serverSocket, "binary", true, route);
-      expect(routed).toHaveLength(1);
+      expect(tokenCount()).toBe(tokensBefore);
+      expect(server.service.getLiveStats().waiting).toBe(0);
       expect(serverSocket.readyState).toBe(WebSocket.OPEN);
       expect(hasPendingCredentialClose(serverSocket)).toBe(true);
+
+      // A healthy peer searching now must not be matched to the
+      // draining socket either.
+      const peer = await connectClient(server, clients);
+      peer.client.send({ type: "find" });
+      await peer.client.next("searching");
+      await peer.client.expectNo("matched", 150);
+      expect(server.service.getLiveStats().waiting).toBe(1);
     } finally {
-      client.terminate();
-      for (const ws of wss.clients) ws.terminate();
-      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      if (serverSocket) {
+        (serverSocket as unknown as { _socket: { uncork(): void } })._socket.uncork();
+      }
+      for (const client of clients) await client.terminate();
     }
   }, 30_000);
+
+  it("gives a promoted backup-code lock its own counter", async () => {
+    // When the primary lock map has room again, a session whose
+    // failures were counted in a shared overflow bucket is promoted
+    // to its own entry. That entry must be a copy: if it shared the
+    // overflow object, this session's later failures would also move
+    // the bucket counter and could lock the sessions still sharing it.
+    server = await startTestServer();
+    const clients: TestClient[] = [];
+    try {
+      const { client, ready } = await connectClient(server, clients);
+      type LockEntry = { failures: number; resetAt: number; last: number };
+      const locks = server.service as unknown as {
+        codeLocks: Map<string, LockEntry>;
+        codeLockOverflow: Map<number, LockEntry>;
+      };
+      // Seed every overflow bucket, so this session reads shared state
+      // whichever bucket its id hashes to, while the primary map is
+      // empty and the next failure promotes it.
+      const now = Date.now();
+      for (let bucket = 0; bucket < 1024; bucket += 1) {
+        locks.codeLockOverflow.set(bucket, { failures: 2, resetAt: 0, last: now });
+      }
+
+      client.send({ type: "backup_redeem", code: "AAAA-BBBB-CCCC-DDDD" });
+      await client.next("error", (m) => m.code === "bad_code");
+      expect(locks.codeLocks.get(ready.sessionId)?.failures).toBe(3);
+      for (const entry of locks.codeLockOverflow.values()) {
+        expect(entry.failures).toBe(2);
+      }
+
+      // A further failure moves only the promoted entry.
+      client.send({ type: "backup_redeem", code: "AAAA-BBBB-CCCC-DDDD" });
+      await client.next("error", (m) => m.code === "bad_code");
+      expect(locks.codeLocks.get(ready.sessionId)?.failures).toBe(4);
+      for (const entry of locks.codeLockOverflow.values()) {
+        expect(entry.failures).toBe(2);
+      }
+    } finally {
+      for (const client of clients) await client.terminate();
+    }
+  });
 
   it("does not restart cleanup verification for an initial seat assignment", async () => {
     server = await startTestServer();

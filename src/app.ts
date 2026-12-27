@@ -112,6 +112,43 @@ export function hasPendingCredentialClose(ws: WebSocket): boolean {
   return pendingCredentialCloses.has(ws);
 }
 
+// Sockets the server has decided to close, from the moment the close
+// is issued or deferred until detach. This outlives the pending
+// credential entry: when a drain finishes, that entry is removed
+// before ws.close() runs, and without a terminal mark an in-flight
+// frame during the closing handshake would make the session look
+// eligible for matching again. The listener lets the service
+// withdraw presence at the transition, not at detach.
+const closingSockets = new WeakSet<WebSocket>();
+const terminalListeners = new WeakMap<WebSocket, () => void>();
+
+/** True once the server has issued or deferred a close for this socket. */
+export function isSocketClosing(ws: WebSocket): boolean {
+  return closingSockets.has(ws);
+}
+
+function markSocketClosing(ws: WebSocket): void {
+  if (closingSockets.has(ws)) return;
+  closingSockets.add(ws);
+  terminalListeners.get(ws)?.();
+}
+
+// A single legitimate frame can exceed the backlog limit on its own
+// (a long resumed history). Closing on the next small frame would
+// disconnect a client that is reading normally, and reconnecting
+// would request the same history again. After such a frame, small
+// frames may still queue within a bounded allowance above the
+// backlog it created, for a bounded time; anything beyond that is
+// a genuine slow consumer. The allowance is set once, when the
+// backlog first crosses the limit, and never extended by the small
+// frames it lets through.
+const OVERSIZED_FRAME_ALLOWANCE_BYTES = 64 * 1024;
+const OVERSIZED_FRAME_GRACE_MS = 5 * 60_000;
+const oversizedFrameAllowances = new WeakMap<
+  WebSocket,
+  { capBytes: number; deadline: number }
+>();
+
 /**
  * Record a close requested while a credential drains, to be sent once
  * the backlog empties instead of closing early and risking the queued
@@ -139,6 +176,7 @@ function scheduleCredentialClose(
   deadlineMs: number
 ): void {
   pendingCredentialCloses.set(ws, { code: 4008, reason: "slow_consumer" });
+  markSocketClosing(ws);
   drainFrameBuckets.set(
     ws,
     new TokenBucket(DRAIN_FRAME_BUDGET, DRAIN_FRAME_REFILL_PER_MS)
@@ -148,14 +186,15 @@ function scheduleCredentialClose(
     if (ws.readyState !== ws.OPEN) {
       clearInterval(timer);
       pendingCredentialCloses.delete(ws);
-      drainFrameBuckets.delete(ws);
       return;
     }
     if (ws.bufferedAmount > 0 && Date.now() < deadline) return;
     clearInterval(timer);
     const pending = pendingCredentialCloses.get(ws);
     pendingCredentialCloses.delete(ws);
-    drainFrameBuckets.delete(ws);
+    // The socket stays marked closing and its inbound frame budget
+    // stays in place, so an in-flight frame during the closing
+    // handshake is still treated as terminal, not as a live client.
     try {
       ws.close(pending?.code ?? 4008, pending?.reason ?? "slow_consumer");
     } catch {
@@ -183,16 +222,27 @@ export function sendSocket(
     payload.type === "seat_restored" ||
     payload.type === "backup_code" ||
     payload.type === "ready";
+  const serialized = JSON.stringify(payload);
+  const frameBytes = Buffer.byteLength(serialized);
   if (!credential && ws.bufferedAmount > MAX_SOCKET_BACKLOG_BYTES) {
-    try {
-      ws.close(4008, "slow_consumer");
-    } catch {
-      // The socket may already be closed.
+    const allowance = oversizedFrameAllowances.get(ws);
+    const withinAllowance =
+      allowance !== undefined &&
+      Date.now() < allowance.deadline &&
+      ws.bufferedAmount + frameBytes <= allowance.capBytes;
+    if (!withinAllowance) {
+      oversizedFrameAllowances.delete(ws);
+      markSocketClosing(ws);
+      try {
+        ws.close(4008, "slow_consumer");
+      } catch {
+        // The socket may already be closed.
+      }
+      return false;
     }
-    return false;
   }
   try {
-    ws.send(JSON.stringify(payload));
+    ws.send(serialized);
     // The credential is queued, so still report success (the caller must
     // not roll back the committed code), but a backlog that stays over
     // the limit after it means this client is not keeping up: close once
@@ -203,6 +253,19 @@ export function sendSocket(
         options.credentialClosePollMs ?? CREDENTIAL_CLOSE_POLL_MS,
         options.credentialCloseDeadlineMs ?? CREDENTIAL_CLOSE_DEADLINE_MS
       );
+    } else if (ws.bufferedAmount > MAX_SOCKET_BACKLOG_BYTES) {
+      // This frame pushed the backlog over the limit. Grant the
+      // bounded allowance once; frames it lets through do not
+      // extend the cap or the deadline.
+      const allowance = oversizedFrameAllowances.get(ws);
+      if (!allowance || Date.now() >= allowance.deadline) {
+        oversizedFrameAllowances.set(ws, {
+          capBytes: ws.bufferedAmount + OVERSIZED_FRAME_ALLOWANCE_BYTES,
+          deadline: Date.now() + OVERSIZED_FRAME_GRACE_MS
+        });
+      }
+    } else {
+      oversizedFrameAllowances.delete(ws);
     }
     return true;
   } catch {
@@ -291,7 +354,7 @@ export function routeInboundFrame(
   isBinary: boolean,
   route: (raw: string) => void
 ): void {
-  if (pendingCredentialCloses.has(ws)) {
+  if (pendingCredentialCloses.has(ws) || closingSockets.has(ws)) {
     let bucket = drainFrameBuckets.get(ws);
     if (!bucket) {
       bucket = new TokenBucket(DRAIN_FRAME_BUDGET, DRAIN_FRAME_REFILL_PER_MS);
@@ -765,6 +828,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       get credentialDraining() {
         return hasPendingCredentialClose(ws);
       },
+      // Terminal from the moment a close is issued or deferred,
+      // including after a credential drain finishes and its close
+      // is sent: the session must not become eligible again during
+      // the closing handshake.
+      get closing() {
+        return closingSockets.has(ws) || ws.readyState !== ws.OPEN;
+      },
       send: (payload) => {
         const sent = sendSocket(ws, payload);
         // Tell the service as soon as this socket starts draining a
@@ -781,6 +851,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
         // replaced session still ends 4001 and a signed-out device
         // 4003, instead of both collapsing into a retryable 4008.
         if (deferCredentialClose(ws, code, reason)) return;
+        markSocketClosing(ws);
         try {
           ws.close(code, reason);
         } catch {
@@ -791,9 +862,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
 
     const attached: ConnectionState = service.attach(connection);
     state = attached;
+    // Withdraw presence as soon as this socket turns terminal,
+    // even when the drain or close starts from a direct sendSocket
+    // call rather than through the service.
+    terminalListeners.set(ws, () => service.noteConnectionTerminal(attached));
 
     ws.on("message", (data, isBinary) => {
-      attached.credentialDraining = hasPendingCredentialClose(ws);
+      // Monotonic: once draining, always terminal until detach.
+      // Clearing the flag when the drain poll removes its entry
+      // would make the session eligible again mid-handshake.
+      if (hasPendingCredentialClose(ws)) attached.credentialDraining = true;
       routeInboundFrame(ws, data.toString(), isBinary, (raw) =>
         service.handleRaw(attached, raw)
       );
@@ -811,7 +889,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       // scheduleCredentialClose once its backlog empties (or at its
       // deadline). Its ping would sit behind that backlog, so the
       // heartbeat must not terminate it for a pong it cannot send yet.
-      if (hasPendingCredentialClose(ws)) {
+      if (hasPendingCredentialClose(ws) || closingSockets.has(ws)) {
         alive.set(ws, true);
         continue;
       }

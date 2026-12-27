@@ -1,9 +1,14 @@
 import WebSocket, { WebSocketServer } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
-import { hasPendingCredentialClose, sendSocket } from "../src/app.js";
+import {
+  hasPendingCredentialClose,
+  isSocketClosing,
+  sendSocket
+} from "../src/app.js";
 import {
   connectClient,
   matchPair,
+  sleep,
   startTestServer,
   TestClient,
   type TestServer
@@ -1014,4 +1019,233 @@ describe("operability", () => {
     expect(countFor(chatIds[0]!)).toBe(0);
     expect(countFor(chatIds[1]!)).toBe(0);
   });
+
+  it("lets small frames follow one oversized frame within a bounded allowance", async () => {
+    // A single legitimate frame (a long resumed history) can exceed
+    // the backlog limit on its own. The next small frame must not
+    // close a client that is reading normally; only queueing beyond
+    // the bounded allowance makes it a slow consumer.
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => wss.once("listening", resolve));
+    const address = wss.address();
+    if (!address || typeof address === "string") throw new Error("No test port.");
+    const client = new WebSocket(`ws://127.0.0.1:${address.port}`);
+    try {
+      const serverSocket = await new Promise<WebSocket>((resolve) => {
+        wss.once("connection", (ws) => resolve(ws));
+      });
+      await new Promise<void>((resolve) => client.once("open", resolve));
+      (client as unknown as { _socket: { pause(): void } })._socket.pause();
+      (serverSocket as unknown as { _socket: { cork(): void } })._socket.cork();
+
+      expect(
+        sendSocket(serverSocket, {
+          type: "error",
+          code: "bad_message",
+          message: "x".repeat(1_200_000)
+        })
+      ).toBe(true);
+      expect(serverSocket.bufferedAmount).toBeGreaterThan(1024 * 1024);
+      expect(isSocketClosing(serverSocket)).toBe(false);
+
+      // A typing-sized frame behind the oversized one still queues.
+      expect(
+        sendSocket(serverSocket, { type: "typing", on: true })
+      ).toBe(true);
+      expect(isSocketClosing(serverSocket)).toBe(false);
+
+      // Filling past the allowance is a genuine slow consumer.
+      let accepted = true;
+      for (let i = 0; i < 20 && accepted; i += 1) {
+        accepted = sendSocket(serverSocket, {
+          type: "error",
+          code: "bad_message",
+          message: "x".repeat(16 * 1024)
+        });
+      }
+      expect(accepted).toBe(false);
+      expect(isSocketClosing(serverSocket)).toBe(true);
+
+      const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+        client.once("close", (code, reason) => resolve({ code, reason: reason.toString() }));
+      });
+      (serverSocket as unknown as { _socket: { uncork(): void } })._socket.uncork();
+      (client as unknown as { _socket: { resume(): void } })._socket.resume();
+      await expect(closed).resolves.toEqual({ code: 4008, reason: "slow_consumer" });
+    } finally {
+      client.terminate();
+      for (const ws of wss.clients) ws.terminate();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    }
+  }, 30_000);
+
+  it("withdraws presence at terminal transition and invites a healthy device", async () => {
+    server = await startTestServer();
+    const srv = server;
+    const clients: TestClient[] = [];
+    const corked: WebSocket[] = [];
+    try {
+      const connectWithSocket = async () => {
+        const socketsBefore = new Set(srv.sockets);
+        const connected = await connectClient(srv, clients);
+        const socket = [...srv.sockets].find((ws) => !socketsBefore.has(ws));
+        if (!socket) throw new Error("No server socket for the new client.");
+        return { ...connected, socket };
+      };
+      const drainSocket = (socket: WebSocket): void => {
+        (socket as unknown as { _socket: { cork(): void } })._socket.cork();
+        corked.push(socket);
+        const filler = JSON.stringify({
+          type: "error",
+          code: "bad_message",
+          message: "x".repeat(16 * 1024)
+        });
+        for (let i = 0; i < 2000 && socket.bufferedAmount <= 1024 * 1024; i += 1) {
+          socket.send(filler);
+        }
+        expect(socket.bufferedAmount).toBeGreaterThan(1024 * 1024);
+        expect(
+          sendSocket(socket, { type: "seat_restored", seatToken: "queued-token" })
+        ).toBe(true);
+        expect(hasPendingCredentialClose(socket)).toBe(true);
+        expect(isSocketClosing(socket)).toBe(true);
+      };
+
+      // Invitation: the friend's first device is draining, but a
+      // second healthy device on the same seat can still receive
+      // the invite, so the friend is not offline.
+      const socketsBeforePair = new Set(srv.sockets);
+      const pair = await matchPair(srv, clients);
+      const pairSockets = [...srv.sockets].filter(
+        (ws) => !socketsBeforePair.has(ws)
+      );
+      expect(pairSockets).toHaveLength(2);
+      const friendSocket = pairSockets[1]!;
+      pair.a.send({ type: "friend_request", chatId: pair.aMatched.chatId });
+      await pair.a.next("friends", (m) => m.outgoing.length === 1);
+      const bIncoming = await pair.b.next(
+        "friends",
+        (m) => m.incoming.length === 1
+      );
+      pair.b.send({
+        type: "friend_respond",
+        seatId: bIncoming.incoming[0]!.seatId,
+        accept: true
+      });
+      const aFriends = await pair.a.next("friends", (m) => m.friends.length === 1);
+      await pair.b.next("friends", (m) => m.friends.length === 1);
+      const bSeat = aFriends.friends[0]!.seatId;
+      pair.a.send({ type: "leave" });
+      await pair.a.next("left");
+      await pair.b.next("partner_left");
+
+      const secondToken = srv.store.addSeatToken(bSeat);
+      const secondDevice = await TestClient.connect(srv.wsUrl);
+      clients.push(secondDevice);
+      await secondDevice.hello(undefined, secondToken);
+
+      drainSocket(friendSocket);
+      pair.a.send({ type: "friend_invite", seatId: bSeat });
+      await secondDevice.next("friends", (m) => m.invites.length === 1);
+      await pair.a.expectNo("error", 100);
+
+      // Partner presence: a matched client that starts draining is
+      // away at once, not minutes later when its socket detaches.
+      const socketsBeforePair2 = new Set(srv.sockets);
+      const pair2 = await matchPair(srv, clients);
+      const pair2Sockets = [...srv.sockets].filter(
+        (ws) => !socketsBeforePair2.has(ws)
+      );
+      expect(pair2Sockets).toHaveLength(2);
+      drainSocket(pair2Sockets[0]!);
+      await pair2.b.next("partner_away");
+      expect(pair2Sockets[0]!.readyState).toBe(WebSocket.OPEN);
+      expect(hasPendingCredentialClose(pair2Sockets[0]!)).toBe(true);
+
+      // Closing handshake: once the drain deadline passes and the
+      // close is sent, the session stays terminal. An in-flight
+      // find during the handshake must not make it matchable again.
+      const queued = await connectWithSocket();
+      queued.client.send({ type: "find" });
+      await queued.client.next("searching");
+      (queued.socket as unknown as { _socket: { cork(): void } })._socket.cork();
+      corked.push(queued.socket);
+      const filler = JSON.stringify({
+        type: "error",
+        code: "bad_message",
+        message: "x".repeat(16 * 1024)
+      });
+      for (let i = 0; i < 2000 && queued.socket.bufferedAmount <= 1024 * 1024; i += 1) {
+        queued.socket.send(filler);
+      }
+      expect(
+        sendSocket(
+          queued.socket,
+          { type: "seat_restored", seatToken: "queued-token" },
+          { credentialClosePollMs: 10, credentialCloseDeadlineMs: 10 }
+        )
+      ).toBe(true);
+      const deadline = Date.now() + 5_000;
+      while (hasPendingCredentialClose(queued.socket)) {
+        if (Date.now() > deadline) throw new Error("Drain close never fired.");
+        await sleep(20);
+      }
+      expect(isSocketClosing(queued.socket)).toBe(true);
+      expect(queued.socket.readyState).not.toBe(WebSocket.OPEN);
+
+      queued.client.send({ type: "find" });
+      await sleep(100);
+      const peer = await connectClient(srv, clients);
+      peer.client.send({ type: "find" });
+      await peer.client.next("searching");
+      await peer.client.expectNo("matched", 200);
+      expect(srv.service.getLiveStats().waiting).toBe(1);
+    } finally {
+      for (const socket of corked) {
+        (socket as unknown as { _socket: { uncork(): void } })._socket.uncork();
+      }
+      for (const client of clients) await client.terminate();
+    }
+  }, 30_000);
+
+  it("caps resumed history by serialized size, keeping the latest messages", async () => {
+    server = await startTestServer();
+    const srv = server;
+    const clients: TestClient[] = [];
+    try {
+      const pair = await matchPair(srv, clients);
+      // Control characters JSON-escape to six bytes each, so 500
+      // messages of 500 characters serialize far past the backlog
+      // limit if only the message count is capped.
+      const body = "\u0001".repeat(500);
+      for (let i = 0; i < 499; i += 1) {
+        srv.store.insertMessage(
+          pair.aMatched.chatId,
+          pair.aReady.sessionId,
+          `history-${i}`,
+          body
+        );
+      }
+      srv.store.insertMessage(
+        pair.aMatched.chatId,
+        pair.aReady.sessionId,
+        "history-latest",
+        "latest-history"
+      );
+
+      await pair.b.terminate();
+      const resumedSide = await connectClient(srv, clients, pair.bReady.token);
+      const resumed = await resumedSide.client.next("resumed");
+      expect(resumed.messages.length).toBeGreaterThan(0);
+      expect(resumed.messages.length).toBeLessThan(500);
+      expect(resumed.messages[resumed.messages.length - 1]!.text).toBe(
+        "latest-history"
+      );
+      expect(Buffer.byteLength(JSON.stringify(resumed))).toBeLessThan(
+        300 * 1024
+      );
+    } finally {
+      for (const client of clients) await client.terminate();
+    }
+  }, 30_000);
 });

@@ -29,6 +29,15 @@ export interface Connection {
    * drop out of matching.
    */
   readonly credentialDraining?: boolean;
+  /**
+   * True once the transport has issued (or deferred) a close for
+   * this socket, including a slow-consumer close and the moment a
+   * credential drain finishes and its close is finally sent. The
+   * socket stays terminal until detach: it must not be matched,
+   * invited, or shown present, even if an in-flight frame arrives
+   * during the closing handshake.
+   */
+  readonly closing?: boolean;
 }
 
 export interface ConnectionState {
@@ -53,6 +62,8 @@ export interface ConnectionState {
    */
   credentialDraining: boolean;
   closing: boolean;
+  /** Partner/friend presence has already been withdrawn for a terminal socket. */
+  terminalNoted: boolean;
 }
 
 export type TimerHandle = ReturnType<typeof setTimeout>;
@@ -124,6 +135,13 @@ interface ChatState {
 
 const PARTNER = { label: "Stranger" } as const;
 const HISTORY_LIMIT = 500;
+// Cap the resumed history by serialized size as well as count. Five
+// hundred long or heavily escaped messages can exceed the transport's
+// 1 MiB slow-consumer backlog on their own; the next small frame
+// (typing, online count) would then close a client that is reading
+// normally, and reconnecting would request the same history again.
+// Keep the most recent messages that fit well under that backlog.
+const HISTORY_MAX_BYTES = 256 * 1024;
 const APPEAL_MAX_LENGTH = 500;
 const HOUR_MS = 60 * 60 * 1000;
 const BAN_STEPS_MS = [30 * 60 * 1000, 24 * HOUR_MS, 7 * 24 * HOUR_MS];
@@ -259,7 +277,8 @@ export class ChatService {
       challengeDifficulty: 0,
       challengeIssuedAt: 0,
       frameBucket: new TokenBucket(FRAME_BUCKET_CAPACITY, FRAME_REFILL_PER_MS, this.clock.now()),
-      closing: false
+      closing: false,
+      terminalNoted: false
     };
     this.connections.set(state.id, state);
     return state;
@@ -268,6 +287,15 @@ export class ChatService {
   handleRaw(state: ConnectionState, raw: string): void {
     if (this.closed || state.closing) return;
     if (state.conn.credentialDraining) state.credentialDraining = true;
+    // A terminal socket (credential draining, or a close already
+    // issued) can still deliver an in-flight frame during the
+    // closing handshake. Only the protective writes route, exactly
+    // as in the transport adapter; anything else could commit
+    // state whose reply can never be queued.
+    const terminal = Boolean(
+      state.credentialDraining || state.conn.closing
+    );
+    if (terminal) this.noteConnectionTerminal(state);
 
     // A socket draining a queued credential is never closed for a
     // flood: the deferred close owns its teardown, and closing now
@@ -276,10 +304,14 @@ export class ChatService {
     // protective action can still route once the bucket refills. The
     // retry peek does not consume a token, so a frame inside the
     // budget still goes through the take below exactly as before.
-    if (state.credentialDraining && state.frameBucket.retryAfterMs(this.clock.now()) > 0) return;
+    if (terminal && state.frameBucket.retryAfterMs(this.clock.now()) > 0) return;
 
     // A flood of tiny frames is dropped before JSON parsing or any database work.
     if (!state.frameBucket.take(this.clock.now())) {
+      // Never close a terminal socket early for a flood: a queued
+      // credential behind its backlog could be destroyed, and a
+      // close already issued needs no second one.
+      if (terminal) return;
       state.closing = true;
       this.incrementMetricSafely("frame_floods");
       state.conn.send({
@@ -298,6 +330,16 @@ export class ChatService {
     }
 
     const message = parsed.message;
+
+    if (
+      terminal &&
+      message.type !== "report" &&
+      message.type !== "block" &&
+      message.type !== "leave" &&
+      message.type !== "seat_logout_others"
+    ) {
+      return;
+    }
 
     if (state.sessionId === null) {
       if (message.type !== "hello") {
@@ -374,6 +416,46 @@ export class ChatService {
     }
   }
 
+  /**
+   * Withdraw presence for a socket that has become terminal while
+   * still attached: a credential drain can last minutes, and a
+   * closing handshake can stall, so the partner and friends must
+   * not keep seeing this session as present until detach. The
+   * reconnect grace timer still starts at detach, when the socket
+   * is actually gone. Runs once per connection.
+   */
+  noteConnectionTerminal(state: ConnectionState): void {
+    if (state.terminalNoted) return;
+    state.terminalNoted = true;
+    if (state.conn.credentialDraining) state.credentialDraining = true;
+    if (state.sessionId === null) return;
+    const session = this.sessions.get(state.sessionId);
+    if (!session || session.conn?.id !== state.id) return;
+
+    if (session.inQueue) {
+      session.inQueue = false;
+      this.removeFromQueue(session.id);
+    }
+    if (session.chatId) {
+      const chat = this.chats.get(session.chatId);
+      if (chat && chat.present.get(session.id) === true) {
+        chat.present.set(session.id, false);
+        if (!chat.away.has(session.id)) {
+          chat.away.add(session.id);
+          const partner = this.sessions.get(otherMember(chat, session.id));
+          if (partner?.conn && !this.isConnectionTerminal(partner)) {
+            this.send(partner, {
+              type: "partner_away",
+              graceMs: this.options.graceMs
+            });
+          }
+        }
+      }
+    }
+    this.notifyFriendsOfSeat(session.seatId);
+    this.broadcastOnline();
+  }
+
   detach(state: ConnectionState): void {
     if (this.closed) return;
 
@@ -396,13 +478,20 @@ export class ChatService {
 
     if (session.chatId) {
       const chat = this.chats.get(session.chatId);
-      if (chat && chat.present.get(session.id) === true) {
+      if (chat) {
+        // Presence may already have been withdrawn when the socket
+        // became terminal; the away notice goes out once, but the
+        // reconnect grace starts here, at actual detach.
+        const wasPresent = chat.present.get(session.id) === true;
         chat.present.set(session.id, false);
+        const newlyAway = !chat.away.has(session.id);
         chat.away.add(session.id);
 
-        const partner = this.sessions.get(otherMember(chat, session.id));
-        if (partner?.conn) {
-          this.send(partner, { type: "partner_away", graceMs: this.options.graceMs });
+        if (wasPresent && newlyAway) {
+          const partner = this.sessions.get(otherMember(chat, session.id));
+          if (partner?.conn && !this.isConnectionTerminal(partner)) {
+            this.send(partner, { type: "partner_away", graceMs: this.options.graceMs });
+          }
         }
 
         this.clearGraceTimer(session);
@@ -421,7 +510,9 @@ export class ChatService {
   getOnlineCount(): number {
     let count = 0;
     for (const session of this.sessions.values()) {
-      if (session.conn) count += 1;
+      // A terminal socket cannot receive anything; counting it as
+      // online would promise a presence that is already gone.
+      if (session.conn && !this.isConnectionTerminal(session)) count += 1;
     }
     return count;
   }
@@ -691,23 +782,43 @@ export class ChatService {
   }
 
   private resumeChat(session: SessionState, chat: ChatState): void {
-    chat.present.set(session.id, true);
-
     const partnerId = otherMember(chat, session.id);
     const partner = this.sessions.get(partnerId);
 
-    if (chat.away.delete(session.id) && partner?.conn) {
-      this.send(partner, { type: "partner_back" });
+    // A socket that turned terminal during hello (its ready frame
+    // queued behind a backlog) is not back: keep it marked away so
+    // the partner is not told otherwise, and let the reconnect
+    // that follows do the real resume.
+    if (!this.isConnectionTerminal(session)) {
+      chat.present.set(session.id, true);
+      if (chat.away.delete(session.id) && partner?.conn) {
+        this.send(partner, { type: "partner_back" });
+      }
     }
 
-    const messages = this.store
+    const all = this.store
       .getMessages(chat.id, HISTORY_LIMIT)
       .map((record) => this.toMessageView(record, session.id));
+    // Most recent messages first until the byte budget fills; the
+    // latest message always goes, even if it alone is oversized.
+    const messages: MessageView[] = [];
+    let bytes = 0;
+    for (let i = all.length - 1; i >= 0; i -= 1) {
+      const view = all[i]!;
+      const size = Buffer.byteLength(JSON.stringify(view)) + 1;
+      if (messages.length > 0 && bytes + size > HISTORY_MAX_BYTES) break;
+      messages.push(view);
+      bytes += size;
+    }
+    messages.reverse();
 
     this.send(session, {
       type: "resumed",
       chatId: chat.id,
-      partnerPresent: chat.present.get(partnerId) === true && Boolean(partner?.conn),
+      partnerPresent:
+        chat.present.get(partnerId) === true &&
+        Boolean(partner?.conn) &&
+        Boolean(partner && !this.isConnectionTerminal(partner)),
       messages
     });
   }
@@ -797,17 +908,21 @@ export class ChatService {
    * while another partner is waiting, so people meet someone new first.
    */
   /**
-   * True when the session's socket is draining a queued credential
-   * before its deferred close. No reply can be queued behind that
-   * backlog, so the session cannot receive a matched frame and must
-   * not be given a new chat, by matching or by invitation.
+   * True when the session's socket is terminal: draining a queued
+   * credential before its deferred close, or already closing. No
+   * reply can be queued on it, so the session cannot receive a
+   * matched frame and must not be given a new chat, by matching
+   * or by invitation, and must not be shown as present. The live
+   * transport flags are read as well as the cached state, because
+   * a queued session that sends nothing more must still drop out,
+   * and a drain that has just finished closing must not become
+   * eligible again during the closing handshake.
    */
-  private isCredentialDraining(session: SessionState): boolean {
+  private isConnectionTerminal(session: SessionState): boolean {
     if (!session.conn) return false;
-    if (session.conn.credentialDraining) return true;
-    return Boolean(
-      this.connections.get(session.conn.id)?.credentialDraining
-    );
+    if (session.conn.credentialDraining || session.conn.closing) return true;
+    const state = this.connections.get(session.conn.id);
+    return Boolean(state?.credentialDraining || state?.closing);
   }
 
   private tryMatch(): void {
@@ -817,7 +932,7 @@ export class ChatService {
         Boolean(session) &&
         session!.inQueue &&
         Boolean(session!.conn) &&
-        !this.isCredentialDraining(session!) &&
+        !this.isConnectionTerminal(session!) &&
         (!session!.chatId || !this.chats.has(session!.chatId));
       if (!valid) {
         if (session) session.inQueue = false;
@@ -930,7 +1045,14 @@ export class ChatService {
     if (existing) {
       const chat = this.chats.get(existing.chatId);
       const partnerId = chat ? otherMember(chat, session.id) : null;
-      const delivered = Boolean(chat && partnerId && chat.present.get(partnerId) === true);
+      const partner = partnerId ? this.sessions.get(partnerId) : undefined;
+      const delivered = Boolean(
+        chat &&
+          partnerId &&
+          partner &&
+          chat.present.get(partnerId) === true &&
+          !this.isConnectionTerminal(partner)
+      );
 
       this.send(session, {
         type: "ack",
@@ -1719,15 +1841,30 @@ export class ChatService {
   }
 
   private connectedSessionForSeat(seatId: string): SessionState | undefined {
+    // Any healthy device counts: a seat whose first connected
+    // device is draining a credential is not offline while another
+    // device can still receive the invitation.
     for (const session of this.sessions.values()) {
-      if (session.conn && session.seatId === seatId) return session;
+      if (
+        session.conn &&
+        session.seatId === seatId &&
+        !this.isConnectionTerminal(session)
+      ) {
+        return session;
+      }
     }
     return undefined;
   }
 
   private sendToSeat(seatId: string, message: ServerMessage): void {
     for (const session of this.sessions.values()) {
-      if (session.conn && session.seatId === seatId) this.send(session, message);
+      if (
+        session.conn &&
+        session.seatId === seatId &&
+        !this.isConnectionTerminal(session)
+      ) {
+        this.send(session, message);
+      }
     }
   }
 
@@ -1749,7 +1886,7 @@ export class ChatService {
       return;
     }
     const target = this.connectedSessionForSeat(seatId);
-    if (!target || this.isCredentialDraining(target)) {
+    if (!target || this.isConnectionTerminal(target)) {
       // A draining friend cannot receive the invite behind its
       // backlog, so it is offline for this purpose.
       this.sendErrorToSession(session, "friend_error", "That friend is offline right now.");
@@ -1811,8 +1948,8 @@ export class ChatService {
       this.connections.get(inviter.conn.id)?.closing ||
       // Either side draining a queued credential cannot receive the
       // matched frame, so the chat must not start.
-      this.isCredentialDraining(inviter) ||
-      this.isCredentialDraining(session) ||
+      this.isConnectionTerminal(inviter) ||
+      this.isConnectionTerminal(session) ||
       (inviter.chatId && this.chats.has(inviter.chatId)) ||
       this.isBanned(inviter)
     ) {
@@ -1849,7 +1986,9 @@ export class ChatService {
   private buildFriendsMessage(seatId: string): Extract<ServerMessage, { type: "friends" }> {
     const onlineSeats = new Set<string>();
     for (const session of this.sessions.values()) {
-      if (session.conn) onlineSeats.add(session.seatId);
+      if (session.conn && !this.isConnectionTerminal(session)) {
+        onlineSeats.add(session.seatId);
+      }
     }
 
     const friends: FriendView[] = this.store.getFriendSeatIds(seatId).map((id) => ({
@@ -1877,14 +2016,20 @@ export class ChatService {
   /** Push the latest friend list to every live socket of one seat. */
   private sendFriendsToSeat(seatId: string): void {
     for (const session of this.sessions.values()) {
-      if (session.conn && session.seatId === seatId) this.sendFriends(session);
+      if (
+        session.conn &&
+        session.seatId === seatId &&
+        !this.isConnectionTerminal(session)
+      ) {
+        this.sendFriends(session);
+      }
     }
   }
 
   /** Refresh friend online state on live sockets whose list touches this seat. */
   private notifyFriendsOfSeat(seatId: string): void {
     for (const session of this.sessions.values()) {
-      if (!session.conn) continue;
+      if (!session.conn || this.isConnectionTerminal(session)) continue;
       if (
         session.seatId === seatId ||
         this.store.getFriendSeatIds(session.seatId).includes(seatId)
@@ -2049,7 +2194,16 @@ export class ChatService {
 
   private send(session: SessionState, message: ServerMessage): boolean {
     if (!session.conn) return false;
-    return session.conn.send(message);
+    const sent = session.conn.send(message);
+    // This frame may have put the socket into a credential drain
+    // or tripped the slow-consumer close. Withdraw presence now,
+    // not at detach minutes later. The transport also reports the
+    // transition directly; the once-guard makes either path safe.
+    if (this.isConnectionTerminal(session)) {
+      const state = this.connections.get(session.conn.id);
+      if (state) this.noteConnectionTerminal(state);
+    }
+    return sent;
   }
 
   private sendError(state: ConnectionState, code: ErrorCode, message: string, clientMsgId?: string): void {
@@ -2074,7 +2228,7 @@ export class ChatService {
     const count = this.getOnlineCount();
     const message: ServerMessage = { type: "online", count };
     for (const session of this.sessions.values()) {
-      if (session.conn) session.conn.send(message);
+      if (session.conn) this.send(session, message);
     }
   }
 }

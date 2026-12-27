@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import { hasPendingCredentialClose, sendSocket } from "../src/app.js";
 import {
   connectClient,
-  sleep,
   startTestServer,
   type TestClient,
   type TestServer
@@ -433,7 +432,7 @@ describe("operability", () => {
     }
   }, 30_000);
 
-  it("refuses inbound frames while a credential close is pending", async () => {
+  it("refuses inbound frames while a credential close is pending, except safety actions", async () => {
     // A draining socket can queue no reply, so routing its frames could
     // commit state the client never learns about: a different-seat
     // backup redemption would create a token whose seat_restored is
@@ -455,6 +454,17 @@ describe("operability", () => {
       const draining = await connectClient(server, clients);
       serverSocket = [...server.sockets].find((ws) => !socketsBefore.has(ws));
       if (!serverSocket) throw new Error("No server socket for the draining client.");
+
+      // Match the draining client first, so a report sent while it
+      // drains has a real chat to act on below.
+      draining.client.send({ type: "find" });
+      await draining.client.next("searching");
+      const partner = await connectClient(server, clients);
+      partner.client.send({ type: "find" });
+      const [drainingMatched] = await Promise.all([
+        draining.client.next("matched"),
+        partner.client.next("matched")
+      ]);
       const seatBefore = server.store.getSeatIdForSession(draining.ready.sessionId);
       expect(seatBefore).toBeTruthy();
       expect(seatBefore).not.toBe(
@@ -486,10 +496,35 @@ describe("operability", () => {
       ).toBe(true);
       expect(hasPendingCredentialClose(serverSocket)).toBe(true);
 
+      // Observe the server socket's message events, registered after
+      // the application handler, so each observed frame has already
+      // been through that handler. A fixed sleep could assert before
+      // the frames were processed and pass with the guard removed.
+      let inboundSeen = 0;
+      let inboundWaiters: Array<() => void> = [];
+      serverSocket.on("message", () => {
+        inboundSeen += 1;
+        const waiters = inboundWaiters;
+        inboundWaiters = [];
+        for (const wake of waiters) wake();
+      });
+      const waitInbound = async (count: number): Promise<void> => {
+        const deadline = Date.now() + 5_000;
+        while (inboundSeen < count) {
+          if (Date.now() > deadline) {
+            throw new Error(`Only ${inboundSeen} of ${count} inbound frames arrived.`);
+          }
+          await new Promise<void>((resolve) => {
+            inboundWaiters.push(resolve);
+            setTimeout(resolve, 50);
+          });
+        }
+      };
+
       draining.client.send({ type: "backup_redeem", code: created.code });
       draining.client.send({ type: "find" });
       draining.client.ws.send(Buffer.from("binary"));
-      await sleep(200);
+      await waitInbound(3);
 
       // Nothing the draining client sent may have committed: same seat,
       // no new seat token, and it is not waiting to be matched.
@@ -499,6 +534,29 @@ describe("operability", () => {
       expect(tokenCount()).toBe(tokensBefore);
       expect(server.service.getLiveStats().waiting).toBe(0);
       expect(serverSocket.readyState).toBe(WebSocket.OPEN);
+      expect(hasPendingCredentialClose(serverSocket)).toBe(true);
+
+      // A report is the exception: the write must not be silently
+      // dropped just because its acknowledgement cannot be queued
+      // behind the backlog. It commits, blocks, and ends the chat,
+      // which the partner can see even though the draining client
+      // cannot be told yet.
+      const reportCount = (): number =>
+        (
+          server!.store.db
+            .prepare("SELECT COUNT(*) AS count FROM reports")
+            .get() as { count: number }
+        ).count;
+      expect(reportCount()).toBe(0);
+      draining.client.send({
+        type: "report",
+        chatId: drainingMatched.chatId,
+        category: "spam",
+        note: ""
+      });
+      await waitInbound(4);
+      expect(reportCount()).toBe(1);
+      await partner.client.next("partner_left");
       expect(hasPendingCredentialClose(serverSocket)).toBe(true);
 
       // A healthy peer searching now must not be matched to the

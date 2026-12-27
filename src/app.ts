@@ -150,6 +150,29 @@ export function sendSocket(
   }
 }
 
+// Sockets already told their inbound frames are being refused while a
+// credential drains, so the refusal itself cannot grow the backlog.
+const drainRefusalsSent = new WeakSet<WebSocket>();
+
+/**
+ * True for a report or block frame. Only the type is peeked at here;
+ * the service still validates the whole frame before acting on it.
+ */
+function isSafetyFrame(data: string): boolean {
+  if (data.length > MAX_RAW_MESSAGE_LENGTH) return false;
+  try {
+    const parsed: unknown = JSON.parse(data);
+    return (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      ((parsed as { type?: unknown }).type === "report" ||
+        (parsed as { type?: unknown }).type === "block")
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Route one inbound frame, unless the socket is draining a queued
  * credential before its deferred close. Such a socket is terminal: no
@@ -157,8 +180,15 @@ export function sendSocket(
  * commit state the client never learns about (a different-seat backup
  * redemption creating a token whose seat_restored is refused, or a find
  * matching a healthy peer to someone who cannot receive the matched
- * frame). Refusing every frame keeps the queued credential and its
- * deferred close unchanged; the client retries after reconnecting.
+ * frame). Those frames are refused, with one error queued behind the
+ * credential so the client can tell a refusal from a reply still on its
+ * way, and retries after reconnecting.
+ *
+ * Report and block are the exception: the write is the point, it stays
+ * valid even though the acknowledgement cannot be queued, and the
+ * service makes a repeat harmless (the chat has ended and the action is
+ * marked as taken). Silently dropping a safety action on a socket that
+ * is still open would lose it for good, so those frames still route.
  */
 export function routeInboundFrame(
   ws: WebSocket,
@@ -166,7 +196,29 @@ export function routeInboundFrame(
   isBinary: boolean,
   route: (raw: string) => void
 ): void {
-  if (pendingCredentialCloses.has(ws)) return;
+  if (pendingCredentialCloses.has(ws)) {
+    if (!isBinary && isSafetyFrame(data)) {
+      route(data);
+      return;
+    }
+    if (!drainRefusalsSent.has(ws) && ws.readyState === ws.OPEN) {
+      drainRefusalsSent.add(ws);
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "error",
+            code: "server_busy",
+            message:
+              "This connection is closing after a queued credential. " +
+              "Reconnect and retry; report and block are still accepted."
+          } satisfies ServerMessage)
+        );
+      } catch {
+        // The socket may already be closed.
+      }
+    }
+    return;
+  }
   if (isBinary) {
     sendSocket(ws, {
       type: "error",

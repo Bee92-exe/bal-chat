@@ -75,6 +75,19 @@ const CREDENTIAL_CLOSE_POLL_MS = 250;
 const CREDENTIAL_CLOSE_DEADLINE_MS = 5 * 60_000;
 const pendingCredentialCloses = new WeakSet<WebSocket>();
 
+// Inbound frames still accepted for inspection while a credential drains.
+// The socket is terminal and only a handful of protective actions (report,
+// block, leave, sign out other devices) legitimately arrive on it, plus
+// whatever typing or ping frames were already in flight. Accounting runs
+// before any JSON parsing, so a draining client cannot force unbounded
+// parses of near-limit frames until the backlog empties or the deadline
+// passes; excess frames are dropped silently, never by closing early and
+// risking the queued credential. The refill lets a protective action that
+// follows a burst through within a second or so.
+const DRAIN_FRAME_BUDGET = 60;
+const DRAIN_FRAME_REFILL_PER_MS = 0.01;
+const drainFrameBuckets = new WeakMap<WebSocket, TokenBucket>();
+
 /** True while a credential-bearing backlog is draining before its close. */
 export function hasPendingCredentialClose(ws: WebSocket): boolean {
   return pendingCredentialCloses.has(ws);
@@ -86,16 +99,22 @@ function scheduleCredentialClose(
   deadlineMs: number
 ): void {
   pendingCredentialCloses.add(ws);
+  drainFrameBuckets.set(
+    ws,
+    new TokenBucket(DRAIN_FRAME_BUDGET, DRAIN_FRAME_REFILL_PER_MS)
+  );
   const deadline = Date.now() + deadlineMs;
   const timer = setInterval(() => {
     if (ws.readyState !== ws.OPEN) {
       clearInterval(timer);
       pendingCredentialCloses.delete(ws);
+      drainFrameBuckets.delete(ws);
       return;
     }
     if (ws.bufferedAmount > 0 && Date.now() < deadline) return;
     clearInterval(timer);
     pendingCredentialCloses.delete(ws);
+    drainFrameBuckets.delete(ws);
     try {
       ws.close(4008, "slow_consumer");
     } catch {
@@ -155,21 +174,48 @@ export function sendSocket(
 const drainRefusalsSent = new WeakSet<WebSocket>();
 
 /**
- * True for a report or block frame. Only the type is peeked at here;
- * the service still validates the whole frame before acting on it.
+ * True for a frame that still routes while a credential drains: report,
+ * block, leave, or seat_logout_others. Each is a protective write whose
+ * value does not depend on the acknowledgement that cannot be queued
+ * behind the backlog, and each is harmless to repeat (a report or block
+ * is marked as taken, a second leave finds no chat, and signing out
+ * other devices again revokes tokens that are already gone). Only the
+ * type is peeked at here; the service still validates the whole frame
+ * before acting on it.
  */
-function isSafetyFrame(data: string): boolean {
+function isDrainRoutedFrame(data: string): boolean {
   if (data.length > MAX_RAW_MESSAGE_LENGTH) return false;
   try {
     const parsed: unknown = JSON.parse(data);
+    if (typeof parsed !== "object" || parsed === null) return false;
+    const type = (parsed as { type?: unknown }).type;
     return (
-      typeof parsed === "object" &&
-      parsed !== null &&
-      ((parsed as { type?: unknown }).type === "report" ||
-        (parsed as { type?: unknown }).type === "block")
+      type === "report" ||
+      type === "block" ||
+      type === "leave" ||
+      type === "seat_logout_others"
     );
   } catch {
     return false;
+  }
+}
+
+function sendDrainRefusalOnce(ws: WebSocket): void {
+  if (drainRefusalsSent.has(ws) || ws.readyState !== ws.OPEN) return;
+  drainRefusalsSent.add(ws);
+  try {
+    ws.send(
+      JSON.stringify({
+        type: "error",
+        code: "server_busy",
+        message:
+          "This connection is closing after a queued credential. " +
+          "Reconnect and retry; report, block, leave, and signing out " +
+          "other devices are still accepted."
+      } satisfies ServerMessage)
+    );
+  } catch {
+    // The socket may already be closed.
   }
 }
 
@@ -184,11 +230,19 @@ function isSafetyFrame(data: string): boolean {
  * credential so the client can tell a refusal from a reply still on its
  * way, and retries after reconnecting.
  *
- * Report and block are the exception: the write is the point, it stays
- * valid even though the acknowledgement cannot be queued, and the
- * service makes a repeat harmless (the chat has ended and the action is
- * marked as taken). Silently dropping a safety action on a socket that
- * is still open would lose it for good, so those frames still route.
+ * Report, block, leave, and seat_logout_others are the exception: the
+ * write is the point, it stays valid even though the acknowledgement
+ * cannot be queued, and the service makes a repeat harmless. Silently
+ * dropping one of those on a socket that is still open would lose it
+ * for good (a chat the participant tried to end would resume on
+ * reconnect, and other devices would keep seat access the owner tried
+ * to revoke), so those frames still route.
+ *
+ * Every frame on a draining socket spends from a small per-socket
+ * budget before anything is parsed. Excess frames are dropped without
+ * parsing or routing, and without closing the socket: an immediate
+ * close would arm the ws close timer and could destroy the queued
+ * credential behind the backlog.
  */
 export function routeInboundFrame(
   ws: WebSocket,
@@ -197,26 +251,20 @@ export function routeInboundFrame(
   route: (raw: string) => void
 ): void {
   if (pendingCredentialCloses.has(ws)) {
-    if (!isBinary && isSafetyFrame(data)) {
+    let bucket = drainFrameBuckets.get(ws);
+    if (!bucket) {
+      bucket = new TokenBucket(DRAIN_FRAME_BUDGET, DRAIN_FRAME_REFILL_PER_MS);
+      drainFrameBuckets.set(ws, bucket);
+    }
+    if (!bucket.take()) {
+      sendDrainRefusalOnce(ws);
+      return;
+    }
+    if (!isBinary && isDrainRoutedFrame(data)) {
       route(data);
       return;
     }
-    if (!drainRefusalsSent.has(ws) && ws.readyState === ws.OPEN) {
-      drainRefusalsSent.add(ws);
-      try {
-        ws.send(
-          JSON.stringify({
-            type: "error",
-            code: "server_busy",
-            message:
-              "This connection is closing after a queued credential. " +
-              "Reconnect and retry; report and block are still accepted."
-          } satisfies ServerMessage)
-        );
-      } catch {
-        // The socket may already be closed.
-      }
-    }
+    sendDrainRefusalOnce(ws);
     return;
   }
   if (isBinary) {
@@ -667,10 +715,20 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     alive.set(ws, true);
     ws.on("pong", () => alive.set(ws, true));
 
+    let state: ConnectionState | undefined;
     const connection: Connection = {
       id: randomUUID(),
       ip: clientIp(request),
-      send: (payload) => sendSocket(ws, payload),
+      send: (payload) => {
+        const sent = sendSocket(ws, payload);
+        // Tell the service as soon as this socket starts draining a
+        // queued credential, so it never closes the socket early (for
+        // example on a frame flood) and loses that credential.
+        if (state && hasPendingCredentialClose(ws)) {
+          state.credentialDraining = true;
+        }
+        return sent;
+      },
       close: (code, reason) => {
         try {
           ws.close(code, reason);
@@ -680,15 +738,17 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       }
     };
 
-    const state: ConnectionState = service.attach(connection);
+    const attached: ConnectionState = service.attach(connection);
+    state = attached;
 
     ws.on("message", (data, isBinary) => {
+      attached.credentialDraining = hasPendingCredentialClose(ws);
       routeInboundFrame(ws, data.toString(), isBinary, (raw) =>
-        service.handleRaw(state, raw)
+        service.handleRaw(attached, raw)
       );
     });
 
-    ws.on("close", () => service.detach(state));
+    ws.on("close", () => service.detach(attached));
     ws.on("error", () => {
       // A close event follows and runs detach.
     });

@@ -32,6 +32,15 @@ export interface ConnectionState {
   challengeIssuedAt: number;
   /** Raw frame bucket per socket, to stop floods before parsing. */
   frameBucket: TokenBucket;
+  /**
+   * True while a credential reply is queued behind a slow-consumer
+   * backlog and the socket close is deferred until it drains. Such a
+   * socket must not be closed early for any reason the service controls:
+   * an immediate close arms the ws close timer, which can destroy the
+   * socket with the committed credential still queued behind the
+   * backlog. The adapter sets this; the deferred close finishes the job.
+   */
+  credentialDraining: boolean;
   closing: boolean;
 }
 
@@ -238,6 +247,7 @@ export class ChatService {
       challengeDifficulty: 0,
       challengeIssuedAt: 0,
       frameBucket: new TokenBucket(FRAME_BUCKET_CAPACITY, FRAME_REFILL_PER_MS, this.clock.now()),
+      credentialDraining: false,
       closing: false
     };
     this.connections.set(state.id, state);
@@ -249,6 +259,12 @@ export class ChatService {
 
     // A flood of tiny frames is dropped before JSON parsing or any database work.
     if (!state.frameBucket.take(this.clock.now())) {
+      // A socket draining a queued credential is never closed for a
+      // flood: the deferred close owns its teardown, and closing now
+      // could destroy the credential behind the backlog. Excess frames
+      // are simply refused, and the socket is not marked closing, so a
+      // protective action can still route once the bucket refills.
+      if (state.credentialDraining) return;
       state.closing = true;
       this.incrementMetricSafely("frame_floods");
       state.conn.send({
@@ -562,7 +578,9 @@ export class ChatService {
       }
       if (!this.allowNewSessionFromIp(state.conn.ip)) {
         this.sendError(state, "rate_limited", "Too many new sessions from this network. Wait a minute and try again.");
-        state.conn.close(4029, "rate_limited");
+        // Never close a credential-draining socket early; its deferred
+        // close owns teardown (see ConnectionState.credentialDraining).
+        if (!state.credentialDraining) state.conn.close(4029, "rate_limited");
         return;
       }
       const created = this.store.createSession();
@@ -602,7 +620,11 @@ export class ChatService {
       const oldConn = session.conn;
       const oldState = this.connections.get(oldConn.id);
       if (oldState) oldState.sessionId = null;
-      oldConn.close(4001, "session_resumed");
+      // A credential-draining old socket keeps its deferred close; it
+      // can no longer act (its session is detached above, and the
+      // adapter refuses its frames), and closing now could destroy the
+      // queued credential behind its backlog.
+      if (!oldState?.credentialDraining) oldConn.close(4001, "session_resumed");
     }
 
     this.clearGraceTimer(session);
@@ -1777,7 +1799,10 @@ export class ChatService {
       if (other.seatToken === session.seatToken) continue; // another tab on this device
       const otherState = other.conn ? this.connections.get(other.conn.id) : undefined;
       if (otherState) otherState.closing = true;
-      other.conn?.close(4003, "seat_signed_out");
+      // Revocation above is what removes access; a credential-draining
+      // socket is left to its deferred close instead of being closed
+      // early and risking the credential queued behind its backlog.
+      if (!otherState?.credentialDraining) other.conn?.close(4003, "seat_signed_out");
     }
     this.send(session, { type: "seat_logout_done" });
   }

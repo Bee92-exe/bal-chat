@@ -4,7 +4,7 @@ import { hasPendingCredentialClose, sendSocket } from "../src/app.js";
 import {
   connectClient,
   startTestServer,
-  type TestClient,
+  TestClient,
   type TestServer
 } from "./helpers.js";
 
@@ -432,121 +432,182 @@ describe("operability", () => {
     }
   }, 30_000);
 
-  it("refuses inbound frames while a credential close is pending, except safety actions", async () => {
+  it("refuses inbound frames while a credential close is pending, except protective actions", async () => {
     // A draining socket can queue no reply, so routing its frames could
     // commit state the client never learns about: a different-seat
     // backup redemption would create a token whose seat_restored is
     // refused, and a find could match a healthy peer to this socket.
-    // Drive a real application connection into that state and send the
+    // Drive real application connections into that state and send the
     // frames through the app's own message handler, so restoring a
     // handler that forwards text straight to the service fails here:
     // the redemption would move the session to the owner's seat and
     // mint a token, and the find would queue it for matching.
+    //
+    // The find refusal is checked on an idle draining client: on a
+    // matched client the service would reject find anyway, so the
+    // assertions would pass even with the guard removed. A second,
+    // matched draining client checks the protective actions that must
+    // still route (leave, report, seat_logout_others), and a flood of
+    // repeats must neither close the socket early nor lose the queued
+    // credential behind its backlog.
     server = await startTestServer();
+    const srv = server;
     const clients: TestClient[] = [];
-    let serverSocket: WebSocket | undefined;
+    const corked: WebSocket[] = [];
     try {
-      const owner = await connectClient(server, clients);
+      const owner = await connectClient(srv, clients);
       owner.client.send({ type: "backup_code_create" });
       const created = await owner.client.next("backup_code");
 
-      const socketsBefore = new Set(server.sockets);
-      const draining = await connectClient(server, clients);
-      serverSocket = [...server.sockets].find((ws) => !socketsBefore.has(ws));
-      if (!serverSocket) throw new Error("No server socket for the draining client.");
-
-      // Match the draining client first, so a report sent while it
-      // drains has a real chat to act on below.
-      draining.client.send({ type: "find" });
-      await draining.client.next("searching");
-      const partner = await connectClient(server, clients);
-      partner.client.send({ type: "find" });
-      const [drainingMatched] = await Promise.all([
-        draining.client.next("matched"),
-        partner.client.next("matched")
-      ]);
-      const seatBefore = server.store.getSeatIdForSession(draining.ready.sessionId);
-      expect(seatBefore).toBeTruthy();
-      expect(seatBefore).not.toBe(
-        server.store.getSeatIdForSession(owner.ready.sessionId)
-      );
       const tokenCount = (): number =>
         (
-          server!.store.db
+          srv.store.db
             .prepare("SELECT COUNT(*) AS count FROM seat_tokens")
             .get() as { count: number }
         ).count;
-      const tokensBefore = tokenCount();
+      const reportCount = (): number =>
+        (
+          srv.store.db
+            .prepare("SELECT COUNT(*) AS count FROM reports")
+            .get() as { count: number }
+        ).count;
+
+      const connectWithSocket = async () => {
+        const socketsBefore = new Set(srv.sockets);
+        const connected = await connectClient(srv, clients);
+        const socket = [...srv.sockets].find((ws) => !socketsBefore.has(ws));
+        if (!socket) throw new Error("No server socket for the new client.");
+        return { ...connected, socket };
+      };
 
       // Cork the server socket so its send backlog piles up past the
       // slow-consumer guard, then queue a credential behind it: that
-      // is what puts this connection into the pending-close state.
-      (serverSocket as unknown as { _socket: { cork(): void } })._socket.cork();
-      const filler = JSON.stringify({
-        type: "error",
-        code: "bad_message",
-        message: "x".repeat(16 * 1024)
-      });
-      for (let i = 0; i < 2000 && serverSocket.bufferedAmount <= 1024 * 1024; i += 1) {
-        serverSocket.send(filler);
-      }
-      expect(serverSocket.bufferedAmount).toBeGreaterThan(1024 * 1024);
-      expect(
-        sendSocket(serverSocket, { type: "seat_restored", seatToken: "queued-token" })
-      ).toBe(true);
-      expect(hasPendingCredentialClose(serverSocket)).toBe(true);
+      // is what puts the connection into the pending-close state.
+      const drainSocket = (socket: WebSocket): void => {
+        (socket as unknown as { _socket: { cork(): void } })._socket.cork();
+        corked.push(socket);
+        const filler = JSON.stringify({
+          type: "error",
+          code: "bad_message",
+          message: "x".repeat(16 * 1024)
+        });
+        for (let i = 0; i < 2000 && socket.bufferedAmount <= 1024 * 1024; i += 1) {
+          socket.send(filler);
+        }
+        expect(socket.bufferedAmount).toBeGreaterThan(1024 * 1024);
+        expect(
+          sendSocket(socket, { type: "seat_restored", seatToken: "queued-token" })
+        ).toBe(true);
+        expect(hasPendingCredentialClose(socket)).toBe(true);
+      };
 
       // Observe the server socket's message events, registered after
       // the application handler, so each observed frame has already
       // been through that handler. A fixed sleep could assert before
       // the frames were processed and pass with the guard removed.
-      let inboundSeen = 0;
-      let inboundWaiters: Array<() => void> = [];
-      serverSocket.on("message", () => {
-        inboundSeen += 1;
-        const waiters = inboundWaiters;
-        inboundWaiters = [];
-        for (const wake of waiters) wake();
-      });
-      const waitInbound = async (count: number): Promise<void> => {
-        const deadline = Date.now() + 5_000;
-        while (inboundSeen < count) {
-          if (Date.now() > deadline) {
-            throw new Error(`Only ${inboundSeen} of ${count} inbound frames arrived.`);
+      const observeInbound = (socket: WebSocket) => {
+        let seen = 0;
+        let waiters: Array<() => void> = [];
+        socket.on("message", () => {
+          seen += 1;
+          const pending = waiters;
+          waiters = [];
+          for (const wake of pending) wake();
+        });
+        return {
+          wait: async (count: number): Promise<void> => {
+            const deadline = Date.now() + 5_000;
+            while (seen < count) {
+              if (Date.now() > deadline) {
+                throw new Error(`Only ${seen} of ${count} inbound frames arrived.`);
+              }
+              await new Promise<void>((resolve) => {
+                waiters.push(resolve);
+                setTimeout(resolve, 50);
+              });
+            }
           }
-          await new Promise<void>((resolve) => {
-            inboundWaiters.push(resolve);
-            setTimeout(resolve, 50);
-          });
-        }
+        };
       };
+
+      // Idle draining client: a forwarded find would queue it and a
+      // healthy peer would match it, so both are observable here.
+      const idle = await connectWithSocket();
+      const idleSeat = srv.store.getSeatIdForSession(idle.ready.sessionId);
+      expect(idleSeat).toBeTruthy();
+      expect(idleSeat).not.toBe(srv.store.getSeatIdForSession(owner.ready.sessionId));
+      const idleTokensBefore = tokenCount();
+      drainSocket(idle.socket);
+      const idleInbound = observeInbound(idle.socket);
+
+      idle.client.send({ type: "backup_redeem", code: created.code });
+      idle.client.send({ type: "find" });
+      idle.client.ws.send(Buffer.from("binary"));
+      await idleInbound.wait(3);
+
+      expect(srv.store.getSeatIdForSession(idle.ready.sessionId)).toBe(idleSeat);
+      expect(tokenCount()).toBe(idleTokensBefore);
+      expect(srv.service.getLiveStats().waiting).toBe(0);
+      expect(idle.socket.readyState).toBe(WebSocket.OPEN);
+      expect(hasPendingCredentialClose(idle.socket)).toBe(true);
+
+      const peer = await connectClient(srv, clients);
+      peer.client.send({ type: "find" });
+      await peer.client.next("searching");
+      await peer.client.expectNo("matched", 150);
+      expect(srv.service.getLiveStats().waiting).toBe(1);
+      peer.client.send({ type: "cancel_find" });
+      await peer.client.next("idle");
+      expect(srv.service.getLiveStats().waiting).toBe(0);
+
+      // Matched draining client: leave, report, and signing out other
+      // devices are protective writes that must not be silently
+      // dropped just because their acknowledgements cannot be queued
+      // behind the backlog.
+      const draining = await connectWithSocket();
+      draining.client.send({ type: "find" });
+      await draining.client.next("searching");
+      const partner = await connectClient(srv, clients);
+      partner.client.send({ type: "find" });
+      const [drainingMatched] = await Promise.all([
+        draining.client.next("matched"),
+        partner.client.next("matched")
+      ]);
+      const seatBefore = srv.store.getSeatIdForSession(draining.ready.sessionId);
+      expect(seatBefore).toBeTruthy();
+
+      // Another device on the same seat, with its own seat token, so
+      // seat_logout_others has access to revoke and a socket to close.
+      const otherToken = srv.store.addSeatToken(seatBefore!);
+      const other = await TestClient.connect(srv.wsUrl);
+      clients.push(other);
+      const otherReady = await other.hello(undefined, otherToken);
+      expect(srv.store.getSeatIdForSession(otherReady.sessionId)).toBe(seatBefore);
+      expect(srv.store.findSeatByToken(otherToken)?.id).toBe(seatBefore);
+
+      const tokensBefore = tokenCount();
+      drainSocket(draining.socket);
+      const inbound = observeInbound(draining.socket);
 
       draining.client.send({ type: "backup_redeem", code: created.code });
       draining.client.send({ type: "find" });
       draining.client.ws.send(Buffer.from("binary"));
-      await waitInbound(3);
-
-      // Nothing the draining client sent may have committed: same seat,
-      // no new seat token, and it is not waiting to be matched.
-      expect(server.store.getSeatIdForSession(draining.ready.sessionId)).toBe(
-        seatBefore
-      );
+      await inbound.wait(3);
+      expect(srv.store.getSeatIdForSession(draining.ready.sessionId)).toBe(seatBefore);
       expect(tokenCount()).toBe(tokensBefore);
-      expect(server.service.getLiveStats().waiting).toBe(0);
-      expect(serverSocket.readyState).toBe(WebSocket.OPEN);
-      expect(hasPendingCredentialClose(serverSocket)).toBe(true);
+      expect(srv.service.getLiveStats().waiting).toBe(0);
+      expect(draining.socket.readyState).toBe(WebSocket.OPEN);
+      expect(hasPendingCredentialClose(draining.socket)).toBe(true);
 
-      // A report is the exception: the write must not be silently
-      // dropped just because its acknowledgement cannot be queued
-      // behind the backlog. It commits, blocks, and ends the chat,
-      // which the partner can see even though the draining client
-      // cannot be told yet.
-      const reportCount = (): number =>
-        (
-          server!.store.db
-            .prepare("SELECT COUNT(*) AS count FROM reports")
-            .get() as { count: number }
-        ).count;
+      // Leave routes: the chat ends and the partner can see it, even
+      // though the draining client cannot be told yet. Refusing leave
+      // would let the chat resume on reconnect.
+      draining.client.send({ type: "leave" });
+      await inbound.wait(4);
+      await partner.client.next("partner_left");
+      expect(hasPendingCredentialClose(draining.socket)).toBe(true);
+
+      // Report still commits from the post-chat safety window.
       expect(reportCount()).toBe(0);
       draining.client.send({
         type: "report",
@@ -554,21 +615,55 @@ describe("operability", () => {
         category: "spam",
         note: ""
       });
-      await waitInbound(4);
+      await inbound.wait(5);
       expect(reportCount()).toBe(1);
-      await partner.client.next("partner_left");
-      expect(hasPendingCredentialClose(serverSocket)).toBe(true);
+      expect(hasPendingCredentialClose(draining.socket)).toBe(true);
 
-      // A healthy peer searching now must not be matched to the
-      // draining socket either.
-      const peer = await connectClient(server, clients);
+      // Signing out other devices routes: the other device's token is
+      // revoked and its socket closed, instead of the request being
+      // silently dropped while that access stays live.
+      draining.client.send({ type: "seat_logout_others" });
+      await inbound.wait(6);
+      await expect(other.waitClose()).resolves.toEqual({
+        code: 4003,
+        reason: "seat_signed_out"
+      });
+      expect(srv.store.findSeatByToken(otherToken)).toBeUndefined();
+      expect(hasPendingCredentialClose(draining.socket)).toBe(true);
+
+      // A flood on the draining socket is bounded before parsing and
+      // refused without closing: hundreds of repeat reports (which
+      // would exhaust the service frame bucket and close the socket
+      // if they all routed) and large find frames leave the socket
+      // open, the credential still pending, and nothing else changed.
+      for (let i = 0; i < 400; i += 1) {
+        draining.client.send({
+          type: "report",
+          chatId: drainingMatched.chatId,
+          category: "spam",
+          note: ""
+        });
+      }
+      for (let i = 0; i < 100; i += 1) {
+        draining.client.ws.send(
+          JSON.stringify({ type: "find", pad: "x".repeat(15_000) })
+        );
+      }
+      await inbound.wait(506);
+      expect(draining.socket.readyState).toBe(WebSocket.OPEN);
+      expect(hasPendingCredentialClose(draining.socket)).toBe(true);
+      expect(reportCount()).toBe(1);
+      expect(srv.service.getLiveStats().waiting).toBe(0);
+
+      // A healthy peer searching now must not be matched to either
+      // draining socket.
       peer.client.send({ type: "find" });
       await peer.client.next("searching");
       await peer.client.expectNo("matched", 150);
-      expect(server.service.getLiveStats().waiting).toBe(1);
+      expect(srv.service.getLiveStats().waiting).toBe(1);
     } finally {
-      if (serverSocket) {
-        (serverSocket as unknown as { _socket: { uncork(): void } })._socket.uncork();
+      for (const socket of corked) {
+        (socket as unknown as { _socket: { uncork(): void } })._socket.uncork();
       }
       for (const client of clients) await client.terminate();
     }

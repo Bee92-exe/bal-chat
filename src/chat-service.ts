@@ -273,12 +273,12 @@ export class ChatService {
       conn,
       sessionId: null,
       credentialDraining: false,
+      terminalNoted: false,
       challenge: null,
       challengeDifficulty: 0,
       challengeIssuedAt: 0,
       frameBucket: new TokenBucket(FRAME_BUCKET_CAPACITY, FRAME_REFILL_PER_MS, this.clock.now()),
-      closing: false,
-      terminalNoted: false
+      closing: false
     };
     this.connections.set(state.id, state);
     return state;
@@ -308,10 +308,6 @@ export class ChatService {
 
     // A flood of tiny frames is dropped before JSON parsing or any database work.
     if (!state.frameBucket.take(this.clock.now())) {
-      // Never close a terminal socket early for a flood: a queued
-      // credential behind its backlog could be destroyed, and a
-      // close already issued needs no second one.
-      if (terminal) return;
       state.closing = true;
       this.incrementMetricSafely("frame_floods");
       state.conn.send({

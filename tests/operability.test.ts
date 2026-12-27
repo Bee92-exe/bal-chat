@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { hasPendingCredentialClose, sendSocket } from "../src/app.js";
 import {
   connectClient,
+  matchPair,
   startTestServer,
   TestClient,
   type TestServer
@@ -586,6 +587,19 @@ describe("operability", () => {
       expect(srv.store.findSeatByToken(otherToken)?.id).toBe(seatBefore);
 
       const tokensBefore = tokenCount();
+      // Count report frames that actually route into the service,
+      // calling through to the real handler. The flood below must be
+      // stopped by the draining-frame budget in the adapter: repeat
+      // reports write nothing and the service frame bucket keeps a
+      // draining socket open, so socket state alone cannot tell a
+      // bounded flood from 400 routed parses.
+      let routedReports = 0;
+      const realHandleRaw = srv.service.handleRaw.bind(srv.service);
+      srv.service.handleRaw = (state, raw) => {
+        if (raw.includes('"report"')) routedReports += 1;
+        realHandleRaw(state, raw);
+      };
+      const drainStartedAt = Date.now();
       drainSocket(draining.socket);
       const inbound = observeInbound(draining.socket);
 
@@ -650,10 +664,19 @@ describe("operability", () => {
         );
       }
       await inbound.wait(506);
+      srv.service.handleRaw = realHandleRaw;
       expect(draining.socket.readyState).toBe(WebSocket.OPEN);
       expect(hasPendingCredentialClose(draining.socket)).toBe(true);
       expect(reportCount()).toBe(1);
       expect(srv.service.getLiveStats().waiting).toBe(0);
+      // The budget is 60 frames refilling at 10 per second, and the
+      // six frames before the flood already spent from it, so routed
+      // reports stay inside that bound however long the test took.
+      // With the budget removed all 401 reports would route.
+      const routedBound =
+        60 + Math.ceil((Date.now() - drainStartedAt) * 0.01) + 1;
+      expect(routedReports).toBeGreaterThan(1);
+      expect(routedReports).toBeLessThanOrEqual(routedBound);
 
       // A healthy peer searching now must not be matched to either
       // draining socket.
@@ -661,6 +684,156 @@ describe("operability", () => {
       await peer.client.next("searching");
       await peer.client.expectNo("matched", 150);
       expect(srv.service.getLiveStats().waiting).toBe(1);
+      peer.client.send({ type: "cancel_find" });
+      await peer.client.next("idle");
+      expect(srv.service.getLiveStats().waiting).toBe(0);
+
+      // A client already queued when its credential starts draining
+      // must drop out of matching: it cannot receive the matched
+      // frame behind its backlog, so the healthy peer stays waiting
+      // instead of being committed to a chat it cannot be told about.
+      const queued = await connectWithSocket();
+      queued.client.send({ type: "find" });
+      await queued.client.next("searching");
+      expect(srv.service.getLiveStats().waiting).toBe(1);
+      drainSocket(queued.socket);
+      peer.client.send({ type: "find" });
+      await peer.client.next("searching");
+      await peer.client.expectNo("matched", 150);
+      expect(srv.service.getLiveStats().waiting).toBe(1);
+    } finally {
+      for (const socket of corked) {
+        (socket as unknown as { _socket: { uncork(): void } })._socket.uncork();
+      }
+      for (const client of clients) await client.terminate();
+    }
+  }, 30_000);
+
+  it("keeps the intended close code when a draining socket is replaced or signed out", async () => {
+    // The deferred credential close must not collapse every ending
+    // into a retryable slow-consumer 4008. A replaced session ends
+    // 4001, so its browser does not reconnect and undo the takeover;
+    // a signed-out device ends 4003, the documented signal. Both
+    // closes wait for the backlog, so the queued credential is not
+    // destroyed by an early close either.
+    server = await startTestServer();
+    const srv = server;
+    const clients: TestClient[] = [];
+    const corked: WebSocket[] = [];
+    try {
+      const connectWithSocket = async () => {
+        const socketsBefore = new Set(srv.sockets);
+        const connected = await connectClient(srv, clients);
+        const socket = [...srv.sockets].find((ws) => !socketsBefore.has(ws));
+        if (!socket) throw new Error("No server socket for the new client.");
+        return { ...connected, socket };
+      };
+      const drainSocket = (socket: WebSocket): void => {
+        (socket as unknown as { _socket: { cork(): void } })._socket.cork();
+        corked.push(socket);
+        const filler = JSON.stringify({
+          type: "error",
+          code: "bad_message",
+          message: "x".repeat(16 * 1024)
+        });
+        for (let i = 0; i < 2000 && socket.bufferedAmount <= 1024 * 1024; i += 1) {
+          socket.send(filler);
+        }
+        expect(socket.bufferedAmount).toBeGreaterThan(1024 * 1024);
+        expect(
+          sendSocket(socket, { type: "seat_restored", seatToken: "queued-token" })
+        ).toBe(true);
+        expect(hasPendingCredentialClose(socket)).toBe(true);
+      };
+      const uncork = (socket: WebSocket): void => {
+        (socket as unknown as { _socket: { uncork(): void } })._socket.uncork();
+      };
+
+      // Takeover: a second socket resumes the draining session. The
+      // old socket stays open while its backlog is stuck, then ends
+      // 4001 once it drains, not 4008.
+      const replaced = await connectWithSocket();
+      drainSocket(replaced.socket);
+      const successor = await connectClient(srv, clients, replaced.ready.token);
+      expect(successor.ready.sessionId).toBe(replaced.ready.sessionId);
+      expect(replaced.socket.readyState).toBe(WebSocket.OPEN);
+      expect(hasPendingCredentialClose(replaced.socket)).toBe(true);
+      uncork(replaced.socket);
+      await expect(replaced.client.waitClose(5_000)).resolves.toEqual({
+        code: 4001,
+        reason: "session_resumed"
+      });
+
+      // Sign-out: another device on the seat signs out a draining
+      // device. Its token is revoked at once and its socket ends
+      // 4003 once the backlog drains, not 4008.
+      const owner = await connectWithSocket();
+      const ownerSeat = srv.store.getSeatIdForSession(owner.ready.sessionId);
+      expect(ownerSeat).toBeTruthy();
+      const otherToken = srv.store.addSeatToken(ownerSeat!);
+      const otherSocketsBefore = new Set(srv.sockets);
+      const other = await TestClient.connect(srv.wsUrl);
+      clients.push(other);
+      const otherReady = await other.hello(undefined, otherToken);
+      expect(srv.store.getSeatIdForSession(otherReady.sessionId)).toBe(ownerSeat);
+      const otherSocket = [...srv.sockets].find(
+        (ws) => !otherSocketsBefore.has(ws)
+      );
+      if (!otherSocket) throw new Error("No server socket for the other device.");
+      drainSocket(otherSocket);
+      owner.client.send({ type: "seat_logout_others" });
+      await owner.client.next("seat_logout_done");
+      expect(srv.store.findSeatByToken(otherToken)).toBeUndefined();
+      expect(otherSocket.readyState).toBe(WebSocket.OPEN);
+      expect(hasPendingCredentialClose(otherSocket)).toBe(true);
+      uncork(otherSocket);
+      await expect(other.waitClose(5_000)).resolves.toEqual({
+        code: 4003,
+        reason: "seat_signed_out"
+      });
+
+      // Invitation: an inviter who starts draining after sending the
+      // invite cannot receive the matched frame, so accepting must
+      // not start the chat.
+      const socketsBeforePair = new Set(srv.sockets);
+      const pair = await matchPair(srv, clients);
+      // matchPair connects its first client, then its second, so the
+      // new server sockets in order are the inviter's and acceptor's.
+      const pairSockets = [...srv.sockets].filter(
+        (ws) => !socketsBeforePair.has(ws)
+      );
+      expect(pairSockets).toHaveLength(2);
+      const inviterSocket = pairSockets[0]!;
+      pair.a.send({ type: "friend_request", chatId: pair.aMatched.chatId });
+      await pair.a.next("friends", (m) => m.outgoing.length === 1);
+      const bIncoming = await pair.b.next(
+        "friends",
+        (m) => m.incoming.length === 1
+      );
+      pair.b.send({
+        type: "friend_respond",
+        seatId: bIncoming.incoming[0]!.seatId,
+        accept: true
+      });
+      const aFriends = await pair.a.next("friends", (m) => m.friends.length === 1);
+      await pair.b.next("friends", (m) => m.friends.length === 1);
+      const aSeat = bIncoming.incoming[0]!.seatId;
+      const bSeat = aFriends.friends[0]!.seatId;
+      pair.a.send({ type: "leave" });
+      await pair.a.next("left");
+      await pair.b.next("partner_left");
+      pair.a.send({ type: "friend_invite", seatId: bSeat });
+      await pair.b.next("friends", (m) => m.invites.length === 1);
+
+      drainSocket(inviterSocket);
+      pair.b.send({ type: "friend_invite_respond", seatId: aSeat, accept: true });
+      const busy = await pair.b.next(
+        "error",
+        (m) => m.code === "friend_error"
+      );
+      expect(busy.message).toContain("busy");
+      await pair.b.expectNo("matched", 150);
+      expect(srv.service.getLiveStats().activeChats).toBe(0);
     } finally {
       for (const socket of corked) {
         (socket as unknown as { _socket: { uncork(): void } })._socket.uncork();

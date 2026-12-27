@@ -73,7 +73,26 @@ function memoryMb(): { rssMb: number; heapUsedMb: number } {
 // backlog either; a refused backup code rolls back in the caller.
 const CREDENTIAL_CLOSE_POLL_MS = 250;
 const CREDENTIAL_CLOSE_DEADLINE_MS = 5 * 60_000;
-const pendingCredentialCloses = new WeakSet<WebSocket>();
+// The close a draining socket will get once its backlog empties. It
+// starts as the slow-consumer close, but a service close requested
+// while the credential drains replaces it (see deferCredentialClose):
+// a replaced session must still end with 4001 so its browser does not
+// reconnect and undo the takeover, and a signed-out device must still
+// end with 4003, not a plain slow-consumer 4008 it would retry from.
+const pendingCredentialCloses = new WeakMap<
+  WebSocket,
+  { code: number; reason: string }
+>();
+// Which deferred close wins when several are requested while draining.
+// 4001 (session replaced: do not reconnect) outranks 4029 (rate
+// limited: do not reconnect), which outranks 4003 (seat signed out:
+// reconnect on a fresh seat), which outranks the 4008 default.
+const DEFERRED_CLOSE_PRIORITY: Record<number, number> = {
+  4001: 3,
+  4029: 2,
+  4003: 1,
+  4008: 0
+};
 
 // Inbound frames still accepted for inspection while a credential drains.
 // The socket is terminal and only a handful of protective actions (report,
@@ -93,12 +112,33 @@ export function hasPendingCredentialClose(ws: WebSocket): boolean {
   return pendingCredentialCloses.has(ws);
 }
 
+/**
+ * Record a close requested while a credential drains, to be sent once
+ * the backlog empties instead of closing early and risking the queued
+ * credential. Returns false when no credential close is pending, so
+ * the caller closes the socket itself. A lower-priority request never
+ * replaces a stronger signal already recorded.
+ */
+export function deferCredentialClose(
+  ws: WebSocket,
+  code: number,
+  reason: string
+): boolean {
+  const pending = pendingCredentialCloses.get(ws);
+  if (!pending) return false;
+  const priority = DEFERRED_CLOSE_PRIORITY[code] ?? 0;
+  if (priority > (DEFERRED_CLOSE_PRIORITY[pending.code] ?? 0)) {
+    pendingCredentialCloses.set(ws, { code, reason });
+  }
+  return true;
+}
+
 function scheduleCredentialClose(
   ws: WebSocket,
   pollMs: number,
   deadlineMs: number
 ): void {
-  pendingCredentialCloses.add(ws);
+  pendingCredentialCloses.set(ws, { code: 4008, reason: "slow_consumer" });
   drainFrameBuckets.set(
     ws,
     new TokenBucket(DRAIN_FRAME_BUDGET, DRAIN_FRAME_REFILL_PER_MS)
@@ -113,10 +153,11 @@ function scheduleCredentialClose(
     }
     if (ws.bufferedAmount > 0 && Date.now() < deadline) return;
     clearInterval(timer);
+    const pending = pendingCredentialCloses.get(ws);
     pendingCredentialCloses.delete(ws);
     drainFrameBuckets.delete(ws);
     try {
-      ws.close(4008, "slow_consumer");
+      ws.close(pending?.code ?? 4008, pending?.reason ?? "slow_consumer");
     } catch {
       // The socket may already be closed.
     }
@@ -719,6 +760,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     const connection: Connection = {
       id: randomUUID(),
       ip: clientIp(request),
+      // Live view for the service: a queued session that sends
+      // nothing more still drops out of matching while it drains.
+      get credentialDraining() {
+        return hasPendingCredentialClose(ws);
+      },
       send: (payload) => {
         const sent = sendSocket(ws, payload);
         // Tell the service as soon as this socket starts draining a
@@ -730,6 +776,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
         return sent;
       },
       close: (code, reason) => {
+        // While a credential drains, the requested close is recorded
+        // and sent once the backlog empties, with its own code: a
+        // replaced session still ends 4001 and a signed-out device
+        // 4003, instead of both collapsing into a retryable 4008.
+        if (deferCredentialClose(ws, code, reason)) return;
         try {
           ws.close(code, reason);
         } catch {

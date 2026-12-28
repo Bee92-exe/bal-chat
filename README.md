@@ -355,7 +355,7 @@ digest = sha256(table)              # hex must start with BOT_CHECK_DIFFICULTY z
 
 | Type | Fields | Effect |
 | --- | --- | --- |
-| `hello` | `token?`, `seatToken?`, `pow?` | Start or resume a session. Unknown token starts a new session; unknown `seatToken` starts a new seat. New sessions get `challenge` first, then `hello` again with `pow`. |
+| `hello` | `token?`, `seatToken?`, `pow?`, `historyChunks?` | Start or resume a session. Unknown token starts a new session; unknown `seatToken` starts a new seat. New sessions get `challenge` first, then `hello` again with `pow`. Set `historyChunks: true` only if the client merges chunked `resumed` history (below); without it, the whole replay window arrives in one frame. |
 | `find` | — | Join the waiting queue. Errors with `already_in_chat` when in a chat. |
 | `cancel_find` | — | Leave the waiting queue. |
 | `send` | `clientMsgId`, `text` | Store and send one message. |
@@ -382,13 +382,13 @@ digest = sha256(table)              # hex must start with BOT_CHECK_DIFFICULTY z
 | `challenge` | `challenge`, `difficulty` | Solve the proof of work for a new session, then send `hello` again with `pow`. |
 | `ready` | `protocol`, `token`, `sessionId`, `seatToken`, `activeChat`, `bannedUntil?` | Reply to `hello`. Keep `token` for reconnects and `seatToken` for the seat. |
 | `online` | `count` | Connected session count after presence changes. |
-| `resumed` | `chatId`, `partnerPresent`, `messages[]` | Restored chat, with up to 500 saved messages. |
-| `searching` / `idle` | — | Queue state changed. |
+| `resumed` | `chatId`, `partnerPresent`, `messages[]`, `moreHistory`, `continuation` | Restored chat, with up to 500 saved messages, oldest first. For `historyChunks` clients a large history arrives in several frames: merge chunks while `moreHistory` is true; `continuation: true` marks every chunk after the first, and a continuation can still arrive after `partner_left` for the same chat to complete the transcript without reopening it. Other clients get one frame with `moreHistory: false`. |
+| `searching` / `idle` | `recoveredChatId?` (searching only) | Queue state changed. `recoveredChatId` is set when searching is restored after a matched frame could not be delivered and that chat was rolled back: clear exactly that chat before showing the searching view. |
 | `matched` | `chatId`, `role`, `partner` | Chat started; roles are `a` and `b`, partner label is `Stranger`. |
 | `message` | `message` | Incoming message: `id`, `seq`, `text`, `from: "them"`, `createdAt`. |
 | `ack` | `clientMsgId`, `messageId`, `seq`, `createdAt`, `duplicate`, `delivered` | Message stored. Retries return the first ids with `duplicate: true`. |
 | `typing` | `on` | Partner typing state. |
-| `partner_away` | `graceMs` | Partner lost connection; seat held for this long. |
+| `partner_away` | `graceMs`, `graceStarted` | Partner lost connection. `graceStarted: false` is an early presence notice while the partner socket is closing but has not detached; only `graceStarted: true` starts the `graceMs` countdown. |
 | `partner_back` | — | Partner returned inside the grace time. |
 | `partner_left` | `reason` | Chat ended: `left` or `timeout`. |
 | `left` | `reason` | Reply to the leaver: `you_left`, `blocked`, or `reported`. |

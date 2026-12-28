@@ -372,6 +372,10 @@ function startHeartbeat(socket: WebSocket): void {
 function sendHello(socket: WebSocket, pow?: string): void {
   const hello: ClientMessage = {
     type: "hello",
+    // This client merges chunked resumed history; declaring it
+    // lets the server pace a large replay instead of sending the
+    // whole window in one frame.
+    historyChunks: true,
     ...(state.token ? { token: state.token } : {}),
     ...(state.seatToken ? { seatToken: state.seatToken } : {}),
     ...(pow ? { pow } : {})
@@ -541,6 +545,14 @@ function handleServerMessage(message: ServerMessage): void {
       onResumed(message);
       break;
     case "searching":
+      // A matched frame could not be delivered and that chat was
+      // rolled back: clear exactly that chat (partner_left kept it
+      // on screen as ended) before restoring the searching view,
+      // or this frame would be ignored and the page would stay on
+      // a chat the server no longer has.
+      if (message.recoveredChatId && state.chatId === message.recoveredChatId) {
+        resetChatState();
+      }
       if (state.chatId === null && state.view !== "searching") setView("searching");
       break;
     case "idle":
@@ -694,6 +706,11 @@ function onResumed(message: Extract<ServerMessage, { type: "resumed" }>): void {
   const previousChatId = state.chatId;
   const keepLocal = previousChatId !== null && previousChatId === message.chatId;
 
+  // A continuation only completes the replay its first chunk
+  // started, on the chat still on screen. One for a chat already
+  // left or replaced must not reopen or replace the current view.
+  if (message.continuation && !keepLocal) return;
+
   if (!keepLocal) clearPendingTimers();
 
   const historyItems: UiMessage[] = message.messages.map((entry) => ({
@@ -717,7 +734,8 @@ function onResumed(message: Extract<ServerMessage, { type: "resumed" }>): void {
   // A continuation chunk merges into the history already shown;
   // a fresh resume replaces it, keeping only unsent local entries.
   const continuation =
-    keepLocal && state.historyIncompleteFor === message.chatId;
+    keepLocal &&
+    (message.continuation || state.historyIncompleteFor === message.chatId);
   const historyIds = new Set(historyItems.map((entry) => entry.serverId));
   const leftovers = keepLocal
     ? state.messages.filter(
@@ -732,20 +750,36 @@ function onResumed(message: Extract<ServerMessage, { type: "resumed" }>): void {
       )
     : [];
 
+  // The partner may have ended the chat between chunks; the
+  // remaining replay still completes the transcript, but it must
+  // not resurrect the ended chat as live.
+  const wasEnded = continuation && state.chatEnded;
+  const endedReason = wasEnded ? state.endedReason : null;
+
   state.chatId = message.chatId;
   state.historyIncompleteFor = message.moreHistory ? message.chatId : null;
-  state.partnerPresent = message.partnerPresent;
-  state.chatEnded = false;
-  state.endedReason = null;
+  state.partnerPresent = wasEnded ? false : message.partnerPresent;
+  state.chatEnded = wasEnded;
+  state.endedReason = endedReason;
   state.partnerTyping = false;
   state.messages = sortMessages([...historyItems, ...leftovers]);
   if (!keepLocal) state.notice = "";
-  friendRequestPending = false;
-  disarmBlock();
-  closeReportDialog();
-  if (refs.friendsDialog.open) refs.friendsDialog.close();
+  if (!continuation) {
+    // Fresh-resume resets only. A later chunk arriving while the
+    // user is composing a report, arming Block, or using Friends
+    // must not interrupt what they started after the first chunk.
+    friendRequestPending = false;
+    disarmBlock();
+    closeReportDialog();
+    if (refs.friendsDialog.open) refs.friendsDialog.close();
+  }
 
   setView("chat");
+
+  // The replay is complete: archive the full transcript now.
+  // While chunks were still arriving, persistCurrentChat refused
+  // to replace a complete archive with the partial history.
+  if (!message.moreHistory) persistCurrentChat(state.chatEnded);
 
   // Anything still pending was not confirmed before the drop. Resend it with the same clientMsgId.
   const pending = state.messages.filter((entry) => entry.from === "you" && entry.status === "pending");
@@ -755,6 +789,7 @@ function onResumed(message: Extract<ServerMessage, { type: "resumed" }>): void {
 function onMatched(chatId: string): void {
   clearPendingTimers();
   state.chatId = chatId;
+  state.historyIncompleteFor = null;
   state.partnerPresent = true;
   state.chatEnded = false;
   state.endedReason = null;
@@ -1046,6 +1081,7 @@ function resetChatState(): void {
   clearPendingTimers();
   closeReportDialog();
   state.chatId = null;
+  state.historyIncompleteFor = null;
   state.messages = [];
   state.chatEnded = false;
   state.endedReason = null;
@@ -1648,6 +1684,11 @@ function notifyIncoming(text: string): void {
 
 function persistCurrentChat(ended: boolean): void {
   if (!state.settings.saveChats || !state.chatId) return;
+  // History is still arriving in chunks: the transcript on screen
+  // is partial, and saving it would replace a complete archive
+  // with a truncated one. The final chunk persists the completed
+  // transcript instead.
+  if (state.historyIncompleteFor === state.chatId) return;
   const messages: SavedChatMessage[] = state.messages
     .filter((entry) => entry.from === "them" || entry.status === "sent")
     .map((entry) => ({ from: entry.from, text: entry.text, createdAt: entry.createdAt }));

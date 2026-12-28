@@ -195,6 +195,8 @@ export class TestClient {
   async hello(token?: string, seatToken?: string): Promise<MessageOf<"ready">> {
     const base = {
       type: "hello" as const,
+      // Like the bundled browser client: merge chunked history.
+      historyChunks: true,
       ...(token ? { token } : {}),
       ...(seatToken ? { seatToken } : {})
     };

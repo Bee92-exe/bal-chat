@@ -71,6 +71,14 @@ export interface ConnectionState {
    */
   credentialDraining: boolean;
   closing: boolean;
+  /**
+   * True when this client declared in hello that it merges chunked
+   * resumed history. Clients that never declare it keep the
+   * original contract: the whole replay window in one frame, which
+   * a replace-on-resume client can show without losing the older
+   * chunks it would otherwise overwrite.
+   */
+  historyChunks: boolean;
   /** Partner/friend presence has already been withdrawn for a terminal socket. */
   terminalNoted: boolean;
 }
@@ -276,6 +284,17 @@ export class ChatService {
   // so no client ends on the stale count from the outer pass.
   private broadcastingOnline = false;
   private onlineBroadcastPending = false;
+  // One retry timer while a queued session is only temporarily
+  // backpressured: its search stays queued and matching retries
+  // when capacity returns, instead of the search being discarded
+  // silently while the browser still shows "searching".
+  private queueRetryTimer: TimerHandle | null = null;
+  // History replays still delivering chunks, keyed by connection
+  // and chat, and the subset the recipient themselves cancelled by
+  // leaving, blocking, or reporting. A partner ending the chat
+  // does not cancel: the captured replay still completes.
+  private readonly activeReplays = new Set<string>();
+  private readonly cancelledReplays = new Set<string>();
   private readonly clock: ServiceClock;
   private readonly random: ServiceRandom;
 
@@ -302,7 +321,8 @@ export class ChatService {
       challengeDifficulty: 0,
       challengeIssuedAt: 0,
       frameBucket: new TokenBucket(FRAME_BUCKET_CAPACITY, FRAME_REFILL_PER_MS, this.clock.now()),
-      closing: false
+      closing: false,
+      historyChunks: false
     };
     this.connections.set(state.id, state);
     return state;
@@ -366,7 +386,13 @@ export class ChatService {
         this.sendError(state, "not_ready", "Send hello first.");
         return;
       }
-      this.handleHello(state, message.token, message.seatToken, message.pow);
+      this.handleHello(
+        state,
+        message.token,
+        message.seatToken,
+        message.pow,
+        message.historyChunks === true
+      );
       return;
     }
 
@@ -472,7 +498,11 @@ export class ChatService {
           if (partner?.conn && !this.isConnectionTerminal(partner)) {
             this.send(partner, {
               type: "partner_away",
-              graceMs: this.options.graceMs
+              graceMs: this.options.graceMs,
+              // Presence only: the socket has not detached, so the
+              // grace timer has not started and this notice must
+              // not start a client's countdown.
+              graceStarted: false
             });
           }
         }
@@ -519,7 +549,11 @@ export class ChatService {
         if (wasPresent || !newlyAway) {
           const partner = this.sessions.get(otherMember(chat, session.id));
           if (partner?.conn && !this.isConnectionTerminal(partner)) {
-            this.send(partner, { type: "partner_away", graceMs: this.options.graceMs });
+            this.send(partner, {
+              type: "partner_away",
+              graceMs: this.options.graceMs,
+              graceStarted: true
+            });
           }
         }
 
@@ -558,6 +592,12 @@ export class ChatService {
   shutdown(): void {
     if (this.closed) return;
     this.closed = true;
+    if (this.queueRetryTimer) {
+      this.clock.clearTimeout(this.queueRetryTimer);
+      this.queueRetryTimer = null;
+    }
+    this.activeReplays.clear();
+    this.cancelledReplays.clear();
     // Write any queued messages before the sockets go away.
     this.flushWrites();
 
@@ -674,8 +714,10 @@ export class ChatService {
     state: ConnectionState,
     token: string | undefined,
     seatToken: string | undefined,
-    pow: string | undefined
+    pow: string | undefined,
+    historyChunks: boolean
   ): void {
+    state.historyChunks = historyChunks;
     let sessionId: string;
     let tokenOut = "";
 
@@ -806,11 +848,15 @@ export class ChatService {
     this.notifyFriendsOfSeat(session.seatId);
 
     if (activeChat) {
-      this.resumeChat(session, activeChat);
+      this.resumeChat(session, activeChat, historyChunks);
     }
   }
 
-  private resumeChat(session: SessionState, chat: ChatState): void {
+  private resumeChat(
+    session: SessionState,
+    chat: ChatState,
+    historyChunks: boolean
+  ): void {
     const partnerId = otherMember(chat, session.id);
     const partner = this.sessions.get(partnerId);
 
@@ -832,38 +878,70 @@ export class ChatService {
     // single oversized message still goes in its own chunk. Every
     // message in the replay window is sent, so capping the frame
     // size no longer drops the older history from the protocol.
+    // A client that did not declare historyChunks in hello keeps
+    // the original single-frame contract instead: it replaces its
+    // history on each resumed frame, so chunking would leave it
+    // showing only the last chunk.
     const chunks: MessageView[][] = [];
-    let chunk: MessageView[] = [];
-    let bytes = 0;
-    for (const view of all) {
-      const size = Buffer.byteLength(JSON.stringify(view)) + 1;
-      if (chunk.length > 0 && bytes + size > HISTORY_MAX_BYTES) {
-        chunks.push(chunk);
-        chunk = [];
-        bytes = 0;
+    if (!historyChunks) {
+      chunks.push(all);
+    } else {
+      let chunk: MessageView[] = [];
+      let bytes = 0;
+      for (const view of all) {
+        const size = Buffer.byteLength(JSON.stringify(view)) + 1;
+        if (chunk.length > 0 && bytes + size > HISTORY_MAX_BYTES) {
+          chunks.push(chunk);
+          chunk = [];
+          bytes = 0;
+        }
+        chunk.push(view);
+        bytes += size;
       }
-      chunk.push(view);
-      bytes += size;
+      chunks.push(chunk);
     }
-    chunks.push(chunk);
 
     const partnerPresent = (): boolean =>
+      this.chats.has(chat.id) &&
       chat.present.get(partnerId) === true &&
       Boolean(partner?.conn) &&
       Boolean(partner && !this.isConnectionTerminal(partner));
     const connId = session.conn?.id;
+    const replayKey = `${connId ?? ""}:${chat.id}`;
+    if (chunks.length > 1) this.activeReplays.add(replayKey);
+    const finishReplay = (): void => {
+      this.activeReplays.delete(replayKey);
+      this.cancelledReplays.delete(replayKey);
+    };
     const sendChunk = (index: number, waits: number): void => {
-      if (this.closed) return;
-      // The socket or chat moved on (reconnect, leave, takeover):
-      // the next resume replays the history from the start.
-      if (session.conn?.id !== connId || session.chatId !== chat.id) return;
-      if (!this.chats.has(chat.id)) return;
+      if (this.closed) {
+        finishReplay();
+        return;
+      }
+      // The captured replay belongs to this connection. A reconnect
+      // or takeover replays from the start on the new socket, and a
+      // recipient who left, blocked, or reported cancelled it. But
+      // the partner ending the chat between chunks does not: the
+      // first chunk already replaced the client's transcript, the
+      // chat can no longer be resumed, and discarding the rest
+      // would lose saved messages for good. Continuation frames
+      // therefore complete even with no active chat, as long as
+      // the session has not moved into a different chat, which a
+      // stale continuation must never reopen or replace.
+      if (
+        session.conn?.id !== connId ||
+        this.cancelledReplays.has(replayKey) ||
+        (session.chatId !== null && session.chatId !== chat.id)
+      ) {
+        finishReplay();
+        return;
+      }
       const messages = chunks[index]!;
       // Pace chunks behind a backlog instead of queueing the whole
       // history at once and tripping the slow-consumer close on a
       // client that is reading. Bounded: a socket that never
       // drains is closed by the transport guard, and reconnecting
-      // replays from the start.
+      // replays from the start while the chat is still active.
       const frameBytes = Buffer.byteLength(JSON.stringify(messages)) + 256;
       if (
         index > 0 &&
@@ -880,13 +958,32 @@ export class ChatService {
         chatId: chat.id,
         partnerPresent: partnerPresent(),
         messages,
-        moreHistory: index < chunks.length - 1
+        moreHistory: index < chunks.length - 1,
+        continuation: index > 0
       });
-      if (!sent || index >= chunks.length - 1) return;
+      if (!sent || index >= chunks.length - 1) {
+        finishReplay();
+        return;
+      }
       const timer = this.clock.setTimeout(() => sendChunk(index + 1, 0), 10);
       timer.unref?.();
     };
     sendChunk(0, 0);
+  }
+
+  /**
+   * Stop a still-delivering history replay for this session and
+   * chat. Only the recipient's own leave, block, or report cancels:
+   * they have closed the chat on their screen, and a continuation
+   * must not reopen it. The partner ending the chat never calls
+   * this, so that replay still completes.
+   */
+  private cancelReplay(session: SessionState, chatId: string): void {
+    if (!session.conn) return;
+    const replayKey = `${session.conn.id}:${chatId}`;
+    if (this.activeReplays.has(replayKey)) {
+      this.cancelledReplays.add(replayKey);
+    }
   }
 
   /** Live setting: matching is paused while this returns true. */
@@ -1003,14 +1100,52 @@ export class ChatService {
     return session.conn.canQueue?.(MATCHED_FRAME_BYTES) ?? true;
   }
 
+  /**
+   * True when the socket is open and nonterminal but its backlog
+   * has no room for a matched frame right now. That is temporary:
+   * the search stays queued and matching retries after the backlog
+   * drains, instead of the entry being discarded with no notice
+   * while the browser still shows "searching" for ever.
+   */
+  private isMatchBackpressured(session: SessionState): boolean {
+    return (
+      Boolean(session.conn) &&
+      !this.isConnectionTerminal(session) &&
+      session.conn!.canQueue?.(MATCHED_FRAME_BYTES) === false
+    );
+  }
+
+  private scheduleQueueRetry(): void {
+    if (this.closed || this.queueRetryTimer) return;
+    if (this.queue.length < 2) return;
+    const waiting = this.queue.some((id) => {
+      const session = this.sessions.get(id);
+      return Boolean(session && this.isMatchBackpressured(session));
+    });
+    if (!waiting) return;
+    // Bounded by the transport: a backlog that never drains is
+    // closed by the slow-consumer guard, which makes the session
+    // terminal and drops it from the queue on the next pass.
+    const timer = this.clock.setTimeout(() => {
+      this.queueRetryTimer = null;
+      if (!this.closed) this.tryMatch();
+    }, 250);
+    timer.unref?.();
+    this.queueRetryTimer = timer;
+  }
+
   private tryMatch(): void {
     this.queue = this.queue.filter((id) => {
       const session = this.sessions.get(id);
+      // Terminal or otherwise ineligible sessions leave the queue.
+      // A merely backpressured session stays: see
+      // isMatchBackpressured. It is skipped for pairing below
+      // until capacity returns.
       const valid =
         Boolean(session) &&
         session!.inQueue &&
         Boolean(session!.conn) &&
-        this.canReceiveMatch(session!) &&
+        !this.isConnectionTerminal(session!) &&
         (!session!.chatId || !this.chats.has(session!.chatId));
       if (!valid) {
         if (session) session.inQueue = false;
@@ -1021,20 +1156,26 @@ export class ChatService {
     const now = this.clock.now();
     const recentSince = now - this.options.recentPartnerWindowMs;
 
-    while (this.queue.length >= 2) {
+    for (;;) {
+      const eligible = this.queue.filter((id) => {
+        const session = this.sessions.get(id);
+        return Boolean(session && this.canReceiveMatch(session));
+      });
+      if (eligible.length < 2) break;
+
       let pair: [number, number] | null = null;
       const seatOf = (id: string): string | null => this.sessions.get(id)?.seatId ?? null;
-      const scan = Math.min(this.queue.length, MAX_MATCH_SCAN);
+      const scan = Math.min(eligible.length, MAX_MATCH_SCAN);
 
       // Pass 0 skips recent partners. Pass 1 allows them so the queue never stalls.
       // Each pass gets its own pair-check budget, and same-seat pairs cost nothing.
       for (let pass = 0; pass < 2 && !pair; pass += 1) {
         let checks = 0;
         for (let i = 0; i < scan && !pair; i += 1) {
-          const aId = this.queue[i]!;
+          const aId = eligible[i]!;
           const aSeat = seatOf(aId);
-          for (let j = i + 1; j < this.queue.length; j += 1) {
-            const bId = this.queue[j]!;
+          for (let j = i + 1; j < eligible.length; j += 1) {
+            const bId = eligible[j]!;
             const bSeat = seatOf(bId);
             if (!aSeat || !bSeat || aSeat === bSeat) continue;
             if (checks >= MAX_PAIR_CHECKS) break;
@@ -1054,9 +1195,15 @@ export class ChatService {
       }
       if (!pair) break;
 
-      const [firstIndex, secondIndex] = pair;
-      const bId = this.queue.splice(secondIndex, 1)[0]!;
-      const aId = this.queue.splice(firstIndex, 1)[0]!;
+      const aId = eligible[pair[0]]!;
+      const bId = eligible[pair[1]]!;
+      // Queue places, oldest first, for restoring a healthy side
+      // whose matched frame is refused after all. Backpressured
+      // entries keep their places in between.
+      const firstIndex = this.queue.indexOf(aId);
+      const secondIndex = this.queue.indexOf(bId);
+      this.removeFromQueue(aId);
+      this.removeFromQueue(bId);
 
       const a = this.sessions.get(aId);
       const b = this.sessions.get(bId);
@@ -1064,6 +1211,8 @@ export class ChatService {
         // Put each valid person back at their old place, oldest first.
         const keepA = Boolean(a?.conn && a.inQueue);
         const keepB = Boolean(b?.conn && b.inQueue);
+        if (a && !keepA) a.inQueue = false;
+        if (b && !keepB) b.inQueue = false;
         if (keepA && keepB) {
           this.queue.splice(Math.min(firstIndex, this.queue.length), 0, a!.id);
           this.queue.splice(Math.min(secondIndex, this.queue.length), 0, b!.id);
@@ -1078,10 +1227,12 @@ export class ChatService {
       a.inQueue = false;
       b.inQueue = false;
 
-      this.startChat(a, b, (healthy) => {
+      this.startChat(a, b, (healthy, chatId) => {
         // A matched frame was refused after all: the healthy side
         // goes back to its old queue place, oldest first, instead
-        // of losing it to a chat that never started.
+        // of losing it to a chat that never started. The searching
+        // frame names the rolled-back chat so the client clears
+        // exactly that chat before showing the searching view.
         const places: Array<[SessionState, number]> = [
           [a, firstIndex],
           [b, secondIndex]
@@ -1090,16 +1241,18 @@ export class ChatService {
           if (!healthy.includes(member)) continue;
           member.inQueue = true;
           this.queue.splice(Math.min(index, this.queue.length), 0, member.id);
-          this.send(member, { type: "searching" });
+          this.send(member, { type: "searching", recoveredChatId: chatId });
         }
       });
     }
+
+    this.scheduleQueueRetry();
   }
 
   private startChat(
     a: SessionState,
     b: SessionState,
-    recover?: (healthy: SessionState[]) => void
+    recover?: (healthy: SessionState[], chatId: string) => void
   ): ChatState | null {
     for (const member of [a, b]) {
       if (member.inQueue) {
@@ -1169,7 +1322,7 @@ export class ChatService {
       for (const member of healthy) {
         this.send(member, { type: "partner_left", reason: "left" });
       }
-      recover?.(healthy);
+      recover?.(healthy, chat.id);
       if (!outerDeferred) {
         for (const state of deferred) this.noteConnectionTerminal(state);
       }
@@ -1644,6 +1797,7 @@ export class ChatService {
     if (session.lastChat && session.lastChat.chatId === target.chatId) {
       session.lastChat.acted = "blocked";
     }
+    this.cancelReplay(session, target.chatId);
     this.send(session, { type: "left", reason: "blocked" });
   }
 
@@ -1711,6 +1865,7 @@ export class ChatService {
     if (session.lastChat && session.lastChat.chatId === target.chatId) {
       session.lastChat.acted = "reported";
     }
+    this.cancelReplay(session, target.chatId);
     this.send(session, { type: "left", reason: "reported" });
     this.maybeAutoPause(target.partnerId, target.partnerSeatId);
   }
@@ -2236,6 +2391,13 @@ export class ChatService {
     notifyActor = true
   ): void {
     if (!this.chats.delete(chat.id)) return;
+    // The actor closed this chat on their own screen; a history
+    // replay still delivering to them must not reopen it. The
+    // partner's replay is untouched and still completes.
+    if (actorId) {
+      const actorSession = this.sessions.get(actorId);
+      if (actorSession) this.cancelReplay(actorSession, chat.id);
+    }
     this.store.endChat(chat.id, reason);
     const endedAt = this.clock.now();
 

@@ -20,7 +20,16 @@ export interface FriendRequestView {
 }
 
 export type ClientMessage =
-  | { type: "hello"; token?: string; seatToken?: string; pow?: string }
+  | {
+      type: "hello";
+      token?: string;
+      seatToken?: string;
+      pow?: string;
+      // True when the client merges chunked resumed history (see
+      // moreHistory/continuation below). Clients that do not declare
+      // it keep the original single-frame replay contract.
+      historyChunks?: boolean;
+    }
   | { type: "find" }
   | { type: "cancel_find" }
   | { type: "send"; clientMsgId: string; text: string }
@@ -90,9 +99,24 @@ export type ServerMessage =
       // True when more history chunks follow in further resumed
       // frames for the same chat, oldest first. A client merges
       // chunks instead of replacing the history with each one.
+      // Only sent chunked to clients that declared historyChunks
+      // in hello; other clients get one frame with the full window.
       moreHistory: boolean;
+      // True for every chunk after the first. A continuation only
+      // completes the replay the first chunk started: it must not
+      // reopen a chat the client has already left or replaced, and
+      // it can still arrive after partner_left for the same chat.
+      continuation: boolean;
     }
-  | { type: "searching" }
+  | {
+      type: "searching";
+      // Set when searching is restored after a matched frame could
+      // not be delivered and that chat was rolled back. The client
+      // clears exactly this chat before showing the searching view,
+      // instead of ignoring searching while it still shows the
+      // rolled-back chat as ended.
+      recoveredChatId?: string;
+    }
   | { type: "idle" }
   | { type: "matched"; chatId: string; role: "a" | "b"; partner: { label: string } }
   | { type: "message"; message: MessageView }
@@ -106,7 +130,15 @@ export type ServerMessage =
       delivered: boolean;
     }
   | { type: "typing"; on: boolean }
-  | { type: "partner_away"; graceMs: number }
+  | {
+      type: "partner_away";
+      graceMs: number;
+      // False for the early presence notice sent when the partner
+      // socket turns terminal but has not detached yet; true when
+      // the grace timer actually starts at detach. Only the second
+      // notice starts a graceMs countdown.
+      graceStarted: boolean;
+    }
   | { type: "partner_back" }
   | { type: "partner_left"; reason: PartnerLeftReason }
   | { type: "left"; reason: LeftReason }
@@ -175,13 +207,17 @@ export function parseClientMessage(raw: string): ParseResult {
       if (data.pow !== undefined && (typeof data.pow !== "string" || data.pow.length > 128)) {
         return fail("bad_message", "hello.pow must be a short string.");
       }
+      if (data.historyChunks !== undefined && typeof data.historyChunks !== "boolean") {
+        return fail("bad_message", "hello.historyChunks must be true or false.");
+      }
       return {
         ok: true,
         message: {
           type: "hello",
           ...(data.token ? { token: data.token } : {}),
           ...(data.seatToken ? { seatToken: data.seatToken } : {}),
-          ...(data.pow ? { pow: data.pow } : {})
+          ...(data.pow ? { pow: data.pow } : {}),
+          ...(data.historyChunks ? { historyChunks: true } : {})
         }
       };
     }

@@ -1,13 +1,11 @@
 import WebSocket, { WebSocketServer } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  hasOversizedFrameAllowance,
   hasPendingCredentialClose,
   isSocketClosing,
   sendSocket
 } from "../src/app.js";
-import { ChatService, type Connection } from "../src/chat-service.js";
-import type { ServerMessage } from "../src/protocol.js";
-import { Store } from "../src/store.js";
 import {
   connectClient,
   matchPair,
@@ -1273,146 +1271,390 @@ describe("operability", () => {
     }
   }, 30_000);
 
-  it("orders match delivery, rolls back a refused match, and coalesces online counts", () => {
-    // Direct service test with fake transports: the adapter
-    // reports a terminal transition synchronously from inside
-    // send, which is exactly the reentrancy the findings named.
-    const makeService = () => {
-      const store = new Store(":memory:");
-      const service = new ChatService(store, {
-        graceMs: 5_000,
-        maxMessageLength: 500,
-        rateLimitWindowMs: 10_000,
-        rateLimitMax: 1_000,
-        moderation: { enabled: false, strikeLimit: 3, strikeWindowHours: 24 },
-        perIpSessionLimit: 100_000,
-        perIpSessionWindowMs: 60_000,
-        botCheckDifficulty: 0,
-        autoPauseReports: 3,
-        autoPauseWindowHours: 24,
-        reportCooldownMs: 0,
-        writeQueueLimit: 500,
-        recentPartnerWindowMs: 0,
-        maxQueueSize: 100
+  it("orders match delivery, rolls back a refused match, and coalesces online counts over real sockets", async () => {
+    // Real HTTP/WebSocket server with a temporary database. The
+    // only instrumentation is call-through wrapping of a real
+    // server socket's send, so transport capacity checks, terminal
+    // listeners, and socket teardown all run for real.
+    const patchSend = (
+      socket: WebSocket,
+      intercept: (message: { type?: string }) => boolean | void
+    ): void => {
+      const original = socket.send.bind(socket);
+      socket.send = ((data: unknown, ...rest: unknown[]) => {
+        let parsed: { type?: string } = {};
+        try {
+          parsed = JSON.parse(String(data)) as { type?: string };
+        } catch {
+          parsed = {};
+        }
+        if (intercept(parsed) === false) return;
+        (original as (...args: unknown[]) => void)(data, ...rest);
+      }) as typeof socket.send;
+    };
+    const cork = (socket: WebSocket, bag: WebSocket[]): void => {
+      (socket as unknown as { _socket: { cork(): void } })._socket.cork();
+      bag.push(socket);
+    };
+    const uncorkAll = (bag: WebSocket[]): void => {
+      for (const socket of bag) {
+        (socket as unknown as { _socket: { uncork(): void } })._socket.uncork();
+      }
+    };
+    // Queue a credential behind a real over-limit backlog, which
+    // starts the credential drain and marks the socket terminal
+    // synchronously, exactly as a slow consumer would.
+    const startCredentialDrain = (socket: WebSocket, bag: WebSocket[]): void => {
+      cork(socket, bag);
+      socket.send(
+        JSON.stringify({
+          type: "error",
+          code: "bad_message",
+          message: "x".repeat(1_200_000)
+        })
+      );
+      expect(socket.bufferedAmount).toBeGreaterThan(1024 * 1024);
+      expect(
+        sendSocket(socket, { type: "seat_restored", seatToken: "queued-token" })
+      ).toBe(true);
+      expect(hasPendingCredentialClose(socket)).toBe(true);
+      expect(isSocketClosing(socket)).toBe(true);
+    };
+    const connectWithSocket = async (srv: TestServer, clients: TestClient[]) => {
+      const socketsBefore = new Set(srv.sockets);
+      const connected = await connectClient(srv, clients);
+      const socket = [...srv.sockets].find((ws) => !socketsBefore.has(ws));
+      if (!socket) throw new Error("No server socket for the new client.");
+      return { ...connected, socket };
+    };
+    const observeTypes = (client: TestClient): string[] => {
+      const types: string[] = [];
+      client.ws.on("message", (data) => {
+        try {
+          types.push((JSON.parse(data.toString()) as { type: string }).type);
+        } catch {
+          // Ignore non-JSON frames; the assertions below use types.
+        }
       });
-      let seq = 0;
-      type FakeConnection = Omit<Connection, "closing"> & {
-        inbox: ServerMessage[];
-        closing: boolean;
-      };
-      const connect = (
-        onSend?: (message: ServerMessage, conn: FakeConnection) => boolean | void
-      ) => {
-        const conn: FakeConnection = {
-          id: `conn-${seq++}`,
-          ip: "203.0.113.7",
-          inbox: [],
-          closing: false,
-          send(message) {
-            const verdict = onSend?.(message, conn);
-            if (verdict === false) return false;
-            conn.inbox.push(message);
-            return true;
-          },
-          close() {
-            conn.closing = true;
-          }
-        };
-        const state = service.attach(conn);
-        service.handleRaw(state, JSON.stringify({ type: "hello" }));
-        conn.inbox.length = 0;
-        return { conn, state };
-      };
-      const find = (actor: ReturnType<typeof connect>) =>
-        service.handleRaw(actor.state, JSON.stringify({ type: "find" }));
-      return { store, service, connect, find };
+      return types;
     };
 
-    // Matched before partner_away: A turns terminal while
-    // receiving matched; B must still see matched first.
+    // Matched before partner_away: A turns terminal while its
+    // matched frame is being delivered; B must still see matched
+    // first, then the early away notice with no grace countdown.
     {
-      const { store, service, connect, find } = makeService();
-      let aState: ReturnType<typeof connect>["state"] | undefined;
-      const a = connect((message, conn) => {
-        if (message.type === "matched") {
-          conn.closing = true;
-          if (aState) service.noteConnectionTerminal(aState);
-        }
-      });
-      aState = a.state;
-      const b = connect();
-      find(a);
-      a.conn.inbox.length = 0;
-      find(b);
-      const bTypes = b.conn.inbox.map((message) => message.type);
-      expect(bTypes.indexOf("matched")).toBeGreaterThanOrEqual(0);
-      expect(bTypes.indexOf("partner_away")).toBeGreaterThan(bTypes.indexOf("matched"));
-      service.shutdown();
-      store.close();
+      server = await startTestServer();
+      const srv = server;
+      const clients: TestClient[] = [];
+      const corked: WebSocket[] = [];
+      try {
+        const a = await connectWithSocket(srv, clients);
+        const b = await connectWithSocket(srv, clients);
+        const bTypes = observeTypes(b.client);
+        let drained = false;
+        patchSend(a.socket, (message) => {
+          if (message.type === "matched" && !drained) {
+            drained = true;
+            startCredentialDrain(a.socket, corked);
+          }
+        });
+        a.client.send({ type: "find" });
+        await a.client.next("searching");
+        bTypes.length = 0;
+        b.client.send({ type: "find" });
+        await b.client.next("matched");
+        const away = await b.client.next("partner_away");
+        expect(away.graceStarted).toBe(false);
+        expect(bTypes.indexOf("matched")).toBeGreaterThanOrEqual(0);
+        expect(bTypes.indexOf("partner_away")).toBeGreaterThan(
+          bTypes.indexOf("matched")
+        );
+      } finally {
+        uncorkAll(corked);
+        for (const client of clients) await client.terminate();
+        await srv.close();
+        server = undefined;
+      }
     }
 
-    // Refused matched frame: the chat rolls back and the healthy
-    // side keeps its queue place for the next peer.
+    // Refused matched frame: the real socket send throws, the chat
+    // rolls back, and the healthy side keeps its queue place. Its
+    // recovery searching frame names the rolled-back chat so the
+    // browser clears that chat before showing the searching view.
     {
-      const { store, service, connect, find } = makeService();
-      const a = connect((message, conn) => {
-        if (message.type === "matched") {
-          conn.closing = true;
-          return false;
-        }
-      });
-      const b = connect();
-      find(a);
-      a.conn.inbox.length = 0;
-      b.conn.inbox.length = 0;
-      find(b);
-      expect(b.conn.inbox.map((message) => message.type)).toEqual([
-        "searching",
-        "matched",
-        "partner_left",
-        "searching",
-        "online"
-      ]);
-      expect(service.getLiveStats().waiting).toBe(1);
-      const c = connect();
-      find(c);
-      expect(c.conn.inbox.some((message) => message.type === "matched")).toBe(true);
-      expect(
-        b.conn.inbox.filter((message) => message.type === "matched")
-      ).toHaveLength(2);
-      service.shutdown();
-      store.close();
+      server = await startTestServer();
+      const srv = server;
+      const clients: TestClient[] = [];
+      try {
+        const a = await connectWithSocket(srv, clients);
+        const b = await connectWithSocket(srv, clients);
+        const bTypes = observeTypes(b.client);
+        patchSend(a.socket, (message) => {
+          if (message.type === "matched") {
+            throw new Error("matched frame refused by the transport");
+          }
+        });
+        a.client.send({ type: "find" });
+        await a.client.next("searching");
+        bTypes.length = 0;
+        b.client.send({ type: "find" });
+        const rolledBack = await b.client.next("matched");
+        await b.client.next("partner_left");
+        const recovery = await b.client.next(
+          "searching",
+          (message) => message.recoveredChatId !== undefined
+        );
+        expect(recovery.recoveredChatId).toBe(rolledBack.chatId);
+        expect(bTypes.indexOf("matched")).toBeLessThan(
+          bTypes.indexOf("partner_left")
+        );
+        expect(srv.service.getLiveStats().waiting).toBe(1);
+
+        const c = await connectClient(srv, clients);
+        c.client.send({ type: "find" });
+        const cMatched = await c.client.next("matched");
+        const bMatched = await b.client.next("matched");
+        expect(bMatched.chatId).toBe(cMatched.chatId);
+        expect(bMatched.chatId).not.toBe(rolledBack.chatId);
+      } finally {
+        for (const client of clients) await client.terminate();
+        await srv.close();
+        server = undefined;
+      }
     }
 
     // Nested online broadcast: A turns terminal during a broadcast
     // pass; the last count a later client sees excludes A.
     {
-      const { store, service, connect } = makeService();
-      let aState: ReturnType<typeof connect>["state"] | undefined;
-      let armed = false;
-      const a = connect((message, conn) => {
-        if (armed && message.type === "online") {
-          armed = false;
-          conn.closing = true;
-          if (aState) service.noteConnectionTerminal(aState);
+      server = await startTestServer();
+      const srv = server;
+      const clients: TestClient[] = [];
+      const corked: WebSocket[] = [];
+      try {
+        const a = await connectWithSocket(srv, clients);
+        const b = await connectClient(srv, clients);
+        const d = await connectClient(srv, clients);
+        const counts: number[] = [];
+        d.client.ws.on("message", (data) => {
+          try {
+            const message = JSON.parse(data.toString()) as {
+              type: string;
+              count?: number;
+            };
+            if (message.type === "online" && typeof message.count === "number") {
+              counts.push(message.count);
+            }
+          } catch {
+            // Ignore non-JSON frames.
+          }
+        });
+        let armed = true;
+        patchSend(a.socket, (message) => {
+          if (armed && message.type === "online") {
+            armed = false;
+            startCredentialDrain(a.socket, corked);
+          }
+        });
+        counts.length = 0;
+        // Detaching B triggers a broadcast to A and D.
+        await b.client.terminate();
+        const deadline = Date.now() + 5_000;
+        while (counts[counts.length - 1] !== 1) {
+          if (Date.now() > deadline) {
+            throw new Error(`Online counts never settled: ${counts.join(",")}`);
+          }
+          await sleep(20);
         }
-      });
-      aState = a.state;
-      const b = connect();
-      const d = connect();
-      d.conn.inbox.length = 0;
-      armed = true;
-      // Detaching B triggers a broadcast to A and D.
-      service.detach(b.state);
-      const counts = d.conn.inbox
-        .filter((message) => message.type === "online")
-        .map((message) => (message.type === "online" ? message.count : -1));
-      expect(counts.length).toBeGreaterThan(0);
-      expect(counts[counts.length - 1]).toBe(1);
-      service.shutdown();
-      store.close();
+        expect(counts[0]).toBe(2);
+        expect(counts[counts.length - 1]).toBe(1);
+      } finally {
+        uncorkAll(corked);
+        for (const client of clients) await client.terminate();
+        await srv.close();
+        server = undefined;
+      }
     }
-  });
+  }, 30_000);
+
+  it("keeps a temporarily backpressured searcher queued and matches after the backlog drains", async () => {
+    server = await startTestServer();
+    const srv = server;
+    const clients: TestClient[] = [];
+    const corked: WebSocket[] = [];
+    try {
+      const socketsBefore = new Set(srv.sockets);
+      const a = await connectClient(srv, clients);
+      const aSocket = [...srv.sockets].find((ws) => !socketsBefore.has(ws));
+      if (!aSocket) throw new Error("No server socket for the searcher.");
+      a.client.send({ type: "find" });
+      await a.client.next("searching");
+
+      // A real over-limit backlog with no allowance: the socket is
+      // open and nonterminal, but a matched frame cannot queue.
+      (aSocket as unknown as { _socket: { cork(): void } })._socket.cork();
+      corked.push(aSocket);
+      aSocket.send(
+        JSON.stringify({
+          type: "error",
+          code: "bad_message",
+          message: "x".repeat(1_200_000)
+        })
+      );
+      expect(aSocket.bufferedAmount).toBeGreaterThan(1024 * 1024);
+      expect(isSocketClosing(aSocket)).toBe(false);
+      expect(hasPendingCredentialClose(aSocket)).toBe(false);
+
+      const b = await connectClient(srv, clients);
+      b.client.send({ type: "find" });
+      await b.client.next("searching");
+      // No match while A cannot receive one, and A's search is not
+      // silently discarded: both stay queued.
+      await b.client.expectNo("matched", 300);
+      expect(srv.service.getLiveStats().waiting).toBe(2);
+
+      // Capacity returns; matching retries without a new find.
+      (aSocket as unknown as { _socket: { uncork(): void } })._socket.uncork();
+      const aMatched = await a.client.next("matched", undefined, 5_000);
+      const bMatched = await b.client.next("matched", undefined, 5_000);
+      expect(aMatched.chatId).toBe(bMatched.chatId);
+      expect(srv.service.getLiveStats().waiting).toBe(0);
+    } finally {
+      for (const socket of corked) {
+        (socket as unknown as { _socket: { uncork(): void } })._socket.uncork();
+      }
+      for (const client of clients) await client.terminate();
+    }
+  }, 30_000);
+
+  it("completes a captured history replay after the partner leaves, and keeps single-frame replay for clients that do not declare chunks", async () => {
+    server = await startTestServer();
+    const srv = server;
+    const clients: TestClient[] = [];
+    const corked: WebSocket[] = [];
+    try {
+      const pair = await matchPair(srv, clients);
+      const body = "\u0001".repeat(500);
+      for (let i = 0; i < 499; i += 1) {
+        srv.store.insertMessage(
+          pair.aMatched.chatId,
+          pair.aReady.sessionId,
+          `replay-${i}`,
+          body
+        );
+      }
+      srv.store.insertMessage(
+        pair.aMatched.chatId,
+        pair.aReady.sessionId,
+        "replay-latest",
+        "latest-replay"
+      );
+      await pair.b.terminate();
+
+      // A client that never declares historyChunks keeps the
+      // original contract: the whole window in one resumed frame,
+      // so a replace-on-resume client loses nothing.
+      const oldClient = await TestClient.connect(srv.wsUrl);
+      clients.push(oldClient);
+      oldClient.send({ type: "hello", token: pair.bReady.token });
+      await oldClient.next("ready");
+      const single = await oldClient.next("resumed", undefined, 5_000);
+      expect(single.moreHistory).toBe(false);
+      expect(single.continuation).toBe(false);
+      expect(single.messages).toHaveLength(500);
+      expect(single.messages[single.messages.length - 1]!.text).toBe(
+        "latest-replay"
+      );
+      await oldClient.terminate();
+
+      // A chunked client: hold the replay behind a real backlog
+      // after the first chunk, let the partner leave, then drain.
+      // The remaining chunks must still complete the captured
+      // history even though the chat has ended.
+      const socketsBefore = new Set(srv.sockets);
+      const chunked = await TestClient.connect(srv.wsUrl);
+      clients.push(chunked);
+      const chunkedSocket = [...srv.sockets].find(
+        (ws) => !socketsBefore.has(ws)
+      );
+      if (!chunkedSocket) throw new Error("No server socket for the resume.");
+      await chunked.hello(pair.bReady.token);
+      const first = await chunked.next("resumed", undefined, 5_000);
+      expect(first.moreHistory).toBe(true);
+      expect(first.continuation).toBe(false);
+      const replayed: string[] = first.messages.map((message) => message.text);
+
+      (chunkedSocket as unknown as { _socket: { cork(): void } })._socket.cork();
+      corked.push(chunkedSocket);
+      expect(
+        sendSocket(chunkedSocket, {
+          type: "error",
+          code: "bad_message",
+          message: "x".repeat(1_200_000)
+        })
+      ).toBe(true);
+      expect(chunkedSocket.bufferedAmount).toBeGreaterThan(1024 * 1024);
+      // Let the next chunk attempt run into the backlog and wait.
+      await sleep(100);
+
+      pair.a.send({ type: "leave" });
+      await pair.a.next("left");
+      (chunkedSocket as unknown as { _socket: { uncork(): void } })._socket.uncork();
+
+      await chunked.next("partner_left", undefined, 5_000);
+      for (;;) {
+        const chunk = await chunked.next("resumed", undefined, 5_000);
+        expect(chunk.continuation).toBe(true);
+        expect(chunk.chatId).toBe(pair.aMatched.chatId);
+        replayed.push(...chunk.messages.map((message) => message.text));
+        if (!chunk.moreHistory) break;
+      }
+      expect(replayed).toHaveLength(500);
+      expect(replayed[replayed.length - 1]).toBe("latest-replay");
+    } finally {
+      for (const socket of corked) {
+        (socket as unknown as { _socket: { uncork(): void } })._socket.uncork();
+      }
+      for (const client of clients) await client.terminate();
+    }
+  }, 30_000);
+
+  it("cancels the oversized-frame allowance timer when the socket closes", async () => {
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => wss.once("listening", resolve));
+    const address = wss.address();
+    if (!address || typeof address === "string") throw new Error("No test port.");
+    const client = new WebSocket(`ws://127.0.0.1:${address.port}`);
+    try {
+      const serverSocket = await new Promise<WebSocket>((resolve) => {
+        wss.once("connection", (ws) => resolve(ws));
+      });
+      await new Promise<void>((resolve) => client.once("open", resolve));
+      (client as unknown as { _socket: { pause(): void } })._socket.pause();
+      (serverSocket as unknown as { _socket: { cork(): void } })._socket.cork();
+
+      expect(
+        sendSocket(
+          serverSocket,
+          { type: "error", code: "bad_message", message: "x".repeat(1_200_000) },
+          { oversizedFrameGraceMs: 60_000 }
+        )
+      ).toBe(true);
+      expect(hasOversizedFrameAllowance(serverSocket)).toBe(true);
+
+      // The socket goes away long before the grace deadline; the
+      // timer must be cancelled at close, not retained until then.
+      const closed = new Promise<void>((resolve) => {
+        serverSocket.once("close", () => resolve());
+      });
+      serverSocket.terminate();
+      await closed;
+      expect(hasOversizedFrameAllowance(serverSocket)).toBe(false);
+    } finally {
+      client.terminate();
+      for (const ws of wss.clients) ws.terminate();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    }
+  }, 30_000);
 
   it("sends resumed history in bounded chunks without dropping older messages", async () => {
     server = await startTestServer();

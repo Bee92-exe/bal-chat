@@ -155,6 +155,27 @@ function clearOversizedFrameAllowance(ws: WebSocket): void {
   oversizedFrameAllowances.delete(ws);
 }
 
+/** True while an oversized-frame allowance timer is armed for this socket. */
+export function hasOversizedFrameAllowance(ws: WebSocket): boolean {
+  return oversizedFrameAllowances.has(ws);
+}
+
+// Sockets that already carry the allowance close-cleanup listener, so
+// repeated allowances on one socket never stack listeners.
+const allowanceCleanupSockets = new WeakSet<WebSocket>();
+
+/**
+ * Cancel the allowance timer as soon as the socket closes, however it
+ * closes: a socket that is already gone must not stay retained by the
+ * timer callback until the grace deadline, minutes later. unref()
+ * alone does not cancel it.
+ */
+function armAllowanceCloseCleanup(ws: WebSocket): void {
+  if (allowanceCleanupSockets.has(ws)) return;
+  allowanceCleanupSockets.add(ws);
+  ws.once("close", () => clearOversizedFrameAllowance(ws));
+}
+
 /**
  * True when a frame of this size would queue instead of tripping the
  * slow-consumer close. Match setup checks this before committing a
@@ -305,6 +326,7 @@ export function sendSocket(
           }
         }, graceMs);
         timer.unref?.();
+        armAllowanceCloseCleanup(ws);
         oversizedFrameAllowances.set(ws, {
           capBytes: ws.bufferedAmount + OVERSIZED_FRAME_ALLOWANCE_BYTES,
           deadline: Date.now() + graceMs,
@@ -966,6 +988,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     }
     app.server.off("upgrade", upgradeHandler);
     for (const ws of wss.clients) {
+      // Teardown ends every socket now; its allowance timer must
+      // not outlive the server that armed it.
+      clearOversizedFrameAllowance(ws);
       try {
         ws.terminate();
       } catch {

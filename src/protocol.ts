@@ -82,7 +82,16 @@ export type ServerMessage =
     }
   | { type: "challenge"; challenge: string; difficulty: number }
   | { type: "online"; count: number }
-  | { type: "resumed"; chatId: string; partnerPresent: boolean; messages: MessageView[] }
+  | {
+      type: "resumed";
+      chatId: string;
+      partnerPresent: boolean;
+      messages: MessageView[];
+      // True when more history chunks follow in further resumed
+      // frames for the same chat, oldest first. A client merges
+      // chunks instead of replacing the history with each one.
+      moreHistory: boolean;
+    }
   | { type: "searching" }
   | { type: "idle" }
   | { type: "matched"; chatId: string; role: "a" | "b"; partner: { label: string } }

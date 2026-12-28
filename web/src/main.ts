@@ -71,6 +71,8 @@ interface AppState {
   online: number;
   token: string | null;
   chatId: string | null;
+  // Chat whose resumed history is still arriving in chunks.
+  historyIncompleteFor: string | null;
   partnerPresent: boolean;
   chatEnded: boolean;
   endedReason: "left" | "timeout" | null;
@@ -265,6 +267,7 @@ const state: AppState = {
   online: 0,
   token: readStoredToken(),
   chatId: null,
+  historyIncompleteFor: null,
   partnerPresent: false,
   chatEnded: false,
   endedReason: null,
@@ -711,17 +714,26 @@ function onResumed(message: Extract<ServerMessage, { type: "resumed" }>): void {
       .map((entry) => entry.clientMsgId as string)
   );
 
+  // A continuation chunk merges into the history already shown;
+  // a fresh resume replaces it, keeping only unsent local entries.
+  const continuation =
+    keepLocal && state.historyIncompleteFor === message.chatId;
+  const historyIds = new Set(historyItems.map((entry) => entry.serverId));
   const leftovers = keepLocal
     ? state.messages.filter(
         (entry) =>
-          entry.from === "you" &&
-          entry.status !== "sent" &&
-          typeof entry.clientMsgId === "string" &&
-          !ownClientIds.has(entry.clientMsgId)
+          (continuation &&
+            entry.serverId !== undefined &&
+            !historyIds.has(entry.serverId)) ||
+          (entry.from === "you" &&
+            entry.status !== "sent" &&
+            typeof entry.clientMsgId === "string" &&
+            !ownClientIds.has(entry.clientMsgId))
       )
     : [];
 
   state.chatId = message.chatId;
+  state.historyIncompleteFor = message.moreHistory ? message.chatId : null;
   state.partnerPresent = message.partnerPresent;
   state.chatEnded = false;
   state.endedReason = null;

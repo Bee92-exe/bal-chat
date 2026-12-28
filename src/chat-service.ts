@@ -38,6 +38,15 @@ export interface Connection {
    * during the closing handshake.
    */
   readonly closing?: boolean;
+  /**
+   * True when a frame of this size would queue on the transport
+   * instead of being refused by its slow-consumer guard. Match
+   * setup checks it before committing a chat, so a peer with no
+   * room for the matched frame is skipped before the healthy side
+   * loses its queue place or invitation. Transports without a
+   * backlog guard omit it and are treated as always able to queue.
+   */
+  canQueue?(frameBytes: number): boolean;
 }
 
 export interface ConnectionState {
@@ -135,13 +144,17 @@ interface ChatState {
 
 const PARTNER = { label: "Stranger" } as const;
 const HISTORY_LIMIT = 500;
-// Cap the resumed history by serialized size as well as count. Five
-// hundred long or heavily escaped messages can exceed the transport's
-// 1 MiB slow-consumer backlog on their own; the next small frame
-// (typing, online count) would then close a client that is reading
-// normally, and reconnecting would request the same history again.
-// Keep the most recent messages that fit well under that backlog.
+// Send the resumed history in chunks capped by serialized size as
+// well as count. Five hundred long or heavily escaped messages can
+// exceed the transport's 1 MiB slow-consumer backlog on their own;
+// one frame that large would make the next small frame (typing,
+// online count) close a client that is reading normally, and
+// reconnecting would request the same history again. Chunking
+// keeps every frame well under that backlog without dropping the
+// older messages from the replay.
 const HISTORY_MAX_BYTES = 256 * 1024;
+// A matched frame is small; reserve room for it before committing.
+const MATCHED_FRAME_BYTES = 256;
 const APPEAL_MAX_LENGTH = 500;
 const HOUR_MS = 60 * 60 * 1000;
 const BAN_STEPS_MS = [30 * 60 * 1000, 24 * HOUR_MS, 7 * 24 * HOUR_MS];
@@ -252,6 +265,17 @@ export class ChatService {
   private readonly pendingWriteKeys = new Map<string, PendingWrite>();
   private writeFlushHandle: ImmediateHandle | null = null;
   private closed = false;
+  // Terminal transitions that arrive while match notifications are
+  // being delivered. They are applied only after both matched
+  // frames, so a partner never sees partner_away before matched,
+  // and a refused matched frame can roll the chat back first.
+  private deferredTerminal: ConnectionState[] | null = null;
+  // Online-count broadcasts coalesce: a send inside one pass can
+  // mark a socket terminal, whose withdrawal asks for a fresh
+  // count. That request runs as a new pass after the current one,
+  // so no client ends on the stale count from the outer pass.
+  private broadcastingOnline = false;
+  private onlineBroadcastPending = false;
   private readonly clock: ServiceClock;
   private readonly random: ServiceRandom;
 
@@ -422,6 +446,12 @@ export class ChatService {
    */
   noteConnectionTerminal(state: ConnectionState): void {
     if (state.terminalNoted) return;
+    if (this.deferredTerminal) {
+      if (!this.deferredTerminal.includes(state)) {
+        this.deferredTerminal.push(state);
+      }
+      return;
+    }
     state.terminalNoted = true;
     if (state.conn.credentialDraining) state.credentialDraining = true;
     if (state.sessionId === null) return;
@@ -476,14 +506,17 @@ export class ChatService {
       const chat = this.chats.get(session.chatId);
       if (chat) {
         // Presence may already have been withdrawn when the socket
-        // became terminal; the away notice goes out once, but the
-        // reconnect grace starts here, at actual detach.
+        // became terminal, with an early away notice then. The
+        // reconnect grace starts here, at actual detach, so the
+        // notice goes out again here: a client counting the grace
+        // from an away notice can trust this one as its start,
+        // instead of the early notice overstating the time left.
         const wasPresent = chat.present.get(session.id) === true;
         chat.present.set(session.id, false);
         const newlyAway = !chat.away.has(session.id);
         chat.away.add(session.id);
 
-        if (wasPresent && newlyAway) {
+        if (wasPresent || !newlyAway) {
           const partner = this.sessions.get(otherMember(chat, session.id));
           if (partner?.conn && !this.isConnectionTerminal(partner)) {
             this.send(partner, { type: "partner_away", graceMs: this.options.graceMs });
@@ -795,28 +828,65 @@ export class ChatService {
     const all = this.store
       .getMessages(chat.id, HISTORY_LIMIT)
       .map((record) => this.toMessageView(record, session.id));
-    // Most recent messages first until the byte budget fills; the
-    // latest message always goes, even if it alone is oversized.
-    const messages: MessageView[] = [];
+    // Oldest first, in chunks that each fit the byte budget; a
+    // single oversized message still goes in its own chunk. Every
+    // message in the replay window is sent, so capping the frame
+    // size no longer drops the older history from the protocol.
+    const chunks: MessageView[][] = [];
+    let chunk: MessageView[] = [];
     let bytes = 0;
-    for (let i = all.length - 1; i >= 0; i -= 1) {
-      const view = all[i]!;
+    for (const view of all) {
       const size = Buffer.byteLength(JSON.stringify(view)) + 1;
-      if (messages.length > 0 && bytes + size > HISTORY_MAX_BYTES) break;
-      messages.push(view);
+      if (chunk.length > 0 && bytes + size > HISTORY_MAX_BYTES) {
+        chunks.push(chunk);
+        chunk = [];
+        bytes = 0;
+      }
+      chunk.push(view);
       bytes += size;
     }
-    messages.reverse();
+    chunks.push(chunk);
 
-    this.send(session, {
-      type: "resumed",
-      chatId: chat.id,
-      partnerPresent:
-        chat.present.get(partnerId) === true &&
-        Boolean(partner?.conn) &&
-        Boolean(partner && !this.isConnectionTerminal(partner)),
-      messages
-    });
+    const partnerPresent = (): boolean =>
+      chat.present.get(partnerId) === true &&
+      Boolean(partner?.conn) &&
+      Boolean(partner && !this.isConnectionTerminal(partner));
+    const connId = session.conn?.id;
+    const sendChunk = (index: number, waits: number): void => {
+      if (this.closed) return;
+      // The socket or chat moved on (reconnect, leave, takeover):
+      // the next resume replays the history from the start.
+      if (session.conn?.id !== connId || session.chatId !== chat.id) return;
+      if (!this.chats.has(chat.id)) return;
+      const messages = chunks[index]!;
+      // Pace chunks behind a backlog instead of queueing the whole
+      // history at once and tripping the slow-consumer close on a
+      // client that is reading. Bounded: a socket that never
+      // drains is closed by the transport guard, and reconnecting
+      // replays from the start.
+      const frameBytes = Buffer.byteLength(JSON.stringify(messages)) + 256;
+      if (
+        index > 0 &&
+        session.conn?.canQueue &&
+        !session.conn.canQueue(frameBytes) &&
+        waits < 120
+      ) {
+        const timer = this.clock.setTimeout(() => sendChunk(index, waits + 1), 250);
+        timer.unref?.();
+        return;
+      }
+      const sent = this.send(session, {
+        type: "resumed",
+        chatId: chat.id,
+        partnerPresent: partnerPresent(),
+        messages,
+        moreHistory: index < chunks.length - 1
+      });
+      if (!sent || index >= chunks.length - 1) return;
+      const timer = this.clock.setTimeout(() => sendChunk(index + 1, 0), 10);
+      timer.unref?.();
+    };
+    sendChunk(0, 0);
   }
 
   /** Live setting: matching is paused while this returns true. */
@@ -921,6 +991,18 @@ export class ChatService {
     return Boolean(state?.credentialDraining || state?.closing);
   }
 
+  /**
+   * True when the session can actually receive a matched frame:
+   * not terminal, and its transport backlog has room for the
+   * frame. Checking before the chat is committed keeps a peer
+   * that first becomes terminal on the match notification itself
+   * from consuming the healthy side's queue place or invitation.
+   */
+  private canReceiveMatch(session: SessionState): boolean {
+    if (!session.conn || this.isConnectionTerminal(session)) return false;
+    return session.conn.canQueue?.(MATCHED_FRAME_BYTES) ?? true;
+  }
+
   private tryMatch(): void {
     this.queue = this.queue.filter((id) => {
       const session = this.sessions.get(id);
@@ -928,7 +1010,7 @@ export class ChatService {
         Boolean(session) &&
         session!.inQueue &&
         Boolean(session!.conn) &&
-        !this.isConnectionTerminal(session!) &&
+        this.canReceiveMatch(session!) &&
         (!session!.chatId || !this.chats.has(session!.chatId));
       if (!valid) {
         if (session) session.inQueue = false;
@@ -996,11 +1078,29 @@ export class ChatService {
       a.inQueue = false;
       b.inQueue = false;
 
-      this.startChat(a, b);
+      this.startChat(a, b, (healthy) => {
+        // A matched frame was refused after all: the healthy side
+        // goes back to its old queue place, oldest first, instead
+        // of losing it to a chat that never started.
+        const places: Array<[SessionState, number]> = [
+          [a, firstIndex],
+          [b, secondIndex]
+        ];
+        for (const [member, index] of places) {
+          if (!healthy.includes(member)) continue;
+          member.inQueue = true;
+          this.queue.splice(Math.min(index, this.queue.length), 0, member.id);
+          this.send(member, { type: "searching" });
+        }
+      });
     }
   }
 
-  private startChat(a: SessionState, b: SessionState): ChatState {
+  private startChat(
+    a: SessionState,
+    b: SessionState,
+    recover?: (healthy: SessionState[]) => void
+  ): ChatState | null {
     for (const member of [a, b]) {
       if (member.inQueue) {
         member.inQueue = false;
@@ -1008,6 +1108,10 @@ export class ChatService {
       }
     }
 
+    const previousLastChat = new Map([
+      [a.id, a.lastChat],
+      [b.id, b.lastChat]
+    ]);
     const now = this.clock.now();
     const record = this.store.createChat(a.id, b.id, a.seatId, b.seatId, now);
     const chat: ChatState = {
@@ -1030,8 +1134,51 @@ export class ChatService {
     this.clearIdleTimer(a);
     this.clearIdleTimer(b);
 
-    this.send(a, { type: "matched", chatId: chat.id, role: "a", partner: PARTNER });
-    this.send(b, { type: "matched", chatId: chat.id, role: "b", partner: PARTNER });
+    // Deliver both matched frames before applying any terminal
+    // transition they trigger: partner_away must never reach a
+    // client before its own matched frame resets presence.
+    const outerDeferred = this.deferredTerminal;
+    const deferred: ConnectionState[] = outerDeferred ?? [];
+    this.deferredTerminal = deferred;
+    let sentA = false;
+    let sentB = false;
+    try {
+      sentA = this.send(a, { type: "matched", chatId: chat.id, role: "a", partner: PARTNER });
+      sentB = this.send(b, { type: "matched", chatId: chat.id, role: "b", partner: PARTNER });
+    } finally {
+      this.deferredTerminal = outerDeferred;
+    }
+
+    if (!sentA || !sentB) {
+      // A transport refused a matched frame despite the capacity
+      // check. Roll the chat back before the deferred terminal
+      // notes run, tell whoever did get matched that the partner
+      // left, and let the caller restore the healthy side's queue
+      // place or invitation.
+      this.chats.delete(chat.id);
+      this.store.endChat(chat.id, "match_delivery_failed");
+      const healthy: SessionState[] = [];
+      for (const [member, sent] of [
+        [a, sentA],
+        [b, sentB]
+      ] as Array<[SessionState, boolean]>) {
+        if (member.chatId === chat.id) member.chatId = null;
+        member.lastChat = previousLastChat.get(member.id) ?? null;
+        if (sent) healthy.push(member);
+      }
+      for (const member of healthy) {
+        this.send(member, { type: "partner_left", reason: "left" });
+      }
+      recover?.(healthy);
+      if (!outerDeferred) {
+        for (const state of deferred) this.noteConnectionTerminal(state);
+      }
+      return null;
+    }
+
+    if (!outerDeferred) {
+      for (const state of deferred) this.noteConnectionTerminal(state);
+    }
     return chat;
   }
 
@@ -1839,12 +1986,12 @@ export class ChatService {
   private connectedSessionForSeat(seatId: string): SessionState | undefined {
     // Any healthy device counts: a seat whose first connected
     // device is draining a credential is not offline while another
-    // device can still receive the invitation.
+    // device can still receive the invitation and a matched frame.
     for (const session of this.sessions.values()) {
       if (
         session.conn &&
         session.seatId === seatId &&
-        !this.isConnectionTerminal(session)
+        this.canReceiveMatch(session)
       ) {
         return session;
       }
@@ -1882,7 +2029,7 @@ export class ChatService {
       return;
     }
     const target = this.connectedSessionForSeat(seatId);
-    if (!target || this.isConnectionTerminal(target)) {
+    if (!target) {
       // A draining friend cannot receive the invite behind its
       // backlog, so it is offline for this purpose.
       this.sendErrorToSession(session, "friend_error", "That friend is offline right now.");
@@ -1957,9 +2104,25 @@ export class ChatService {
       return;
     }
 
+    if (!this.canReceiveMatch(inviter) || !this.canReceiveMatch(session)) {
+      // A backlog with no room for the matched frame right now is
+      // not a dead invite: keep it open so acceptance can be
+      // retried once the socket drains, instead of consuming it.
+      this.sendErrorToSession(session, "friend_error", "That friend is busy right now.");
+      this.sendFriendsToSeat(session.seatId);
+      return;
+    }
+
     this.store.deleteFriendInvite(fromSeatId, session.seatId);
-    this.startChat(inviter, session);
-    this.sendFriendsToSeat(session.seatId);
+    const chat = this.startChat(inviter, session, () => {
+      // The matched frame was refused after all: restore the
+      // invitation instead of consuming it for a chat that never
+      // started.
+      this.store.addFriendInvite(fromSeatId, session.seatId, invite.fromSession);
+      this.sendFriendsToSeat(session.seatId);
+      this.sendFriendsToSeat(fromSeatId);
+    });
+    if (chat) this.sendFriendsToSeat(session.seatId);
   }
 
   private handleLogoutOtherDevices(session: SessionState): void {
@@ -2221,10 +2384,27 @@ export class ChatService {
   }
 
   private broadcastOnline(): void {
-    const count = this.getOnlineCount();
-    const message: ServerMessage = { type: "online", count };
-    for (const session of this.sessions.values()) {
-      if (session.conn) this.send(session, message);
+    if (this.broadcastingOnline) {
+      // A send in the current pass marked a socket terminal and
+      // its withdrawal wants a corrected count. Coalesce it into
+      // one fresh pass after this one, so a later client cannot
+      // end on this pass's stale count.
+      this.onlineBroadcastPending = true;
+      return;
+    }
+    this.broadcastingOnline = true;
+    try {
+      do {
+        this.onlineBroadcastPending = false;
+        const count = this.getOnlineCount();
+        const message: ServerMessage = { type: "online", count };
+        for (const session of [...this.sessions.values()]) {
+          if (session.conn) this.send(session, message);
+        }
+      } while (this.onlineBroadcastPending);
+    } finally {
+      this.broadcastingOnline = false;
+      this.onlineBroadcastPending = false;
     }
   }
 }

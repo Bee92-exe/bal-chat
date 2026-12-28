@@ -5,6 +5,9 @@ import {
   isSocketClosing,
   sendSocket
 } from "../src/app.js";
+import { ChatService, type Connection } from "../src/chat-service.js";
+import type { ServerMessage } from "../src/protocol.js";
+import { Store } from "../src/store.js";
 import {
   connectClient,
   matchPair,
@@ -1193,8 +1196,27 @@ describe("operability", () => {
       expect(isSocketClosing(queued.socket)).toBe(true);
       expect(queued.socket.readyState).not.toBe(WebSocket.OPEN);
 
+      // Observe the server socket after the application handler,
+      // so the assertion below cannot pass before the in-flight
+      // find was actually processed.
+      let inboundSeen = 0;
+      let wakeInbound: (() => void) | undefined;
+      queued.socket.on("message", () => {
+        inboundSeen += 1;
+        wakeInbound?.();
+      });
+      expect(queued.client.ws.readyState).toBe(WebSocket.OPEN);
       queued.client.send({ type: "find" });
-      await sleep(100);
+      const inboundDeadline = Date.now() + 5_000;
+      while (inboundSeen < 1) {
+        if (Date.now() > inboundDeadline) {
+          throw new Error("In-flight find never reached the server.");
+        }
+        await new Promise<void>((resolve) => {
+          wakeInbound = resolve;
+          setTimeout(resolve, 50);
+        });
+      }
       const peer = await connectClient(srv, clients);
       peer.client.send({ type: "find" });
       await peer.client.next("searching");
@@ -1208,7 +1230,191 @@ describe("operability", () => {
     }
   }, 30_000);
 
-  it("caps resumed history by serialized size, keeping the latest messages", async () => {
+
+  it("closes an oversized-frame allowance at its deadline without another send", async () => {
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((resolve) => wss.once("listening", resolve));
+    const address = wss.address();
+    if (!address || typeof address === "string") throw new Error("No test port.");
+    const client = new WebSocket(`ws://127.0.0.1:${address.port}`);
+    try {
+      const serverSocket = await new Promise<WebSocket>((resolve) => {
+        wss.once("connection", (ws) => resolve(ws));
+      });
+      await new Promise<void>((resolve) => client.once("open", resolve));
+      (client as unknown as { _socket: { pause(): void } })._socket.pause();
+      (serverSocket as unknown as { _socket: { cork(): void } })._socket.cork();
+
+      expect(
+        sendSocket(
+          serverSocket,
+          { type: "error", code: "bad_message", message: "x".repeat(1_200_000) },
+          { oversizedFrameGraceMs: 60 }
+        )
+      ).toBe(true);
+      // A small follow-up queues within the allowance, then no
+      // further application traffic arrives. The deadline alone
+      // must close the stalled socket.
+      expect(sendSocket(serverSocket, { type: "typing", on: true })).toBe(true);
+      expect(isSocketClosing(serverSocket)).toBe(false);
+      await sleep(200);
+      expect(isSocketClosing(serverSocket)).toBe(true);
+
+      const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+        client.once("close", (code, reason) => resolve({ code, reason: reason.toString() }));
+      });
+      (serverSocket as unknown as { _socket: { uncork(): void } })._socket.uncork();
+      (client as unknown as { _socket: { resume(): void } })._socket.resume();
+      await expect(closed).resolves.toEqual({ code: 4008, reason: "slow_consumer" });
+    } finally {
+      client.terminate();
+      for (const ws of wss.clients) ws.terminate();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    }
+  }, 30_000);
+
+  it("orders match delivery, rolls back a refused match, and coalesces online counts", () => {
+    // Direct service test with fake transports: the adapter
+    // reports a terminal transition synchronously from inside
+    // send, which is exactly the reentrancy the findings named.
+    const makeService = () => {
+      const store = new Store(":memory:");
+      const service = new ChatService(store, {
+        graceMs: 5_000,
+        maxMessageLength: 500,
+        rateLimitWindowMs: 10_000,
+        rateLimitMax: 1_000,
+        moderation: { enabled: false, strikeLimit: 3, strikeWindowHours: 24 },
+        perIpSessionLimit: 100_000,
+        perIpSessionWindowMs: 60_000,
+        botCheckDifficulty: 0,
+        autoPauseReports: 3,
+        autoPauseWindowHours: 24,
+        reportCooldownMs: 0,
+        writeQueueLimit: 500,
+        recentPartnerWindowMs: 0,
+        maxQueueSize: 100
+      });
+      let seq = 0;
+      type FakeConnection = Omit<Connection, "closing"> & {
+        inbox: ServerMessage[];
+        closing: boolean;
+      };
+      const connect = (
+        onSend?: (message: ServerMessage, conn: FakeConnection) => boolean | void
+      ) => {
+        const conn: FakeConnection = {
+          id: `conn-${seq++}`,
+          ip: "203.0.113.7",
+          inbox: [],
+          closing: false,
+          send(message) {
+            const verdict = onSend?.(message, conn);
+            if (verdict === false) return false;
+            conn.inbox.push(message);
+            return true;
+          },
+          close() {
+            conn.closing = true;
+          }
+        };
+        const state = service.attach(conn);
+        service.handleRaw(state, JSON.stringify({ type: "hello" }));
+        conn.inbox.length = 0;
+        return { conn, state };
+      };
+      const find = (actor: ReturnType<typeof connect>) =>
+        service.handleRaw(actor.state, JSON.stringify({ type: "find" }));
+      return { store, service, connect, find };
+    };
+
+    // Matched before partner_away: A turns terminal while
+    // receiving matched; B must still see matched first.
+    {
+      const { store, service, connect, find } = makeService();
+      let aState: ReturnType<typeof connect>["state"] | undefined;
+      const a = connect((message, conn) => {
+        if (message.type === "matched") {
+          conn.closing = true;
+          if (aState) service.noteConnectionTerminal(aState);
+        }
+      });
+      aState = a.state;
+      const b = connect();
+      find(a);
+      a.conn.inbox.length = 0;
+      find(b);
+      const bTypes = b.conn.inbox.map((message) => message.type);
+      expect(bTypes.indexOf("matched")).toBeGreaterThanOrEqual(0);
+      expect(bTypes.indexOf("partner_away")).toBeGreaterThan(bTypes.indexOf("matched"));
+      service.shutdown();
+      store.close();
+    }
+
+    // Refused matched frame: the chat rolls back and the healthy
+    // side keeps its queue place for the next peer.
+    {
+      const { store, service, connect, find } = makeService();
+      const a = connect((message, conn) => {
+        if (message.type === "matched") {
+          conn.closing = true;
+          return false;
+        }
+      });
+      const b = connect();
+      find(a);
+      a.conn.inbox.length = 0;
+      b.conn.inbox.length = 0;
+      find(b);
+      expect(b.conn.inbox.map((message) => message.type)).toEqual([
+        "searching",
+        "matched",
+        "partner_left",
+        "searching",
+        "online"
+      ]);
+      expect(service.getLiveStats().waiting).toBe(1);
+      const c = connect();
+      find(c);
+      expect(c.conn.inbox.some((message) => message.type === "matched")).toBe(true);
+      expect(
+        b.conn.inbox.filter((message) => message.type === "matched")
+      ).toHaveLength(2);
+      service.shutdown();
+      store.close();
+    }
+
+    // Nested online broadcast: A turns terminal during a broadcast
+    // pass; the last count a later client sees excludes A.
+    {
+      const { store, service, connect } = makeService();
+      let aState: ReturnType<typeof connect>["state"] | undefined;
+      let armed = false;
+      const a = connect((message, conn) => {
+        if (armed && message.type === "online") {
+          armed = false;
+          conn.closing = true;
+          if (aState) service.noteConnectionTerminal(aState);
+        }
+      });
+      aState = a.state;
+      const b = connect();
+      const d = connect();
+      d.conn.inbox.length = 0;
+      armed = true;
+      // Detaching B triggers a broadcast to A and D.
+      service.detach(b.state);
+      const counts = d.conn.inbox
+        .filter((message) => message.type === "online")
+        .map((message) => (message.type === "online" ? message.count : -1));
+      expect(counts.length).toBeGreaterThan(0);
+      expect(counts[counts.length - 1]).toBe(1);
+      service.shutdown();
+      store.close();
+    }
+  });
+
+  it("sends resumed history in bounded chunks without dropping older messages", async () => {
     server = await startTestServer();
     const srv = server;
     const clients: TestClient[] = [];
@@ -1235,15 +1441,19 @@ describe("operability", () => {
 
       await pair.b.terminate();
       const resumedSide = await connectClient(srv, clients, pair.bReady.token);
-      const resumed = await resumedSide.client.next("resumed");
-      expect(resumed.messages.length).toBeGreaterThan(0);
-      expect(resumed.messages.length).toBeLessThan(500);
-      expect(resumed.messages[resumed.messages.length - 1]!.text).toBe(
-        "latest-history"
-      );
-      expect(Buffer.byteLength(JSON.stringify(resumed))).toBeLessThan(
-        300 * 1024
-      );
+      // Every frame stays bounded, and the chunks together replay
+      // the whole history instead of dropping the older messages.
+      const replayed: string[] = [];
+      for (;;) {
+        const resumed = await resumedSide.client.next("resumed");
+        expect(Buffer.byteLength(JSON.stringify(resumed))).toBeLessThan(
+          300 * 1024
+        );
+        replayed.push(...resumed.messages.map((message) => message.text));
+        if (!resumed.moreHistory) break;
+      }
+      expect(replayed).toHaveLength(500);
+      expect(replayed[replayed.length - 1]).toBe("latest-history");
     } finally {
       for (const client of clients) await client.terminate();
     }

@@ -146,8 +146,31 @@ const OVERSIZED_FRAME_ALLOWANCE_BYTES = 64 * 1024;
 const OVERSIZED_FRAME_GRACE_MS = 5 * 60_000;
 const oversizedFrameAllowances = new WeakMap<
   WebSocket,
-  { capBytes: number; deadline: number }
+  { capBytes: number; deadline: number; timer: ReturnType<typeof setTimeout> }
 >();
+
+function clearOversizedFrameAllowance(ws: WebSocket): void {
+  const allowance = oversizedFrameAllowances.get(ws);
+  if (allowance) clearTimeout(allowance.timer);
+  oversizedFrameAllowances.delete(ws);
+}
+
+/**
+ * True when a frame of this size would queue instead of tripping the
+ * slow-consumer close. Match setup checks this before committing a
+ * chat, so a peer whose backlog has no room is skipped while the
+ * healthy side keeps its queue place or invitation.
+ */
+export function socketCanQueue(ws: WebSocket, frameBytes: number): boolean {
+  if (ws.readyState !== ws.OPEN || pendingCredentialCloses.has(ws)) return false;
+  if (ws.bufferedAmount <= MAX_SOCKET_BACKLOG_BYTES) return true;
+  const allowance = oversizedFrameAllowances.get(ws);
+  return (
+    allowance !== undefined &&
+    Date.now() < allowance.deadline &&
+    ws.bufferedAmount + frameBytes <= allowance.capBytes
+  );
+}
 
 /**
  * Record a close requested while a credential drains, to be sent once
@@ -207,7 +230,11 @@ function scheduleCredentialClose(
 export function sendSocket(
   ws: WebSocket,
   payload: ServerMessage,
-  options: { credentialClosePollMs?: number; credentialCloseDeadlineMs?: number } = {}
+  options: {
+    credentialClosePollMs?: number;
+    credentialCloseDeadlineMs?: number;
+    oversizedFrameGraceMs?: number;
+  } = {}
 ): boolean {
   if (ws.readyState !== ws.OPEN) return false;
   // A credential close is already pending: queue nothing more behind the
@@ -231,7 +258,7 @@ export function sendSocket(
       Date.now() < allowance.deadline &&
       ws.bufferedAmount + frameBytes <= allowance.capBytes;
     if (!withinAllowance) {
-      oversizedFrameAllowances.delete(ws);
+      clearOversizedFrameAllowance(ws);
       markSocketClosing(ws);
       try {
         ws.close(4008, "slow_consumer");
@@ -259,13 +286,33 @@ export function sendSocket(
       // extend the cap or the deadline.
       const allowance = oversizedFrameAllowances.get(ws);
       if (!allowance || Date.now() >= allowance.deadline) {
+        clearOversizedFrameAllowance(ws);
+        const graceMs = options.oversizedFrameGraceMs ?? OVERSIZED_FRAME_GRACE_MS;
+        // The deadline is enforced by this timer, not by the next
+        // send: a client that stops reading but keeps answering
+        // pings with unsolicited pongs sends nothing more, and its
+        // stalled socket must still close when the grace runs out.
+        // A backlog that drained in time keeps the socket.
+        const timer = setTimeout(() => {
+          oversizedFrameAllowances.delete(ws);
+          if (ws.readyState !== ws.OPEN || pendingCredentialCloses.has(ws)) return;
+          if (ws.bufferedAmount <= MAX_SOCKET_BACKLOG_BYTES) return;
+          markSocketClosing(ws);
+          try {
+            ws.close(4008, "slow_consumer");
+          } catch {
+            // The socket may already be closed.
+          }
+        }, graceMs);
+        timer.unref?.();
         oversizedFrameAllowances.set(ws, {
           capBytes: ws.bufferedAmount + OVERSIZED_FRAME_ALLOWANCE_BYTES,
-          deadline: Date.now() + OVERSIZED_FRAME_GRACE_MS
+          deadline: Date.now() + graceMs,
+          timer
         });
       }
     } else {
-      oversizedFrameAllowances.delete(ws);
+      clearOversizedFrameAllowance(ws);
     }
     return true;
   } catch {
@@ -835,6 +882,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       get closing() {
         return closingSockets.has(ws) || ws.readyState !== ws.OPEN;
       },
+      canQueue: (frameBytes) => socketCanQueue(ws, frameBytes),
       send: (payload) => {
         const sent = sendSocket(ws, payload);
         // Tell the service as soon as this socket starts draining a

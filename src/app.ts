@@ -101,11 +101,39 @@ const DEFERRED_CLOSE_PRIORITY: Record<number, number> = {
 // before any JSON parsing, so a draining client cannot force unbounded
 // parses of near-limit frames until the backlog empties or the deadline
 // passes; excess frames are dropped silently, never by closing early and
-// risking the queued credential. The refill lets a protective action that
-// follows a burst through within a second or so.
+// risking the queued credential.
+//
+// Protective actions spend from their own small reserve, not the
+// general budget: refused traffic already in flight (typing, ping,
+// find) must not be able to exhaust the budget and silently drop the
+// report or leave that follows it. A frame is only a protective
+// candidate when its raw text names one of those types; candidates
+// spend from the reserve before the bounded parse that confirms the
+// real type, so mimicking the marker cannot force unbounded parses
+// either, and a false candidate is refused like any other frame.
 const DRAIN_FRAME_BUDGET = 60;
 const DRAIN_FRAME_REFILL_PER_MS = 0.01;
-const drainFrameBuckets = new WeakMap<WebSocket, TokenBucket>();
+const DRAIN_PROTECTIVE_BUDGET = 12;
+const DRAIN_PROTECTIVE_REFILL_PER_MS = 0.002;
+const DRAIN_PROTECTIVE_CANDIDATE =
+  /"type"\s*:\s*"(?:report|block|leave|seat_logout_others)"/;
+const drainFrameBuckets = new WeakMap<
+  WebSocket,
+  { general: TokenBucket; protective: TokenBucket }
+>();
+
+function newDrainFrameBuckets(): {
+  general: TokenBucket;
+  protective: TokenBucket;
+} {
+  return {
+    general: new TokenBucket(DRAIN_FRAME_BUDGET, DRAIN_FRAME_REFILL_PER_MS),
+    protective: new TokenBucket(
+      DRAIN_PROTECTIVE_BUDGET,
+      DRAIN_PROTECTIVE_REFILL_PER_MS
+    )
+  };
+}
 
 /** True while a credential-bearing backlog is draining before its close. */
 export function hasPendingCredentialClose(ws: WebSocket): boolean {
@@ -221,10 +249,7 @@ function scheduleCredentialClose(
 ): void {
   pendingCredentialCloses.set(ws, { code: 4008, reason: "slow_consumer" });
   markSocketClosing(ws);
-  drainFrameBuckets.set(
-    ws,
-    new TokenBucket(DRAIN_FRAME_BUDGET, DRAIN_FRAME_REFILL_PER_MS)
-  );
+  drainFrameBuckets.set(ws, newDrainFrameBuckets());
   const deadline = Date.now() + deadlineMs;
   const timer = setInterval(() => {
     if (ws.readyState !== ws.OPEN) {
@@ -412,10 +437,11 @@ function sendDrainRefusalOnce(ws: WebSocket): void {
  * to revoke), so those frames still route.
  *
  * Every frame on a draining socket spends from a small per-socket
- * budget before anything is parsed. Excess frames are dropped without
- * parsing or routing, and without closing the socket: an immediate
- * close would arm the ws close timer and could destroy the queued
- * credential behind the backlog.
+ * budget before anything is parsed, protective actions from their
+ * own reserve so refused traffic cannot starve them. Excess frames
+ * are dropped without parsing or routing, and without closing the
+ * socket: an immediate close would arm the ws close timer and could
+ * destroy the queued credential behind the backlog.
  */
 export function routeInboundFrame(
   ws: WebSocket,
@@ -424,16 +450,25 @@ export function routeInboundFrame(
   route: (raw: string) => void
 ): void {
   if (pendingCredentialCloses.has(ws) || closingSockets.has(ws)) {
-    let bucket = drainFrameBuckets.get(ws);
-    if (!bucket) {
-      bucket = new TokenBucket(DRAIN_FRAME_BUDGET, DRAIN_FRAME_REFILL_PER_MS);
-      drainFrameBuckets.set(ws, bucket);
+    let buckets = drainFrameBuckets.get(ws);
+    if (!buckets) {
+      buckets = newDrainFrameBuckets();
+      drainFrameBuckets.set(ws, buckets);
     }
+    // A valid protective frame is small (the largest is a report
+    // with a 500-character note), so only frames that could be one
+    // are scanned for the marker; large refused frames spend from
+    // the general budget without any scan or parse.
+    const candidate =
+      !isBinary &&
+      data.length <= 8192 &&
+      DRAIN_PROTECTIVE_CANDIDATE.test(data);
+    const bucket = candidate ? buckets.protective : buckets.general;
     if (!bucket.take()) {
       sendDrainRefusalOnce(ws);
       return;
     }
-    if (!isBinary && isDrainRoutedFrame(data)) {
+    if (candidate && isDrainRoutedFrame(data)) {
       route(data);
       return;
     }

@@ -373,6 +373,7 @@ digest = sha256(table)              # hex must start with BOT_CHECK_DIFFICULTY z
 | `friend_invite` | `seatId` | Invite an online friend to a private chat. |
 | `friend_invite_respond` | `seatId`, `accept` | Accept or decline an invite. Accepting starts a chat for both. |
 | `seat_logout_others` | — | Remove every other seat token for this seat and disconnect other devices (close `4003`). This device keeps its token. |
+| `history_ack` | `chatId`, `chunk` | Confirm a chunked `resumed` chunk was received and merged. The server retains an ended chat's replay until its final chunk is acknowledged, then releases it; an unacknowledged replay resumes from the last acknowledged chunk on the next `hello`, so merge resent chunks by message `id`. |
 | `ping` | `t` | Liveness check; server answers `pong` with the same `t`. |
 
 ### Server → client
@@ -382,7 +383,7 @@ digest = sha256(table)              # hex must start with BOT_CHECK_DIFFICULTY z
 | `challenge` | `challenge`, `difficulty` | Solve the proof of work for a new session, then send `hello` again with `pow`. |
 | `ready` | `protocol`, `token`, `sessionId`, `seatToken`, `activeChat`, `bannedUntil?` | Reply to `hello`. Keep `token` for reconnects and `seatToken` for the seat. |
 | `online` | `count` | Connected session count after presence changes. |
-| `resumed` | `chatId`, `partnerPresent`, `messages[]`, `moreHistory`, `continuation`, `ended?` | Restored chat, with up to 500 saved messages, oldest first. For `historyChunks` clients a large history arrives in several frames: merge chunks while `moreHistory` is true; `continuation: true` marks every chunk after the first. If the chat ends during the replay — the partner leaves, or the recipient leaves, blocks, or reports — the remaining chunks still arrive, marked `ended: true`, and finish on the next `hello` if the socket drops first; merge them into the saved transcript without reopening the chat. Other clients get one frame with `moreHistory: false`. |
+| `resumed` | `chatId`, `partnerPresent`, `messages[]`, `moreHistory`, `chunk`, `continuation`, `ended?` | Restored chat, with up to 500 saved messages, oldest first. For `historyChunks` clients a large history arrives in several frames: merge chunks while `moreHistory` is true, answer each with `history_ack` carrying its zero-based `chunk` index, and merge by message `id` because unacknowledged chunks are resent after a reconnect; `continuation: true` marks every chunk after the first. If the chat ends during the replay — the partner leaves, or the recipient leaves, blocks, or reports — the remaining chunks still arrive, marked `ended: true`, finish ahead of any newer chat's replay, and resume from the last acknowledged chunk on the next `hello` if the socket drops first; merge them into the saved transcript without reopening the chat. Other clients get one frame with `moreHistory: false`. |
 | `searching` / `idle` | `recoveredChatId?` (searching only) | Queue state changed. `recoveredChatId` is set when searching is restored after a matched frame could not be delivered and that chat was rolled back: clear exactly that chat before showing the searching view. |
 | `matched` | `chatId`, `role`, `partner` | Chat started; roles are `a` and `b`, partner label is `Stranger`. |
 | `message` | `message` | Incoming message: `id`, `seq`, `text`, `from: "them"`, `createdAt`. |

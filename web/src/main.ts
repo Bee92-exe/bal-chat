@@ -722,6 +722,7 @@ function onResumed(message: Extract<ServerMessage, { type: "resumed" }>): void {
   // the chat, replace a newer one, or interrupt searching.
   if (message.ended && !keepLocal) {
     mergeEndedReplayChunk(message);
+    ackHistoryChunk(message);
     return;
   }
 
@@ -803,6 +804,28 @@ function onResumed(message: Extract<ServerMessage, { type: "resumed" }>): void {
   // Anything still pending was not confirmed before the drop. Resend it with the same clientMsgId.
   const pending = state.messages.filter((entry) => entry.from === "you" && entry.status === "pending");
   for (const entry of pending) transmit(entry);
+
+  // The chunk is merged (and archived above when complete), so the
+  // server can stop retaining it for a reconnect. A chunk that was
+  // not merged above is not acknowledged and will be sent again.
+  ackHistoryChunk(message);
+}
+
+/**
+ * Confirm a resumed-history chunk was received and merged. The
+ * server retains an ended chat's replay until the final chunk is
+ * acknowledged, because queueing a chunk on a socket does not
+ * prove this page got it.
+ */
+function ackHistoryChunk(
+  message: Extract<ServerMessage, { type: "resumed" }>
+): void {
+  if (typeof message.chunk !== "number") return;
+  socketSend({
+    type: "history_ack",
+    chatId: message.chatId,
+    chunk: message.chunk
+  });
 }
 
 function onMatched(chatId: string): void {

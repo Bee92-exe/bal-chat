@@ -47,6 +47,12 @@ export type ClientMessage =
   | { type: "friend_invite"; seatId: string }
   | { type: "friend_invite_respond"; seatId: string; accept: boolean }
   | { type: "seat_logout_others" }
+  // Confirms one chunked resumed-history chunk was received and
+  // merged. Queueing a chunk on a socket does not prove the client
+  // got it, so the server retains an ended chat's replay until the
+  // final chunk is acknowledged (or it expires) and resumes an
+  // unacknowledged replay from the last acknowledged chunk.
+  | { type: "history_ack"; chatId: string; chunk: number }
   | { type: "ping"; t: number };
 
 export interface MessageView {
@@ -102,6 +108,10 @@ export type ServerMessage =
       // Only sent chunked to clients that declared historyChunks
       // in hello; other clients get one frame with the full window.
       moreHistory: boolean;
+      // Zero-based index of this chunk in the replay. A
+      // historyChunks client answers each chunk with history_ack
+      // carrying this index once it has merged the chunk.
+      chunk: number;
       // True for every chunk after the first. A continuation only
       // completes the replay the first chunk started: it must not
       // reopen a chat the client has already left or replaced, and
@@ -335,6 +345,23 @@ export function parseClientMessage(raw: string): ParseResult {
     }
     case "seat_logout_others":
       return { ok: true, message: { type: "seat_logout_others" } };
+    case "history_ack": {
+      if (typeof data.chatId !== "string" || data.chatId.length === 0 || data.chatId.length > 64) {
+        return fail("bad_message", "history_ack.chatId must be a short string.");
+      }
+      if (
+        typeof data.chunk !== "number" ||
+        !Number.isInteger(data.chunk) ||
+        data.chunk < 0 ||
+        data.chunk > 10_000
+      ) {
+        return fail("bad_message", "history_ack.chunk must be a non-negative integer.");
+      }
+      return {
+        ok: true,
+        message: { type: "history_ack", chatId: data.chatId, chunk: data.chunk }
+      };
+    }
     case "ping": {
       if (typeof data.t !== "number" || !Number.isFinite(data.t)) {
         return fail("bad_message", "ping.t must be a number.");

@@ -4,7 +4,8 @@ import {
   hasOversizedFrameAllowance,
   hasPendingCredentialClose,
   isSocketClosing,
-  sendSocket
+  sendSocket,
+  socketCanQueue
 } from "../src/app.js";
 import {
   connectClient,
@@ -1489,22 +1490,33 @@ describe("operability", () => {
       a.client.send({ type: "find" });
       await a.client.next("searching");
 
-      // A real over-limit backlog with no allowance: the socket is
-      // open and nonterminal, but a matched frame cannot queue.
+      // A real over-limit backlog whose oversized-frame allowance
+      // is nearly spent: small frames (the online count when B
+      // connects) still queue, so the socket stays open and
+      // nonterminal, but a matched frame no longer fits.
       (aSocket as unknown as { _socket: { cork(): void } })._socket.cork();
       corked.push(aSocket);
-      aSocket.send(
-        JSON.stringify({
+      expect(
+        sendSocket(aSocket, {
           type: "error",
           code: "bad_message",
           message: "x".repeat(1_200_000)
         })
-      );
+      ).toBe(true);
+      expect(
+        sendSocket(aSocket, {
+          type: "error",
+          code: "bad_message",
+          message: "x".repeat(65_400)
+        })
+      ).toBe(true);
       expect(aSocket.bufferedAmount).toBeGreaterThan(1024 * 1024);
+      expect(socketCanQueue(aSocket, 256)).toBe(false);
       expect(isSocketClosing(aSocket)).toBe(false);
       expect(hasPendingCredentialClose(aSocket)).toBe(false);
 
       const b = await connectClient(srv, clients);
+      expect(isSocketClosing(aSocket)).toBe(false);
       b.client.send({ type: "find" });
       await b.client.next("searching");
       // No match while A cannot receive one, and A's search is not

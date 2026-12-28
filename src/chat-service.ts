@@ -1102,10 +1102,15 @@ export class ChatService {
     const timer = this.clock.setTimeout(() => {
       pending.expiryTimer = null;
       if (!session.pendingReplays.includes(pending)) return;
-      if (
-        pending.expiresAt === null ||
-        this.clock.now() <= pending.expiresAt
-      ) {
+      if (pending.expiresAt === null) return;
+      if (this.clock.now() <= pending.expiresAt) {
+        // The wall clock stepped backward after this timer was
+        // armed, so the deadline is still ahead. Rearm for the
+        // remaining time instead of leaving an attached, idle
+        // session holding the ended transcript past its deadline:
+        // idle eviction skips connected sessions, and pruning
+        // otherwise needs hello, enqueue, or delivery activity.
+        this.scheduleReplayExpiry(session, pending);
         return;
       }
       this.removeReplay(session, pending);

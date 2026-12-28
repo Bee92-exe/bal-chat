@@ -106,16 +106,11 @@ const DEFERRED_CLOSE_PRIORITY: Record<number, number> = {
 // Protective actions spend from their own small reserve, not the
 // general budget: refused traffic already in flight (typing, ping,
 // find) must not be able to exhaust the budget and silently drop the
-// report or leave that follows it. A frame is only a protective
-// candidate when one of its JSON string tokens decodes to one of
-// those types; candidates spend from the reserve before the bounded
-// parse that confirms the real type, so mimicking a candidate cannot
-// force unbounded parses either, and a false candidate is refused
-// like any other frame. Scanning decoded string tokens, rather than
-// matching a literal type marker, keeps every representation the
-// shared parser accepts eligible: an escaped property name or type
-// value, any key order, and legal whitespace padding up to the
-// protocol limit all classify the same as the canonical frame.
+// report or leave that follows it. Only a frame whose actual
+// top-level type is protective spends from the reserve (see
+// isDrainRoutedFrame): a non-protective frame that merely mentions
+// one of those words spends from the general budget and is refused
+// like any other frame, so it cannot drain the reserve either.
 const DRAIN_FRAME_BUDGET = 60;
 const DRAIN_FRAME_REFILL_PER_MS = 0.01;
 const DRAIN_PROTECTIVE_BUDGET = 12;
@@ -128,55 +123,249 @@ const DRAIN_PROTECTIVE_TYPES = new Set([
 ]);
 
 /**
- * True when some JSON string token in the frame decodes to a
- * protective type. A valid protective frame always carries such a
- * token (its type value, however escaped), so this is a superset of
- * the frames isDrainRoutedFrame accepts; a message whose text merely
- * contains one of those words is a false candidate and spends from
- * the reserve before being refused. The scan is linear in the frame
- * and builds no string longer than the longest protective type.
+ * True only for a syntactically valid JSON object frame whose
+ * top-level "type" (the last one, as JSON.parse keeps it) decodes
+ * to a protective type. This is an exact classifier, not a
+ * candidate scan: a message whose text merely contains one of
+ * those words, a nested "type", or a protective-looking prefix of
+ * an invalid frame spends from the general budget, never from the
+ * protective reserve, so refused traffic cannot exhaust the
+ * reserve and silently drop the report or leave behind it.
+ *
+ * The scan validates the whole frame's JSON grammar iteratively
+ * (no recursion a deeply nested frame could overflow, and no
+ * parsed object a flood could force the server to allocate), in
+ * time linear in the frame, building no string longer than the
+ * longest protective type. Every representation the shared
+ * parser accepts classifies the same as the canonical frame: an
+ * escaped property name or type value, any key order, duplicate
+ * keys, and legal whitespace padding up to the protocol limit.
+ * Only the type is classified here; the service still validates
+ * the whole frame before acting on it, so a protective-type
+ * frame with bad fields spends from the reserve and is then
+ * refused by the service like any other bad frame.
  */
-function isDrainProtectiveCandidate(data: string): boolean {
+const SIMPLE_ESCAPES: Record<string, string> = {
+  '"': '"',
+  "\\": "\\",
+  "/": "/",
+  b: "\b",
+  f: "\f",
+  n: "\n",
+  r: "\r",
+  t: "\t"
+};
+
+function isDrainRoutedFrame(data: string): boolean {
   const longest = "seat_logout_others".length;
-  for (let i = 0; i < data.length; i += 1) {
-    if (data[i] !== '"') continue;
+  let i = 0;
+
+  const skipWhitespace = (): void => {
+    while (
+      i < data.length &&
+      (data[i] === " " || data[i] === "\t" || data[i] === "\n" || data[i] === "\r")
+    ) {
+      i += 1;
+    }
+  };
+
+  // Read one JSON string starting at the opening quote. Returns
+  // its decoded value when that is short enough to be a key or a
+  // protective type, null for a longer string, and undefined when
+  // the string is not valid JSON.
+  const readString = (): string | null | undefined => {
+    i += 1;
     let decoded = "";
     let tooLong = false;
-    i += 1;
-    for (; i < data.length; i += 1) {
+    while (i < data.length) {
       const char = data[i]!;
-      if (char === '"') break;
+      if (char === '"') {
+        i += 1;
+        return tooLong ? null : decoded;
+      }
+      if (char < " ") return undefined;
       if (char === "\\") {
         const escape = data[i + 1];
         if (escape === "u") {
           const hex = data.slice(i + 2, i + 6);
-          if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
-            // Not valid JSON; the bounded parse would refuse it too.
-            tooLong = true;
-            break;
-          }
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) return undefined;
           if (!tooLong) {
             decoded += String.fromCharCode(parseInt(hex, 16));
             if (decoded.length > longest) tooLong = true;
           }
-          i += 5;
+          i += 6;
           continue;
         }
-        // Simple escapes never decode to a letter of a protective
-        // type, so this token cannot match; skip the escaped char
-        // so an escaped quote does not end the token early.
-        tooLong = true;
-        i += 1;
+        const replacement =
+          escape === undefined ? undefined : SIMPLE_ESCAPES[escape];
+        if (replacement === undefined) return undefined;
+        if (!tooLong) {
+          decoded += replacement;
+          if (decoded.length > longest) tooLong = true;
+        }
+        i += 2;
         continue;
       }
       if (!tooLong) {
         decoded += char;
         if (decoded.length > longest) tooLong = true;
       }
+      i += 1;
     }
-    if (!tooLong && DRAIN_PROTECTIVE_TYPES.has(decoded)) return true;
+    return undefined;
+  };
+
+  const readNumber = (): boolean => {
+    if (data[i] === "-") i += 1;
+    if (data[i] === "0") {
+      i += 1;
+    } else if (data[i] !== undefined && data[i]! >= "1" && data[i]! <= "9") {
+      while (data[i] !== undefined && data[i]! >= "0" && data[i]! <= "9") i += 1;
+    } else {
+      return false;
+    }
+    if (data[i] === ".") {
+      i += 1;
+      if (data[i] === undefined || data[i]! < "0" || data[i]! > "9") return false;
+      while (data[i] !== undefined && data[i]! >= "0" && data[i]! <= "9") i += 1;
+    }
+    if (data[i] === "e" || data[i] === "E") {
+      i += 1;
+      if (data[i] === "+" || data[i] === "-") i += 1;
+      if (data[i] === undefined || data[i]! < "0" || data[i]! > "9") return false;
+      while (data[i] !== undefined && data[i]! >= "0" && data[i]! <= "9") i += 1;
+    }
+    return true;
+  };
+
+  interface Container {
+    kind: "object" | "array";
+    // What may come next inside this container.
+    expecting: "keyOrEnd" | "key" | "valueOrEnd" | "value" | "commaOrEnd";
+    top: boolean;
+    // The member being read is the top-level "type".
+    typeMember: boolean;
   }
-  return false;
+  const stack: Container[] = [];
+  // Decoded top-level "type" value; null when it is missing, not a
+  // string, or too long to be a protective type.
+  let topType: string | null = null;
+
+  // A value just finished inside the innermost container (or at
+  // the top level when the stack is empty). Returns false when
+  // the frame is invalid, true when the whole frame is read.
+  const valueFinished = (): boolean | "done" => {
+    if (stack.length === 0) {
+      skipWhitespace();
+      return i === data.length ? "done" : false;
+    }
+    stack[stack.length - 1]!.expecting = "commaOrEnd";
+    return true;
+  };
+
+  skipWhitespace();
+  // The top-level value must be an object for a type to exist;
+  // anything else is still validated so an invalid frame and a
+  // valid non-protective frame classify alike.
+  let needValue = true;
+  while (true) {
+    if (needValue) {
+      skipWhitespace();
+      const parent = stack[stack.length - 1];
+      const typeMember = Boolean(parent?.top && parent.typeMember);
+      const char = data[i];
+      if (char === "{" || char === "[") {
+        if (typeMember) topType = null;
+        stack.push({
+          kind: char === "{" ? "object" : "array",
+          expecting: char === "{" ? "keyOrEnd" : "valueOrEnd",
+          top: stack.length === 0,
+          typeMember: false
+        });
+        i += 1;
+        needValue = false;
+        continue;
+      }
+      if (char === '"') {
+        const value = readString();
+        if (value === undefined) return false;
+        if (typeMember) topType = value;
+      } else if (char === "t" || char === "f" || char === "n") {
+        const literal = char === "t" ? "true" : char === "f" ? "false" : "null";
+        if (!data.startsWith(literal, i)) return false;
+        i += literal.length;
+        if (typeMember) topType = null;
+      } else if (char !== undefined && (char === "-" || (char >= "0" && char <= "9"))) {
+        if (!readNumber()) return false;
+        if (typeMember) topType = null;
+      } else {
+        return false;
+      }
+      needValue = false;
+      const finished = valueFinished();
+      if (finished === "done") break;
+      if (!finished) return false;
+      continue;
+    }
+
+    const container = stack[stack.length - 1]!;
+    skipWhitespace();
+    const char = data[i];
+    if (container.expecting === "keyOrEnd" || container.expecting === "key") {
+      if (char === "}" && container.expecting === "keyOrEnd") {
+        i += 1;
+        stack.pop();
+        const finished = valueFinished();
+        if (finished === "done") break;
+        if (!finished) return false;
+        continue;
+      }
+      if (char !== '"') return false;
+      const key = readString();
+      if (key === undefined) return false;
+      container.typeMember = container.top && key === "type";
+      skipWhitespace();
+      if (data[i] !== ":") return false;
+      i += 1;
+      container.expecting = "value";
+      needValue = true;
+      continue;
+    }
+    if (container.expecting === "valueOrEnd") {
+      if (char === "]") {
+        i += 1;
+        stack.pop();
+        const finished = valueFinished();
+        if (finished === "done") break;
+        if (!finished) return false;
+        continue;
+      }
+      container.expecting = "value";
+      needValue = true;
+      continue;
+    }
+    // commaOrEnd
+    if (char === ",") {
+      i += 1;
+      container.expecting = container.kind === "object" ? "key" : "value";
+      if (container.kind === "array") needValue = true;
+      continue;
+    }
+    if (
+      (char === "}" && container.kind === "object") ||
+      (char === "]" && container.kind === "array")
+    ) {
+      i += 1;
+      stack.pop();
+      const finished = valueFinished();
+      if (finished === "done") break;
+      if (!finished) return false;
+      continue;
+    }
+    return false;
+  }
+
+  return topType !== null && DRAIN_PROTECTIVE_TYPES.has(topType);
 }
 
 const drainFrameBuckets = new WeakMap<
@@ -433,33 +622,6 @@ export function sendSocket(
 // credential drains, so the refusal itself cannot grow the backlog.
 const drainRefusalsSent = new WeakSet<WebSocket>();
 
-/**
- * True for a frame that still routes while a credential drains: report,
- * block, leave, or seat_logout_others. Each is a protective write whose
- * value does not depend on the acknowledgement that cannot be queued
- * behind the backlog, and each is harmless to repeat (a report or block
- * is marked as taken, a second leave finds no chat, and signing out
- * other devices again revokes tokens that are already gone). Only the
- * type is peeked at here; the service still validates the whole frame
- * before acting on it.
- */
-function isDrainRoutedFrame(data: string): boolean {
-  if (data.length > MAX_RAW_MESSAGE_LENGTH) return false;
-  try {
-    const parsed: unknown = JSON.parse(data);
-    if (typeof parsed !== "object" || parsed === null) return false;
-    const type = (parsed as { type?: unknown }).type;
-    return (
-      type === "report" ||
-      type === "block" ||
-      type === "leave" ||
-      type === "seat_logout_others"
-    );
-  } catch {
-    return false;
-  }
-}
-
 function sendDrainRefusalOnce(ws: WebSocket): void {
   if (drainRefusalsSent.has(ws) || ws.readyState !== ws.OPEN) return;
   drainRefusalsSent.add(ws);
@@ -499,7 +661,7 @@ function sendDrainRefusalOnce(ws: WebSocket): void {
  * to revoke), so those frames still route.
  *
  * Every frame on a draining socket spends from a small per-socket
- * budget before anything is parsed, protective actions from their
+ * budget before the service parses it, protective actions from their
  * own reserve so refused traffic cannot starve them. Excess frames
  * are dropped without parsing or routing, and without closing the
  * socket: an immediate close would arm the ws close timer and could
@@ -519,18 +681,21 @@ export function routeInboundFrame(
     }
     // Only frames within the protocol limit can be protective, so
     // larger refused frames spend from the general budget without
-    // any scan or parse. Within the limit, legal padding and
-    // escaped representations classify like the canonical frame.
-    const candidate =
+    // any scan. Within the limit the exact classifier decides
+    // which budget a frame spends from before anything is parsed:
+    // protective actions from their reserve, everything else --
+    // including a frame that merely mentions a protective word --
+    // from the general budget.
+    const protective =
       !isBinary &&
       data.length <= MAX_RAW_MESSAGE_LENGTH &&
-      isDrainProtectiveCandidate(data);
-    const bucket = candidate ? buckets.protective : buckets.general;
+      isDrainRoutedFrame(data);
+    const bucket = protective ? buckets.protective : buckets.general;
     if (!bucket.take()) {
       sendDrainRefusalOnce(ws);
       return;
     }
-    if (candidate && isDrainRoutedFrame(data)) {
+    if (protective) {
       route(data);
       return;
     }

@@ -96,6 +96,7 @@ const TOKEN_KEY = "bal_token";
 const SEAT_KEY = "bal_seat";
 const SETTINGS_KEY = "bal_settings";
 const SAVED_CHATS_KEY = "bal_saved_chats";
+const SAVED_CHATS_LOCK = "bal_saved_chats_lock";
 const SAVED_CHAT_LIMIT = 20;
 const DEFAULT_MAX_LENGTH = 500;
 const DEFAULT_MAX_RAW_LENGTH = 16 * 1024;
@@ -294,8 +295,18 @@ let savedChats: SavedChatEntry[] = loadSavedChats();
 // chunks arrive marked ended and merge into this buffer and the
 // saved archive instead of reopening the chat.
 let endedReplay: { chatId: string; messages: UiMessage[] } | null = null;
-// Chats whose storage write failed stay in memory until a later write succeeds.
+// Chats whose storage write failed, or whose write could not be
+// made atomic across tabs, stay in memory until a later write
+// stores them durably.
 const unsavedChats = new Map<string, SavedChatEntry>();
+// Saved-chat archive writes from this tab, in call order. The
+// archive is one localStorage value that every tab reads, merges
+// into, and rewrites whole, so the read-merge-write must also be
+// atomic across tabs (see runSavedChatsWrite): without that, a
+// tab that read the archive before a replay chunk was saved can
+// write its stale copy back over the acknowledged prefix, and
+// the server would already have released its retained replay.
+let savedChatWriteChain: Promise<unknown> = Promise.resolve();
 let friendRequestPending = false;
 let knownIncomingIds: Set<string> | null = null;
 let pendingUndo: PendingUndo | null = null;
@@ -598,7 +609,7 @@ function handleServerMessage(message: ServerMessage): void {
       state.partnerTyping = false;
       state.chatEnded = true;
       state.endedReason = message.reason;
-      persistCurrentChat(true);
+      void persistCurrentChat(true);
       failPendingMessages();
       stopTyping();
       disarmEnd();
@@ -727,7 +738,9 @@ function onResumed(message: Extract<ServerMessage, { type: "resumed" }>): void {
     // reload would lose the transcript for good. Withholding the
     // acknowledgement keeps it recoverable on the next hello,
     // subject to the server's expiry and eviction limits.
-    if (mergeEndedReplayChunk(message)) ackHistoryChunk(message);
+    void mergeEndedReplayChunk(message).then((persisted) => {
+      if (persisted) ackHistoryChunk(message);
+    });
     return;
   }
 
@@ -821,7 +834,9 @@ function onResumed(message: Extract<ServerMessage, { type: "resumed" }>): void {
   // recoverable on the next hello, subject to the server's expiry
   // and eviction limits. A chunk that was not merged above is not
   // acknowledged either and will be sent again.
-  if (persisted) ackHistoryChunk(message);
+  void persisted.then((durable) => {
+    if (durable) ackHistoryChunk(message);
+  });
 }
 
 /**
@@ -860,7 +875,7 @@ function onMatched(chatId: string): void {
 }
 
 function onLeft(reason: LeftReason): void {
-  persistCurrentChat(true);
+  void persistCurrentChat(true);
   const note =
     reason === "reported"
       ? "Report sent. You will not meet that person again."
@@ -872,7 +887,7 @@ function onLeft(reason: LeftReason): void {
 }
 
 function onBanned(until: number): void {
-  persistCurrentChat(true);
+  void persistCurrentChat(true);
   state.bannedUntil = until;
   state.appealSent = false;
   resetChatState();
@@ -915,7 +930,7 @@ function onIncoming(view: MessageView): void {
   bumpUnreadIfHidden();
   playIncomingSound();
   notifyIncoming(view.text);
-  persistCurrentChat(false);
+  void persistCurrentChat(false);
   renderChrome();
   renderMessages(false);
 }
@@ -936,7 +951,7 @@ function onAck(message: Extract<ServerMessage, { type: "ack" }>): void {
   state.messages = sortMessages(
     state.messages.filter((candidate) => candidate === entry || candidate.serverId !== message.messageId)
   );
-  persistCurrentChat(false);
+  void persistCurrentChat(false);
   renderChrome();
   renderMessages(false);
 }
@@ -1144,7 +1159,7 @@ function resetChatState(): void {
     state.messages.length > 0
   ) {
     endedReplay = { chatId: state.chatId, messages: [...state.messages] };
-    persistCurrentChat(true);
+    void persistCurrentChat(true);
   }
   clearPendingTimers();
   closeReportDialog();
@@ -1803,55 +1818,142 @@ function mergeSavedMessages(
 }
 
 /**
- * Write one chat into the saved archive. Returns true when the
- * transcript is safely stored, or when there is nothing to store
- * because chat saving is off or the chat is empty; false when
- * saving is on but storage rejected the write, in which case the
- * entry is kept in memory for this page only.
+ * Run one saved-archive read-merge-write atomically across tabs.
+ * The Web Locks API serialises tabs of this origin; the promise
+ * chain serialises writes within this tab in call order, so a
+ * later chunk never merges into an archive an earlier queued
+ * write has not landed in yet. `crossTabLocked` is false where
+ * Web Locks are unavailable (an old browser or a non-secure
+ * context): the write still happens best-effort, but it is not
+ * proof against another tab's stale copy overwriting it, so
+ * callers must not treat it as durable enough to acknowledge a
+ * replay chunk to the server.
+ */
+function runSavedChatsWrite<T>(
+  work: (crossTabLocked: boolean) => T
+): Promise<T> {
+  const run = async (): Promise<T> => {
+    const locks =
+      typeof navigator !== "undefined" ? navigator.locks : undefined;
+    if (locks && typeof locks.request === "function") {
+      return locks.request(SAVED_CHATS_LOCK, async () => work(true));
+    }
+    return work(false);
+  };
+  const result = savedChatWriteChain.then(run, run);
+  savedChatWriteChain = result.then(
+    () => undefined,
+    () => undefined
+  );
+  return result;
+}
+
+/**
+ * Write one chat into the saved archive. Resolves true only when
+ * the transcript is durably stored -- written under the cross-tab
+ * lock, still present after archive trimming, and verified by
+ * reading the archive back -- or when there is nothing to store
+ * because chat saving is off or the chat is empty. Resolves
+ * false when storage rejected the write, when the entry did not
+ * survive, or when the write could not be made atomic across
+ * tabs; the entry is then kept in memory for this page, and a
+ * replay chunk must not be acknowledged to the server, whose
+ * retained copy stays recoverable on the next hello.
  */
 function writeSavedChat(
   chatId: string,
   messages: SavedChatMessage[],
   ended: boolean,
   merge: boolean
-): boolean {
-  if (!state.settings.saveChats || messages.length === 0) return true;
-  // Read the latest archive before writing, so another tab's saved chats are kept.
-  const latest = loadSavedChats();
-  const merged = new Map<string, SavedChatEntry>();
-  for (const item of latest) merged.set(item.chatId, item);
-  for (const [savedId, item] of unsavedChats) merged.set(savedId, item);
-  const existing = merged.get(chatId);
-  const entry: SavedChatEntry = {
-    chatId,
-    updatedAt: Date.now(),
-    ended: merge && existing ? ended || existing.ended : ended,
-    messages:
-      merge && existing
-        ? mergeSavedMessages(existing.messages, messages)
-        : messages
-  };
-  merged.set(entry.chatId, entry);
-  savedChats = [...merged.values()].sort((left, right) => right.updatedAt - left.updatedAt).slice(0, SAVED_CHAT_LIMIT);
-  const stored = writeStorage(SAVED_CHATS_KEY, JSON.stringify(savedChats));
-  if (stored) {
-    unsavedChats.clear();
-  } else {
-    // Storage rejected the write. Keep this chat for the page until a later write succeeds.
-    unsavedChats.set(entry.chatId, entry);
+): Promise<boolean> {
+  if (!state.settings.saveChats || messages.length === 0) {
+    return Promise.resolve(true);
   }
-  if (refs.settingsDialog.open) renderSavedChats();
-  return stored;
+  return runSavedChatsWrite((crossTabLocked) => {
+    // Saving may have been turned off while this write queued
+    // behind another tab's; honour that instead of storing a
+    // transcript the user just opted out of keeping.
+    if (!state.settings.saveChats) return true;
+    // Read the latest archive inside the lock, so another tab's
+    // saved chats are kept and cannot be overwritten by a stale
+    // copy this tab read earlier.
+    const latest = loadSavedChats();
+    const merged = new Map<string, SavedChatEntry>();
+    for (const item of latest) merged.set(item.chatId, item);
+    for (const [savedId, item] of unsavedChats) merged.set(savedId, item);
+    const existing = merged.get(chatId);
+    const entry: SavedChatEntry = {
+      chatId,
+      updatedAt: Date.now(),
+      ended: merge && existing ? ended || existing.ended : ended,
+      messages:
+        merge && existing
+          ? mergeSavedMessages(existing.messages, messages)
+          : messages
+    };
+    // Reserve one archive slot for this entry: after a backward
+    // clock step, saved chats with later updatedAt values could
+    // otherwise push it out of the sorted, trimmed archive while
+    // the storage write still succeeds, and acknowledging the
+    // chunk would release the server's retained replay for a
+    // transcript that was never saved.
+    const others = [...merged.values()]
+      .filter((item) => item.chatId !== chatId)
+      .sort((left, right) => right.updatedAt - left.updatedAt)
+      .slice(0, SAVED_CHAT_LIMIT - 1);
+    savedChats = [entry, ...others]
+      .sort((left, right) => right.updatedAt - left.updatedAt)
+      .slice(0, SAVED_CHAT_LIMIT);
+    const survived = savedChats.some((item) => item.chatId === chatId);
+    const stored =
+      survived &&
+      writeStorage(SAVED_CHATS_KEY, JSON.stringify(savedChats));
+    // Verify by reading back inside the lock: the entry that
+    // would be acknowledged must be in the stored archive with
+    // every message this write carried.
+    const verified =
+      stored &&
+      (() => {
+        const readBack = loadSavedChats().find(
+          (item) => item.chatId === chatId
+        );
+        if (!readBack) return false;
+        const storedIds = new Set(
+          readBack.messages
+            .map((message) => message.id)
+            .filter((id): id is string => typeof id === "string")
+        );
+        return entry.messages.every(
+          (message) => message.id === undefined || storedIds.has(message.id)
+        );
+      })();
+    if (verified && crossTabLocked) {
+      // Entries that survived trimming are durable now; any the
+      // trim dropped stay in memory for a later write.
+      for (const item of savedChats) unsavedChats.delete(item.chatId);
+      return true;
+    }
+    // Not durable: storage rejected it, verification failed, or
+    // another tab could still overwrite it with a stale copy.
+    // Keep this chat for the page until a later write succeeds.
+    unsavedChats.set(entry.chatId, entry);
+    return false;
+  }).then((durable) => {
+    if (refs.settingsDialog.open) renderSavedChats();
+    return durable;
+  });
 }
 
-function persistCurrentChat(ended: boolean): boolean {
-  if (!state.chatId) return false;
+function persistCurrentChat(ended: boolean): Promise<boolean> {
+  if (!state.chatId) return Promise.resolve(false);
   // History is still arriving in chunks: the transcript on screen
   // is partial, so merge it into the existing archive instead of
   // replacing a complete archive with a truncated one. Live
   // messages received during the replay are saved this way even
   // if the remaining chunks never arrive, and the final chunk
-  // persists the completed transcript.
+  // persists the completed transcript. The snapshot is taken now,
+  // synchronously, so a queued write cannot capture a later
+  // chat's messages under this chat's id.
   const incomplete = state.historyIncompleteFor === state.chatId;
   return writeSavedChat(
     state.chatId,
@@ -1869,7 +1971,7 @@ function persistCurrentChat(ended: boolean): boolean {
  */
 function mergeEndedReplayChunk(
   message: Extract<ServerMessage, { type: "resumed" }>
-): boolean {
+): Promise<boolean> {
   if (!endedReplay || endedReplay.chatId !== message.chatId) {
     endedReplay = { chatId: message.chatId, messages: [] };
   }
@@ -1894,14 +1996,9 @@ function mergeEndedReplayChunk(
     });
   }
   endedReplay.messages = sortMessages(endedReplay.messages);
-  const persisted = writeSavedChat(
-    message.chatId,
-    toSavedMessages(endedReplay.messages),
-    true,
-    true
-  );
+  const snapshot = toSavedMessages(endedReplay.messages);
   if (!message.moreHistory) endedReplay = null;
-  return persisted;
+  return writeSavedChat(message.chatId, snapshot, true, true);
 }
 
 function renderSavedChats(): void {
@@ -2189,10 +2286,15 @@ function onRedeemBackupCode(): void {
 }
 
 function onClearSavedChats(): void {
-  savedChats = [];
-  unsavedChats.clear();
-  removeStorage(SAVED_CHATS_KEY);
-  renderSavedChats();
+  // Clear under the same cross-tab lock and write chain as the
+  // archive writes, in call order: a write queued before the
+  // clear must not land after it and resurrect the archive, and
+  // another tab's write must not interleave with the removal.
+  void runSavedChatsWrite(() => {
+    savedChats = [];
+    unsavedChats.clear();
+    removeStorage(SAVED_CHATS_KEY);
+  }).then(() => renderSavedChats());
 }
 
 // --- Config and boot --------------------------------------------------------
@@ -2248,7 +2350,7 @@ refs.notifyToggle.addEventListener("change", onNotifyToggle);
 refs.saveChatsToggle.addEventListener("change", () => {
   state.settings.saveChats = refs.saveChatsToggle.checked;
   saveSettings();
-  if (state.settings.saveChats) persistCurrentChat(false);
+  if (state.settings.saveChats) void persistCurrentChat(false);
 });
 refs.backupCreateBtn.addEventListener("click", onCreateBackupCode);
 refs.backupRedeemBtn.addEventListener("click", onRedeemBackupCode);

@@ -631,6 +631,32 @@ describe("operability", () => {
       expect(srv.service.getLiveStats().waiting).toBe(0);
       expect(hasPendingCredentialClose(draining.socket)).toBe(true);
 
+      // Non-protective frames that merely mention a protective
+      // word -- a chat message whose text is "report", a nested
+      // "type", a duplicate key whose last value wins, an invalid
+      // frame with a protective-looking prefix -- must spend from
+      // the general budget, never the protective reserve. Thirty
+      // of them would exhaust the 12-frame reserve several times
+      // over if the classifier charged it before confirming the
+      // actual top-level type, and the leave, report, and sign-out
+      // below would then be silently dropped.
+      for (let i = 0; i < 10; i += 1) {
+        draining.client.send({
+          type: "send",
+          clientMsgId: `falsecandidate${i}`,
+          text: "report"
+        });
+        draining.client.ws.send(
+          '{"type":"seat_logout_others","type":"find"}'
+        );
+        draining.client.ws.send('{"type":"leave",}');
+      }
+      await inbound.wait(133);
+      expect(srv.service.getLiveStats().waiting).toBe(0);
+      expect(reportCount()).toBe(0);
+      expect(srv.store.findSeatByToken(otherToken)?.id).toBe(seatBefore);
+      expect(hasPendingCredentialClose(draining.socket)).toBe(true);
+
       // Leave routes: the chat ends and the partner can see it, even
       // though the draining client cannot be told yet. Refusing leave
       // would let the chat resume on reconnect. The frame uses an
@@ -638,7 +664,7 @@ describe("operability", () => {
       // accepts, so the drain classifier must accept it too instead
       // of requiring the literal type marker.
       draining.client.ws.send('{"t\\u0079pe":"leave"}');
-      await inbound.wait(104);
+      await inbound.wait(134);
       await partner.client.next("partner_left");
       expect(hasPendingCredentialClose(draining.socket)).toBe(true);
 
@@ -655,7 +681,7 @@ describe("operability", () => {
             note: ""
           })
       );
-      await inbound.wait(105);
+      await inbound.wait(135);
       expect(reportCount()).toBe(1);
       expect(hasPendingCredentialClose(draining.socket)).toBe(true);
 
@@ -663,7 +689,7 @@ describe("operability", () => {
       // revoked and its socket closed, instead of the request being
       // silently dropped while that access stays live.
       draining.client.send({ type: "seat_logout_others" });
-      await inbound.wait(106);
+      await inbound.wait(136);
       await expect(other.waitClose()).resolves.toEqual({
         code: 4003,
         reason: "seat_signed_out"
@@ -689,7 +715,7 @@ describe("operability", () => {
           JSON.stringify({ type: "find", pad: "x".repeat(15_000) })
         );
       }
-      await inbound.wait(606);
+      await inbound.wait(636);
       srv.service.handleRaw = realHandleRaw;
       expect(draining.socket.readyState).toBe(WebSocket.OPEN);
       expect(hasPendingCredentialClose(draining.socket)).toBe(true);

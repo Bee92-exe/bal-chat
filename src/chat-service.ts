@@ -315,14 +315,14 @@ export class ChatService {
       id: conn.id,
       conn,
       sessionId: null,
+      historyChunks: false,
       credentialDraining: false,
       terminalNoted: false,
       challenge: null,
       challengeDifficulty: 0,
       challengeIssuedAt: 0,
       frameBucket: new TokenBucket(FRAME_BUCKET_CAPACITY, FRAME_REFILL_PER_MS, this.clock.now()),
-      closing: false,
-      historyChunks: false
+      closing: false
     };
     this.connections.set(state.id, state);
     return state;

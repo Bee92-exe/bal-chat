@@ -107,6 +107,12 @@ export type ServerMessage =
       // reopen a chat the client has already left or replaced, and
       // it can still arrive after partner_left for the same chat.
       continuation: boolean;
+      // True when the chat has already ended (partner left, or the
+      // recipient left, blocked, or reported during the replay).
+      // The chunks only complete the transcript for the client's
+      // archive; they never reopen the chat or mark the partner
+      // present. Absent on a replay of a still-active chat.
+      ended?: boolean;
     }
   | {
       type: "searching";

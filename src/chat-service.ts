@@ -130,6 +130,14 @@ interface SessionState {
   graceTimer: TimerHandle | null;
   idleTimer: TimerHandle | null;
   ban: { id: string; until: number; reason: string } | null;
+  /**
+   * A chunked history replay that has not delivered every chunk
+   * yet, kept on the session so it can finish after the chat ends
+   * or the socket drops and reconnects. One at a time, bounded by
+   * the replay window, and dropped once it expires (see
+   * PENDING_REPLAY_TTL_MS) or the seat changes.
+   */
+  pendingReplay: PendingReplay | null;
   lastChat: {
     chatId: string;
     partnerId: string;
@@ -150,6 +158,18 @@ interface ChatState {
   away: Set<string>;
 }
 
+interface PendingReplay {
+  chatId: string;
+  partnerId: string;
+  chunks: MessageView[][];
+  /** Index of the next chunk not yet handed to a socket. */
+  nextIndex: number;
+  /** The chat has ended; chunks only complete the transcript. */
+  ended: boolean;
+  /** Drop the retained chunks after this time once ended. */
+  expiresAt: number | null;
+}
+
 const PARTNER = { label: "Stranger" } as const;
 const HISTORY_LIMIT = 500;
 // Send the resumed history in chunks capped by serialized size as
@@ -161,6 +181,11 @@ const HISTORY_LIMIT = 500;
 // keeps every frame well under that backlog without dropping the
 // older messages from the replay.
 const HISTORY_MAX_BYTES = 256 * 1024;
+// How long an unfinished replay of an ended chat is retained for
+// a reconnect to finish. Long enough to cover a socket drop and
+// the reconnect grace, short enough that captured transcripts do
+// not sit in memory for sessions that never come back.
+const PENDING_REPLAY_TTL_MS = 15 * 60 * 1000;
 // A matched frame is small; reserve room for it before committing.
 const MATCHED_FRAME_BYTES = 256;
 const APPEAL_MAX_LENGTH = 500;
@@ -289,12 +314,6 @@ export class ChatService {
   // when capacity returns, instead of the search being discarded
   // silently while the browser still shows "searching".
   private queueRetryTimer: TimerHandle | null = null;
-  // History replays still delivering chunks, keyed by connection
-  // and chat, and the subset the recipient themselves cancelled by
-  // leaving, blocking, or reporting. A partner ending the chat
-  // does not cancel: the captured replay still completes.
-  private readonly activeReplays = new Set<string>();
-  private readonly cancelledReplays = new Set<string>();
   private readonly clock: ServiceClock;
   private readonly random: ServiceRandom;
 
@@ -596,8 +615,9 @@ export class ChatService {
       this.clock.clearTimeout(this.queueRetryTimer);
       this.queueRetryTimer = null;
     }
-    this.activeReplays.clear();
-    this.cancelledReplays.clear();
+    for (const session of this.sessions.values()) {
+      session.pendingReplay = null;
+    }
     // Write any queued messages before the sockets go away.
     this.flushWrites();
 
@@ -789,6 +809,8 @@ export class ChatService {
       // The client restored a seat from a backup code, or its browser storage was cleared.
       session.seatId = seat.id;
       session.lastChat = null;
+      // A retained replay belongs to the old seat's chat.
+      session.pendingReplay = null;
     }
     this.store.setSessionSeat(session.id, seat.id, seatTokenOut);
 
@@ -847,6 +869,27 @@ export class ChatService {
     this.sendFriends(session);
     this.notifyFriendsOfSeat(session.seatId);
 
+    // A retained replay of an ended chat finishes first, as
+    // archive-only chunks, so a reconnect after the partner left
+    // (or after the recipient reported or blocked) still delivers
+    // the rest of the transcript instead of losing it with the
+    // chat. A retained replay of the still-active chat is
+    // superseded by the fresh resume below, which replays from
+    // the start on this socket.
+    const pending = session.pendingReplay;
+    if (pending && (!activeChat || pending.chatId !== activeChat.id)) {
+      if (historyChunks) {
+        // The retained chat is not this session's active chat,
+        // so its chunks are archive-only.
+        if (!pending.ended) {
+          pending.ended = true;
+          pending.expiresAt = this.clock.now() + PENDING_REPLAY_TTL_MS;
+        }
+        this.deliverReplay(session, pending);
+      }
+    } else if (pending) {
+      session.pendingReplay = null;
+    }
     if (activeChat) {
       this.resumeChat(session, activeChat, historyChunks);
     }
@@ -901,47 +944,93 @@ export class ChatService {
       chunks.push(chunk);
     }
 
-    const partnerPresent = (): boolean =>
-      this.chats.has(chat.id) &&
-      chat.present.get(partnerId) === true &&
-      Boolean(partner?.conn) &&
-      Boolean(partner && !this.isConnectionTerminal(partner));
-    const connId = session.conn?.id;
-    const replayKey = `${connId ?? ""}:${chat.id}`;
-    if (chunks.length > 1) this.activeReplays.add(replayKey);
-    const finishReplay = (): void => {
-      this.activeReplays.delete(replayKey);
-      this.cancelledReplays.delete(replayKey);
+    if (chunks.length <= 1) {
+      // Single-frame replay (including clients that never declared
+      // historyChunks): nothing is retained, exactly as before.
+      this.send(session, {
+        type: "resumed",
+        chatId: chat.id,
+        partnerPresent:
+          chat.present.get(partnerId) === true &&
+          Boolean(partner?.conn) &&
+          Boolean(partner && !this.isConnectionTerminal(partner)),
+        messages: chunks[0] ?? [],
+        moreHistory: false,
+        continuation: false
+      });
+      return;
+    }
+    const pending: PendingReplay = {
+      chatId: chat.id,
+      partnerId,
+      chunks,
+      nextIndex: 0,
+      ended: false,
+      expiresAt: null
     };
-    const sendChunk = (index: number, waits: number): void => {
+    session.pendingReplay = pending;
+    this.deliverReplay(session, pending);
+  }
+
+  /**
+   * Deliver the remaining chunks of a captured replay on the
+   * session's current socket. The replay belongs to the session,
+   * not the socket or the chat's lifetime: the partner leaving,
+   * or the recipient leaving, blocking, or reporting, marks it
+   * ended but does not discard it, because the first chunk
+   * already replaced the client's transcript and the missing
+   * messages (which may be evidence for a report) would otherwise
+   * be lost for good. Ended chunks carry `ended: true` so the
+   * client archives them without reopening the chat. If the
+   * socket drops or is taken over mid-replay, the undelivered
+   * chunks stay on the session and the next hello that declares
+   * historyChunks finishes them; a still-active chat instead
+   * replays fresh from the start on the new socket.
+   */
+  private deliverReplay(session: SessionState, pending: PendingReplay): void {
+    const connId = session.conn?.id;
+    if (!connId) return;
+    const partnerPresent = (): boolean => {
+      if (pending.ended) return false;
+      const chat = this.chats.get(pending.chatId);
+      const partner = this.sessions.get(pending.partnerId);
+      return Boolean(
+        chat &&
+          chat.present.get(pending.partnerId) === true &&
+          partner?.conn &&
+          !this.isConnectionTerminal(partner)
+      );
+    };
+    const finishReplay = (): void => {
+      if (session.pendingReplay === pending) session.pendingReplay = null;
+    };
+    const sendChunk = (waits: number): void => {
       if (this.closed) {
         finishReplay();
         return;
       }
-      // The captured replay belongs to this connection. A reconnect
-      // or takeover replays from the start on the new socket, and a
-      // recipient who left, blocked, or reported cancelled it. But
-      // the partner ending the chat between chunks does not: the
-      // first chunk already replaced the client's transcript, the
-      // chat can no longer be resumed, and discarding the rest
-      // would lose saved messages for good. Continuation frames
-      // therefore complete even with no active chat, as long as
-      // the session has not moved into a different chat, which a
-      // stale continuation must never reopen or replace.
+      // A reconnect or takeover owns the session now: keep the
+      // undelivered chunks for its hello instead of sending them
+      // to a socket that is no longer the session's.
+      if (session.conn?.id !== connId) return;
       if (
-        session.conn?.id !== connId ||
-        this.cancelledReplays.has(replayKey) ||
-        (session.chatId !== null && session.chatId !== chat.id)
+        pending.expiresAt !== null &&
+        this.clock.now() > pending.expiresAt
       ) {
         finishReplay();
         return;
       }
-      const messages = chunks[index]!;
+      const index = pending.nextIndex;
+      const messages = pending.chunks[index];
+      if (!messages) {
+        finishReplay();
+        return;
+      }
       // Pace chunks behind a backlog instead of queueing the whole
       // history at once and tripping the slow-consumer close on a
       // client that is reading. Bounded: a socket that never
-      // drains is closed by the transport guard, and reconnecting
-      // replays from the start while the chat is still active.
+      // drains is closed by the transport guard, and the retained
+      // chunks finish on the reconnect that follows.
       const frameBytes = Buffer.byteLength(JSON.stringify(messages)) + 256;
       if (
         index > 0 &&
@@ -949,41 +1038,46 @@ export class ChatService {
         !session.conn.canQueue(frameBytes) &&
         waits < 120
       ) {
-        const timer = this.clock.setTimeout(() => sendChunk(index, waits + 1), 250);
+        const timer = this.clock.setTimeout(() => sendChunk(waits + 1), 250);
         timer.unref?.();
         return;
       }
       const sent = this.send(session, {
         type: "resumed",
-        chatId: chat.id,
+        chatId: pending.chatId,
         partnerPresent: partnerPresent(),
         messages,
-        moreHistory: index < chunks.length - 1,
-        continuation: index > 0
+        moreHistory: index < pending.chunks.length - 1,
+        continuation: index > 0,
+        ...(pending.ended ? { ended: true } : {})
       });
-      if (!sent || index >= chunks.length - 1) {
+      if (!sent) {
+        // Keep this chunk for the next hello; sending it now would
+        // only trip the slow-consumer close.
+        return;
+      }
+      pending.nextIndex = index + 1;
+      if (pending.nextIndex >= pending.chunks.length) {
         finishReplay();
         return;
       }
-      const timer = this.clock.setTimeout(() => sendChunk(index + 1, 0), 10);
+      const timer = this.clock.setTimeout(() => sendChunk(0), 10);
       timer.unref?.();
     };
-    sendChunk(0, 0);
+    sendChunk(0);
   }
 
   /**
-   * Stop a still-delivering history replay for this session and
-   * chat. Only the recipient's own leave, block, or report cancels:
-   * they have closed the chat on their screen, and a continuation
-   * must not reopen it. The partner ending the chat never calls
-   * this, so that replay still completes.
+   * Mark a still-delivering replay as belonging to an ended chat.
+   * It keeps delivering (or finishes on the next hello) as
+   * archive-only chunks; ending the chat must not discard the
+   * part of the transcript the recipient has not received yet.
    */
-  private cancelReplay(session: SessionState, chatId: string): void {
-    if (!session.conn) return;
-    const replayKey = `${session.conn.id}:${chatId}`;
-    if (this.activeReplays.has(replayKey)) {
-      this.cancelledReplays.add(replayKey);
-    }
+  private markReplayEnded(session: SessionState, chatId: string): void {
+    const pending = session.pendingReplay;
+    if (!pending || pending.chatId !== chatId || pending.ended) return;
+    pending.ended = true;
+    pending.expiresAt = this.clock.now() + PENDING_REPLAY_TTL_MS;
   }
 
   /** Live setting: matching is paused while this returns true. */
@@ -1797,7 +1891,7 @@ export class ChatService {
     if (session.lastChat && session.lastChat.chatId === target.chatId) {
       session.lastChat.acted = "blocked";
     }
-    this.cancelReplay(session, target.chatId);
+    this.markReplayEnded(session, target.chatId);
     this.send(session, { type: "left", reason: "blocked" });
   }
 
@@ -1865,7 +1959,7 @@ export class ChatService {
     if (session.lastChat && session.lastChat.chatId === target.chatId) {
       session.lastChat.acted = "reported";
     }
-    this.cancelReplay(session, target.chatId);
+    this.markReplayEnded(session, target.chatId);
     this.send(session, { type: "left", reason: "reported" });
     this.maybeAutoPause(target.partnerId, target.partnerSeatId);
   }
@@ -2034,7 +2128,10 @@ export class ChatService {
       session.seatToken = seatToken;
     }
     session.seatId = seat.id;
-    if (changedSeat) session.lastChat = null;
+    if (changedSeat) {
+      session.lastChat = null;
+      session.pendingReplay = null;
+    }
     this.store.setSessionSeat(session.id, seat.id, seatToken);
     this.store.touchSeat(seat.id);
 
@@ -2391,12 +2488,13 @@ export class ChatService {
     notifyActor = true
   ): void {
     if (!this.chats.delete(chat.id)) return;
-    // The actor closed this chat on their own screen; a history
-    // replay still delivering to them must not reopen it. The
-    // partner's replay is untouched and still completes.
-    if (actorId) {
-      const actorSession = this.sessions.get(actorId);
-      if (actorSession) this.cancelReplay(actorSession, chat.id);
+    // Both sides keep any unfinished replay as archive-only
+    // chunks: ending the chat must not discard the part of the
+    // transcript either recipient has not received yet, and the
+    // ended flag keeps those chunks from reopening the chat.
+    for (const id of [chat.a, chat.b]) {
+      const member = this.sessions.get(id);
+      if (member) this.markReplayEnded(member, chat.id);
     }
     this.store.endChat(chat.id, reason);
     const endedAt = this.clock.now();
@@ -2463,6 +2561,7 @@ export class ChatService {
         graceTimer: null,
         idleTimer: null,
         ban: null,
+        pendingReplay: null,
         lastChat: null
       };
       this.sessions.set(id, session);
@@ -2490,10 +2589,18 @@ export class ChatService {
     this.clearIdleTimer(session);
     if (session.conn || session.inQueue || session.graceTimer) return;
     if (session.chatId !== null && this.chats.has(session.chatId)) return;
+    // A retained replay of an ended chat gets its full window to
+    // finish on a reconnect; evicting the session first would
+    // discard the transcript it is holding.
+    const pending = session.pendingReplay;
+    const pendingMs =
+      pending?.expiresAt !== null && pending?.expiresAt !== undefined
+        ? pending.expiresAt - this.clock.now()
+        : 0;
     session.idleTimer = this.clock.setTimeout(() => {
       session.idleTimer = null;
       this.evictIdleSession(session.id);
-    }, this.idleSessionTtlMs());
+    }, Math.max(this.idleSessionTtlMs(), pendingMs));
     session.idleTimer.unref?.();
   }
 
@@ -2502,6 +2609,14 @@ export class ChatService {
     if (!session) return;
     if (session.conn || session.inQueue || session.graceTimer) return;
     if (session.chatId !== null && this.chats.has(session.chatId)) return;
+    if (
+      session.pendingReplay?.expiresAt !== null &&
+      session.pendingReplay?.expiresAt !== undefined &&
+      this.clock.now() <= session.pendingReplay.expiresAt
+    ) {
+      this.scheduleIdleEviction(session);
+      return;
+    }
     this.clearIdleTimer(session);
     this.sessions.delete(sessionId);
   }

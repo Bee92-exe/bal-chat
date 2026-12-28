@@ -1630,6 +1630,120 @@ describe("operability", () => {
     }
   }, 30_000);
 
+  it("finishes an ended chat's replay after a reconnect, and after the recipient reports", async () => {
+    server = await startTestServer();
+    const srv = server;
+    const clients: TestClient[] = [];
+    const corked: WebSocket[] = [];
+    const seedHistory = (chatId: string, senderId: string): void => {
+      const body = "\u0001".repeat(500);
+      for (let i = 0; i < 499; i += 1) {
+        srv.store.insertMessage(chatId, senderId, `ended-${i}`, body);
+      }
+      srv.store.insertMessage(chatId, senderId, "ended-latest", "latest-ended");
+    };
+    // Reconnect the recipient as a chunked client, read the first
+    // chunk, then hold the rest behind a real backlog.
+    const heldReplay = async (
+      token: string
+    ): Promise<{ client: TestClient; replayed: string[] }> => {
+      const socketsBefore = new Set(srv.sockets);
+      const client = await TestClient.connect(srv.wsUrl);
+      clients.push(client);
+      const socket = [...srv.sockets].find((ws) => !socketsBefore.has(ws));
+      if (!socket) throw new Error("No server socket for the resume.");
+      await client.hello(token);
+      const first = await client.next("resumed", undefined, 5_000);
+      expect(first.moreHistory).toBe(true);
+      expect(first.continuation).toBe(false);
+      expect(first.ended).toBeUndefined();
+      const replayed: string[] = first.messages.map((message) => message.text);
+      (socket as unknown as { _socket: { cork(): void } })._socket.cork();
+      corked.push(socket);
+      expect(
+        sendSocket(socket, {
+          type: "error",
+          code: "bad_message",
+          message: "x".repeat(1_200_000)
+        })
+      ).toBe(true);
+      expect(socket.bufferedAmount).toBeGreaterThan(1024 * 1024);
+      // Let the next chunk attempt run into the backlog and wait.
+      await sleep(100);
+      return { client, replayed };
+    };
+    const drainEnded = async (
+      client: TestClient,
+      chatId: string,
+      replayed: string[]
+    ): Promise<void> => {
+      for (;;) {
+        const chunk = await client.next("resumed", undefined, 5_000);
+        expect(chunk.continuation).toBe(true);
+        expect(chunk.ended).toBe(true);
+        expect(chunk.partnerPresent).toBe(false);
+        expect(chunk.chatId).toBe(chatId);
+        replayed.push(...chunk.messages.map((message) => message.text));
+        if (!chunk.moreHistory) break;
+      }
+      expect(replayed).toHaveLength(500);
+      expect(replayed[replayed.length - 1]).toBe("latest-ended");
+    };
+    try {
+      // Partner leaves during the replay, then the recipient's
+      // socket drops before the remaining chunks drain. The next
+      // hello must finish the retained replay as ended chunks,
+      // even though the chat can no longer be resumed.
+      const pair = await matchPair(srv, clients);
+      seedHistory(pair.aMatched.chatId, pair.aReady.sessionId);
+      await pair.b.terminate();
+      const held = await heldReplay(pair.bReady.token);
+      pair.a.send({ type: "leave" });
+      await pair.a.next("left");
+      await held.client.terminate();
+      await sleep(200);
+      for (const socket of corked.splice(0)) {
+        (socket as unknown as { _socket: { uncork(): void } })._socket.uncork();
+      }
+      await sleep(100);
+      const reconnected = await TestClient.connect(srv.wsUrl);
+      clients.push(reconnected);
+      const ready = await reconnected.hello(pair.bReady.token);
+      expect(ready.activeChat).toBe(false);
+      await drainEnded(reconnected, pair.aMatched.chatId, held.replayed);
+
+      // The recipient reports during the replay: the report takes
+      // effect, and the remaining chunks still complete the
+      // transcript as ended chunks instead of being cancelled.
+      const second = await matchPair(srv, clients);
+      seedHistory(second.aMatched.chatId, second.aReady.sessionId);
+      await second.b.terminate();
+      const heldSecond = await heldReplay(second.bReady.token);
+      heldSecond.client.send({
+        type: "report",
+        chatId: second.aMatched.chatId,
+        category: "spam",
+        note: "report during replay"
+      });
+      await sleep(200);
+      for (const socket of corked.splice(0)) {
+        (socket as unknown as { _socket: { uncork(): void } })._socket.uncork();
+      }
+      const left = await heldSecond.client.next("left", undefined, 5_000);
+      expect(left.reason).toBe("reported");
+      await drainEnded(
+        heldSecond.client,
+        second.aMatched.chatId,
+        heldSecond.replayed
+      );
+    } finally {
+      for (const socket of corked) {
+        (socket as unknown as { _socket: { uncork(): void } })._socket.uncork();
+      }
+      for (const client of clients) await client.terminate();
+    }
+  }, 30_000);
+
   it("cancels the oversized-frame allowance timer when the socket closes", async () => {
     const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
     await new Promise<void>((resolve) => wss.once("listening", resolve));

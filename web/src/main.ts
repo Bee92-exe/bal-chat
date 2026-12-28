@@ -29,6 +29,10 @@ interface SavedChatMessage {
   from: "you" | "them";
   text: string;
   createdAt: number;
+  // Server message id when known, so merging a partial replay
+  // into an existing archive can tell the same message apart
+  // from a repeated text. Absent in archives saved before this.
+  id?: string;
 }
 
 interface SavedChatEntry {
@@ -284,6 +288,12 @@ const state: AppState = {
 };
 
 let savedChats: SavedChatEntry[] = loadSavedChats();
+// Transcript of a chat that left the screen while its history
+// replay was still arriving (the recipient left, blocked, or
+// reported, or a reconnect found the chat ended). The remaining
+// chunks arrive marked ended and merge into this buffer and the
+// saved archive instead of reopening the chat.
+let endedReplay: { chatId: string; messages: UiMessage[] } | null = null;
 // Chats whose storage write failed stay in memory until a later write succeeds.
 const unsavedChats = new Map<string, SavedChatEntry>();
 let friendRequestPending = false;
@@ -706,6 +716,15 @@ function onResumed(message: Extract<ServerMessage, { type: "resumed" }>): void {
   const previousChatId = state.chatId;
   const keepLocal = previousChatId !== null && previousChatId === message.chatId;
 
+  // Chunks of a replay whose chat already ended, arriving after
+  // that chat left the screen: merge them into the retained
+  // transcript and the saved archive only. They must not reopen
+  // the chat, replace a newer one, or interrupt searching.
+  if (message.ended && !keepLocal) {
+    mergeEndedReplayChunk(message);
+    return;
+  }
+
   // A continuation only completes the replay its first chunk
   // started, on the chat still on screen. One for a chat already
   // left or replaced must not reopen or replace the current view.
@@ -753,8 +772,8 @@ function onResumed(message: Extract<ServerMessage, { type: "resumed" }>): void {
   // The partner may have ended the chat between chunks; the
   // remaining replay still completes the transcript, but it must
   // not resurrect the ended chat as live.
-  const wasEnded = continuation && state.chatEnded;
-  const endedReason = wasEnded ? state.endedReason : null;
+  const wasEnded = Boolean(message.ended) || (continuation && state.chatEnded);
+  const endedReason = wasEnded ? (state.endedReason ?? "left") : null;
 
   state.chatId = message.chatId;
   state.historyIncompleteFor = message.moreHistory ? message.chatId : null;
@@ -777,8 +796,8 @@ function onResumed(message: Extract<ServerMessage, { type: "resumed" }>): void {
   setView("chat");
 
   // The replay is complete: archive the full transcript now.
-  // While chunks were still arriving, persistCurrentChat refused
-  // to replace a complete archive with the partial history.
+  // While chunks were still arriving, persistCurrentChat merged
+  // the partial history into the archive instead of replacing it.
   if (!message.moreHistory) persistCurrentChat(state.chatEnded);
 
   // Anything still pending was not confirmed before the drop. Resend it with the same clientMsgId.
@@ -1078,6 +1097,19 @@ function sortMessages(list: UiMessage[]): UiMessage[] {
 }
 
 function resetChatState(): void {
+  // A replay still arriving for the chat leaving the screen is
+  // retained, with any live messages already received, so its
+  // remaining ended chunks can complete the archive. Saving now
+  // merges into the existing archive instead of replacing it
+  // with the partial transcript.
+  if (
+    state.chatId &&
+    state.historyIncompleteFor === state.chatId &&
+    state.messages.length > 0
+  ) {
+    endedReplay = { chatId: state.chatId, messages: [...state.messages] };
+    persistCurrentChat(true);
+  }
   clearPendingTimers();
   closeReportDialog();
   state.chatId = null;
@@ -1682,29 +1714,80 @@ function notifyIncoming(text: string): void {
   }
 }
 
-function persistCurrentChat(ended: boolean): void {
-  if (!state.settings.saveChats || !state.chatId) return;
-  // History is still arriving in chunks: the transcript on screen
-  // is partial, and saving it would replace a complete archive
-  // with a truncated one. The final chunk persists the completed
-  // transcript instead.
-  if (state.historyIncompleteFor === state.chatId) return;
-  const messages: SavedChatMessage[] = state.messages
+function toSavedMessages(messages: UiMessage[]): SavedChatMessage[] {
+  return messages
     .filter((entry) => entry.from === "them" || entry.status === "sent")
-    .map((entry) => ({ from: entry.from, text: entry.text, createdAt: entry.createdAt }));
-  if (messages.length === 0) return;
+    .map((entry) => ({
+      from: entry.from,
+      text: entry.text,
+      createdAt: entry.createdAt,
+      ...(entry.serverId ? { id: entry.serverId } : {})
+    }));
+}
 
-  const entry: SavedChatEntry = {
-    chatId: state.chatId,
-    updatedAt: Date.now(),
-    ended,
-    messages
-  };
+/**
+ * Union of an existing archive and newly received messages, so a
+ * partial replay never replaces a fuller archive and live
+ * messages received while chunks were still arriving are kept.
+ * The same message is recognised by server id when both sides
+ * have one, otherwise by sender, text, and time, counted with
+ * multiplicity so a repeated text is not collapsed.
+ */
+function mergeSavedMessages(
+  existing: SavedChatMessage[],
+  incoming: SavedChatMessage[]
+): SavedChatMessage[] {
+  const result = existing.map((message) => ({ ...message }));
+  const matched = new Set<number>();
+  for (const message of incoming) {
+    const index = result.findIndex((candidate, candidateIndex) => {
+      if (matched.has(candidateIndex)) return false;
+      if (message.id && candidate.id) return candidate.id === message.id;
+      return (
+        candidate.from === message.from &&
+        candidate.text === message.text &&
+        candidate.createdAt === message.createdAt
+      );
+    });
+    if (index >= 0) {
+      matched.add(index);
+      if (message.id && !result[index]!.id) result[index]!.id = message.id;
+    } else {
+      result.push({ ...message });
+    }
+  }
+  return result
+    .map((message, index) => ({ message, index }))
+    .sort(
+      (left, right) =>
+        left.message.createdAt - right.message.createdAt ||
+        left.index - right.index
+    )
+    .map(({ message }) => message);
+}
+
+function writeSavedChat(
+  chatId: string,
+  messages: SavedChatMessage[],
+  ended: boolean,
+  merge: boolean
+): void {
+  if (!state.settings.saveChats || messages.length === 0) return;
   // Read the latest archive before writing, so another tab's saved chats are kept.
   const latest = loadSavedChats();
   const merged = new Map<string, SavedChatEntry>();
   for (const item of latest) merged.set(item.chatId, item);
-  for (const [chatId, item] of unsavedChats) merged.set(chatId, item);
+  for (const [savedId, item] of unsavedChats) merged.set(savedId, item);
+  const existing = merged.get(chatId);
+  const entry: SavedChatEntry = {
+    chatId,
+    updatedAt: Date.now(),
+    ended: merge && existing ? ended || existing.ended : ended,
+    messages:
+      merge && existing
+        ? mergeSavedMessages(existing.messages, messages)
+        : messages
+  };
   merged.set(entry.chatId, entry);
   savedChats = [...merged.values()].sort((left, right) => right.updatedAt - left.updatedAt).slice(0, SAVED_CHAT_LIMIT);
   if (writeStorage(SAVED_CHATS_KEY, JSON.stringify(savedChats))) {
@@ -1714,6 +1797,65 @@ function persistCurrentChat(ended: boolean): void {
     unsavedChats.set(entry.chatId, entry);
   }
   if (refs.settingsDialog.open) renderSavedChats();
+}
+
+function persistCurrentChat(ended: boolean): void {
+  if (!state.chatId) return;
+  // History is still arriving in chunks: the transcript on screen
+  // is partial, so merge it into the existing archive instead of
+  // replacing a complete archive with a truncated one. Live
+  // messages received during the replay are saved this way even
+  // if the remaining chunks never arrive, and the final chunk
+  // persists the completed transcript.
+  const incomplete = state.historyIncompleteFor === state.chatId;
+  writeSavedChat(
+    state.chatId,
+    toSavedMessages(state.messages),
+    ended,
+    incomplete
+  );
+}
+
+/**
+ * Merge one ended replay chunk into the retained transcript and
+ * the saved archive. The chat is not reopened; once the final
+ * chunk lands, the archive holds the complete transcript,
+ * including any live messages received before the chat ended.
+ */
+function mergeEndedReplayChunk(
+  message: Extract<ServerMessage, { type: "resumed" }>
+): void {
+  if (!endedReplay || endedReplay.chatId !== message.chatId) {
+    endedReplay = { chatId: message.chatId, messages: [] };
+  }
+  const known = new Set(
+    endedReplay.messages
+      .map((entry) => entry.serverId)
+      .filter((id): id is string => typeof id === "string")
+  );
+  for (const entry of message.messages) {
+    if (known.has(entry.id)) continue;
+    known.add(entry.id);
+    endedReplay.messages.push({
+      key: `srv:${entry.id}`,
+      serverId: entry.id,
+      clientMsgId: entry.clientMsgId,
+      from: entry.from,
+      text: entry.text,
+      createdAt: entry.createdAt,
+      seq: entry.seq,
+      status: "sent",
+      order: nextOrder()
+    });
+  }
+  endedReplay.messages = sortMessages(endedReplay.messages);
+  writeSavedChat(
+    message.chatId,
+    toSavedMessages(endedReplay.messages),
+    true,
+    true
+  );
+  if (!message.moreHistory) endedReplay = null;
 }
 
 function renderSavedChats(): void {

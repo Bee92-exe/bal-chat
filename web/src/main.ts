@@ -721,8 +721,13 @@ function onResumed(message: Extract<ServerMessage, { type: "resumed" }>): void {
   // transcript and the saved archive only. They must not reopen
   // the chat, replace a newer one, or interrupt searching.
   if (message.ended && !keepLocal) {
-    mergeEndedReplayChunk(message);
-    ackHistoryChunk(message);
+    // Acknowledge only once the chunk is safely stored when chat
+    // saving is on: acknowledging a chunk whose archive write
+    // failed would release the server's retained replay, and a
+    // reload would lose the transcript for good. Withholding the
+    // acknowledgement keeps it recoverable on the next hello,
+    // subject to the server's expiry and eviction limits.
+    if (mergeEndedReplayChunk(message)) ackHistoryChunk(message);
     return;
   }
 
@@ -796,19 +801,27 @@ function onResumed(message: Extract<ServerMessage, { type: "resumed" }>): void {
 
   setView("chat");
 
-  // The replay is complete: archive the full transcript now.
-  // While chunks were still arriving, persistCurrentChat merged
-  // the partial history into the archive instead of replacing it.
-  if (!message.moreHistory) persistCurrentChat(state.chatEnded);
+  // Archive every chunk, not only the final one: while chunks are
+  // still arriving, persistCurrentChat merges the partial history
+  // into the archive instead of replacing it, and the final chunk
+  // persists the completed transcript.
+  const persisted = persistCurrentChat(state.chatEnded);
 
   // Anything still pending was not confirmed before the drop. Resend it with the same clientMsgId.
   const pending = state.messages.filter((entry) => entry.from === "you" && entry.status === "pending");
   for (const entry of pending) transmit(entry);
 
-  // The chunk is merged (and archived above when complete), so the
-  // server can stop retaining it for a reconnect. A chunk that was
-  // not merged above is not acknowledged and will be sent again.
-  ackHistoryChunk(message);
+  // The chunk is merged, so the server can stop retaining it for a
+  // reconnect — but only once it is safely stored when chat
+  // saving is on. Acknowledging a chunk that lives only in page
+  // memory, or whose archive write failed, would release the
+  // server's retained replay; a reload before a later save would
+  // then lose that part of the transcript even though the server
+  // still had it. Withholding the acknowledgement keeps it
+  // recoverable on the next hello, subject to the server's expiry
+  // and eviction limits. A chunk that was not merged above is not
+  // acknowledged either and will be sent again.
+  if (persisted) ackHistoryChunk(message);
 }
 
 /**
@@ -1789,13 +1802,20 @@ function mergeSavedMessages(
     .map(({ message }) => message);
 }
 
+/**
+ * Write one chat into the saved archive. Returns true when the
+ * transcript is safely stored, or when there is nothing to store
+ * because chat saving is off or the chat is empty; false when
+ * saving is on but storage rejected the write, in which case the
+ * entry is kept in memory for this page only.
+ */
 function writeSavedChat(
   chatId: string,
   messages: SavedChatMessage[],
   ended: boolean,
   merge: boolean
-): void {
-  if (!state.settings.saveChats || messages.length === 0) return;
+): boolean {
+  if (!state.settings.saveChats || messages.length === 0) return true;
   // Read the latest archive before writing, so another tab's saved chats are kept.
   const latest = loadSavedChats();
   const merged = new Map<string, SavedChatEntry>();
@@ -1813,17 +1833,19 @@ function writeSavedChat(
   };
   merged.set(entry.chatId, entry);
   savedChats = [...merged.values()].sort((left, right) => right.updatedAt - left.updatedAt).slice(0, SAVED_CHAT_LIMIT);
-  if (writeStorage(SAVED_CHATS_KEY, JSON.stringify(savedChats))) {
+  const stored = writeStorage(SAVED_CHATS_KEY, JSON.stringify(savedChats));
+  if (stored) {
     unsavedChats.clear();
   } else {
     // Storage rejected the write. Keep this chat for the page until a later write succeeds.
     unsavedChats.set(entry.chatId, entry);
   }
   if (refs.settingsDialog.open) renderSavedChats();
+  return stored;
 }
 
-function persistCurrentChat(ended: boolean): void {
-  if (!state.chatId) return;
+function persistCurrentChat(ended: boolean): boolean {
+  if (!state.chatId) return false;
   // History is still arriving in chunks: the transcript on screen
   // is partial, so merge it into the existing archive instead of
   // replacing a complete archive with a truncated one. Live
@@ -1831,7 +1853,7 @@ function persistCurrentChat(ended: boolean): void {
   // if the remaining chunks never arrive, and the final chunk
   // persists the completed transcript.
   const incomplete = state.historyIncompleteFor === state.chatId;
-  writeSavedChat(
+  return writeSavedChat(
     state.chatId,
     toSavedMessages(state.messages),
     ended,
@@ -1847,7 +1869,7 @@ function persistCurrentChat(ended: boolean): void {
  */
 function mergeEndedReplayChunk(
   message: Extract<ServerMessage, { type: "resumed" }>
-): void {
+): boolean {
   if (!endedReplay || endedReplay.chatId !== message.chatId) {
     endedReplay = { chatId: message.chatId, messages: [] };
   }
@@ -1872,13 +1894,14 @@ function mergeEndedReplayChunk(
     });
   }
   endedReplay.messages = sortMessages(endedReplay.messages);
-  writeSavedChat(
+  const persisted = writeSavedChat(
     message.chatId,
     toSavedMessages(endedReplay.messages),
     true,
     true
   );
   if (!message.moreHistory) endedReplay = null;
+  return persisted;
 }
 
 function renderSavedChats(): void {

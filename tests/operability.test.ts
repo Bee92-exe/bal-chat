@@ -633,20 +633,28 @@ describe("operability", () => {
 
       // Leave routes: the chat ends and the partner can see it, even
       // though the draining client cannot be told yet. Refusing leave
-      // would let the chat resume on reconnect.
-      draining.client.send({ type: "leave" });
+      // would let the chat resume on reconnect. The frame uses an
+      // escaped property name, a representation the shared parser
+      // accepts, so the drain classifier must accept it too instead
+      // of requiring the literal type marker.
+      draining.client.ws.send('{"t\\u0079pe":"leave"}');
       await inbound.wait(104);
       await partner.client.next("partner_left");
       expect(hasPendingCredentialClose(draining.socket)).toBe(true);
 
-      // Report still commits from the post-chat safety window.
+      // Report still commits from the post-chat safety window, even
+      // padded with legal leading whitespace past the old candidate
+      // length ceiling, while staying within the protocol limit.
       expect(reportCount()).toBe(0);
-      draining.client.send({
-        type: "report",
-        chatId: drainingMatched.chatId,
-        category: "spam",
-        note: ""
-      });
+      draining.client.ws.send(
+        " ".repeat(8_200) +
+          JSON.stringify({
+            type: "report",
+            chatId: drainingMatched.chatId,
+            category: "spam",
+            note: ""
+          })
+      );
       await inbound.wait(105);
       expect(reportCount()).toBe(1);
       expect(hasPendingCredentialClose(draining.socket)).toBe(true);
@@ -1916,14 +1924,21 @@ describe("operability", () => {
 
       // Next hello: A's remaining chunks finish first, then B's
       // replay. Acknowledge everything this time.
+      const socketsBeforeAgain = new Set(srv.sockets);
       const again = await TestClient.connect(srv.wsUrl);
       clients.push(again);
+      const againSocket = [...srv.sockets].find(
+        (ws) => !socketsBeforeAgain.has(ws)
+      );
+      if (!againSocket) throw new Error("No server socket for the resume.");
       await again.hello(pair.bReady.token);
       const order: string[] = [];
+      const bTexts: string[] = [];
       let aMessages = 0;
       let bMessages = 0;
       let aDone = false;
       let bDone = false;
+      let liveSent = false;
       while (!aDone || !bDone) {
         const chunk = await again.next("resumed", undefined, 5_000);
         order.push(chunk.chatId);
@@ -1936,19 +1951,54 @@ describe("operability", () => {
           expect(chunk.ended).toBe(true);
           aMessages += chunk.messages.length;
           if (!chunk.moreHistory) aDone = true;
+          if (!liveSent) {
+            liveSent = true;
+            // Hold A's remaining chunks behind a backlog so B's
+            // replay is definitely still queued, then B's partner
+            // sends a live message. It must be preserved in B's
+            // replay transcript, not delivered ahead of B's first
+            // resumed frame to a client with no chat installed,
+            // where it would be discarded and then overwritten by
+            // the captured snapshot.
+            (againSocket as unknown as { _socket: { cork(): void } })._socket.cork();
+            corked.push(againSocket);
+            expect(
+              sendSocket(againSocket, {
+                type: "error",
+                code: "bad_message",
+                message: "x".repeat(1_200_000)
+              })
+            ).toBe(true);
+            await sleep(100);
+            partnerB.client.send({
+              type: "send",
+              clientMsgId: "live-before-replay-1",
+              text: "live-before-replay"
+            });
+            const ack = await partnerB.client.next("ack", undefined, 5_000);
+            expect(ack.delivered).toBe(true);
+            (againSocket as unknown as { _socket: { uncork(): void } })._socket.uncork();
+          }
         } else {
           expect(chunk.chatId).toBe(matchedB.chatId);
           bMessages += chunk.messages.length;
+          bTexts.push(...chunk.messages.map((message) => message.text));
           if (!chunk.moreHistory) bDone = true;
         }
       }
       // A's chunks all precede B's, and together with the two
-      // acknowledged chunks they complete A's 500 messages.
+      // acknowledged chunks they complete A's 500 messages. B's
+      // replay window still holds 500, now ending with the live
+      // message instead of dropping it, and no live frame for it
+      // arrives separately.
       expect(order.indexOf(matchedB.chatId)).toBeGreaterThan(
         order.lastIndexOf(pair.aMatched.chatId)
       );
       expect(acknowledgedMessages + aMessages).toBe(500);
       expect(bMessages).toBe(500);
+      expect(bTexts[bTexts.length - 2]).toBe("latest-queue-b");
+      expect(bTexts[bTexts.length - 1]).toBe("live-before-replay");
+      await again.expectNo("message", 300);
 
       // Fully acknowledged replays are released: once B also ends,
       // a reconnect is sent no history at all.

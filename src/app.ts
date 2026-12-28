@@ -107,16 +107,78 @@ const DEFERRED_CLOSE_PRIORITY: Record<number, number> = {
 // general budget: refused traffic already in flight (typing, ping,
 // find) must not be able to exhaust the budget and silently drop the
 // report or leave that follows it. A frame is only a protective
-// candidate when its raw text names one of those types; candidates
-// spend from the reserve before the bounded parse that confirms the
-// real type, so mimicking the marker cannot force unbounded parses
-// either, and a false candidate is refused like any other frame.
+// candidate when one of its JSON string tokens decodes to one of
+// those types; candidates spend from the reserve before the bounded
+// parse that confirms the real type, so mimicking a candidate cannot
+// force unbounded parses either, and a false candidate is refused
+// like any other frame. Scanning decoded string tokens, rather than
+// matching a literal type marker, keeps every representation the
+// shared parser accepts eligible: an escaped property name or type
+// value, any key order, and legal whitespace padding up to the
+// protocol limit all classify the same as the canonical frame.
 const DRAIN_FRAME_BUDGET = 60;
 const DRAIN_FRAME_REFILL_PER_MS = 0.01;
 const DRAIN_PROTECTIVE_BUDGET = 12;
 const DRAIN_PROTECTIVE_REFILL_PER_MS = 0.002;
-const DRAIN_PROTECTIVE_CANDIDATE =
-  /"type"\s*:\s*"(?:report|block|leave|seat_logout_others)"/;
+const DRAIN_PROTECTIVE_TYPES = new Set([
+  "report",
+  "block",
+  "leave",
+  "seat_logout_others"
+]);
+
+/**
+ * True when some JSON string token in the frame decodes to a
+ * protective type. A valid protective frame always carries such a
+ * token (its type value, however escaped), so this is a superset of
+ * the frames isDrainRoutedFrame accepts; a message whose text merely
+ * contains one of those words is a false candidate and spends from
+ * the reserve before being refused. The scan is linear in the frame
+ * and builds no string longer than the longest protective type.
+ */
+function isDrainProtectiveCandidate(data: string): boolean {
+  const longest = "seat_logout_others".length;
+  for (let i = 0; i < data.length; i += 1) {
+    if (data[i] !== '"') continue;
+    let decoded = "";
+    let tooLong = false;
+    i += 1;
+    for (; i < data.length; i += 1) {
+      const char = data[i]!;
+      if (char === '"') break;
+      if (char === "\\") {
+        const escape = data[i + 1];
+        if (escape === "u") {
+          const hex = data.slice(i + 2, i + 6);
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+            // Not valid JSON; the bounded parse would refuse it too.
+            tooLong = true;
+            break;
+          }
+          if (!tooLong) {
+            decoded += String.fromCharCode(parseInt(hex, 16));
+            if (decoded.length > longest) tooLong = true;
+          }
+          i += 5;
+          continue;
+        }
+        // Simple escapes never decode to a letter of a protective
+        // type, so this token cannot match; skip the escaped char
+        // so an escaped quote does not end the token early.
+        tooLong = true;
+        i += 1;
+        continue;
+      }
+      if (!tooLong) {
+        decoded += char;
+        if (decoded.length > longest) tooLong = true;
+      }
+    }
+    if (!tooLong && DRAIN_PROTECTIVE_TYPES.has(decoded)) return true;
+  }
+  return false;
+}
+
 const drainFrameBuckets = new WeakMap<
   WebSocket,
   { general: TokenBucket; protective: TokenBucket }
@@ -455,14 +517,14 @@ export function routeInboundFrame(
       buckets = newDrainFrameBuckets();
       drainFrameBuckets.set(ws, buckets);
     }
-    // A valid protective frame is small (the largest is a report
-    // with a 500-character note), so only frames that could be one
-    // are scanned for the marker; large refused frames spend from
-    // the general budget without any scan or parse.
+    // Only frames within the protocol limit can be protective, so
+    // larger refused frames spend from the general budget without
+    // any scan or parse. Within the limit, legal padding and
+    // escaped representations classify like the canonical frame.
     const candidate =
       !isBinary &&
-      data.length <= 8192 &&
-      DRAIN_PROTECTIVE_CANDIDATE.test(data);
+      data.length <= MAX_RAW_MESSAGE_LENGTH &&
+      isDrainProtectiveCandidate(data);
     const bucket = candidate ? buckets.protective : buckets.general;
     if (!bucket.take()) {
       sendDrainRefusalOnce(ws);

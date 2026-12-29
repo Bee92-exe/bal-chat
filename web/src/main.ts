@@ -97,6 +97,7 @@ const SEAT_KEY = "bal_seat";
 const SETTINGS_KEY = "bal_settings";
 const SAVED_CHATS_KEY = "bal_saved_chats";
 const SAVED_CHATS_LOCK = "bal_saved_chats_lock";
+const SAVED_CHATS_EPOCH_KEY = "bal_saved_chats_epoch";
 const SAVED_CHAT_LIMIT = 20;
 const DEFAULT_MAX_LENGTH = 500;
 const DEFAULT_MAX_RAW_LENGTH = 16 * 1024;
@@ -297,16 +298,24 @@ let savedChats: SavedChatEntry[] = loadSavedChats();
 let endedReplay: { chatId: string; messages: UiMessage[] } | null = null;
 // Chats whose storage write failed, or whose write could not be
 // made atomic across tabs, stay in memory until a later write
-// stores them durably.
-const unsavedChats = new Map<string, SavedChatEntry>();
-// Saved-chat archive writes from this tab, in call order. The
-// archive is one localStorage value that every tab reads, merges
-// into, and rewrites whole, so the read-merge-write must also be
-// atomic across tabs (see runSavedChatsWrite): without that, a
-// tab that read the archive before a replay chunk was saved can
-// write its stale copy back over the acknowledged prefix, and
-// the server would already have released its retained replay.
-let savedChatWriteChain: Promise<unknown> = Promise.resolve();
+// stores them durably. The cache is capped like the archive
+// itself, and each entry carries the archive epoch it belongs
+// to: clearing the archive in any tab starts a new epoch, so a
+// cached entry from before the clear is dropped instead of
+// resurrecting cleared chats on this tab's next write.
+const unsavedChats = new Map<
+  string,
+  { entry: SavedChatEntry; epoch: string | null }
+>();
+let savedChatsEpoch: string | null = readStorage(SAVED_CHATS_EPOCH_KEY);
+// The saved-chat archive is one localStorage value that every
+// tab reads, merges into, and rewrites whole, so each
+// read-merge-write must be atomic across tabs and take its turn
+// in operation-call order (see runSavedChatsWrite): without
+// that, a tab that read the archive before a replay chunk was
+// saved can write its stale copy back over the acknowledged
+// prefix, and the server would already have released its
+// retained replay.
 let friendRequestPending = false;
 let knownIncomingIds: Set<string> | null = null;
 let pendingUndo: PendingUndo | null = null;
@@ -724,6 +733,16 @@ function onReady(message: Extract<ServerMessage, { type: "ready" }>): void {
 }
 
 function onResumed(message: Extract<ServerMessage, { type: "resumed" }>): void {
+  // The acknowledgement for this chunk must go out on the socket
+  // that received it, and only while that socket is still the
+  // current one. Persistence can wait behind another tab's
+  // archive lock while this page reconnects; acknowledging then,
+  // on the replacement socket, would confirm a fresh replay
+  // chunk whose own messages are not stored yet, and the server
+  // would release history this page has not durably saved. A
+  // suppressed acknowledgement is safe: the chunk stays
+  // unacknowledged and is resent on the next hello.
+  const receivingSocket = ws;
   const previousChatId = state.chatId;
   const keepLocal = previousChatId !== null && previousChatId === message.chatId;
 
@@ -739,7 +758,7 @@ function onResumed(message: Extract<ServerMessage, { type: "resumed" }>): void {
     // acknowledgement keeps it recoverable on the next hello,
     // subject to the server's expiry and eviction limits.
     void mergeEndedReplayChunk(message).then((persisted) => {
-      if (persisted) ackHistoryChunk(message);
+      if (persisted && ws === receivingSocket) ackHistoryChunk(message);
     });
     return;
   }
@@ -835,7 +854,7 @@ function onResumed(message: Extract<ServerMessage, { type: "resumed" }>): void {
   // and eviction limits. A chunk that was not merged above is not
   // acknowledged either and will be sent again.
   void persisted.then((durable) => {
-    if (durable) ackHistoryChunk(message);
+    if (durable && ws === receivingSocket) ackHistoryChunk(message);
   });
 }
 
@@ -1817,35 +1836,123 @@ function mergeSavedMessages(
     .map(({ message }) => message);
 }
 
+/** Union of two archive entries for the same chat. */
+function mergeSavedEntry(
+  existing: SavedChatEntry,
+  incoming: SavedChatEntry
+): SavedChatEntry {
+  return {
+    chatId: existing.chatId,
+    updatedAt: Math.max(existing.updatedAt, incoming.updatedAt),
+    ended: existing.ended || incoming.ended,
+    messages: mergeSavedMessages(existing.messages, incoming.messages)
+  };
+}
+
+/** True when every message of `entry` is already in `stored`. */
+function archiveContains(
+  stored: SavedChatEntry,
+  entry: SavedChatEntry
+): boolean {
+  const matched = new Set<number>();
+  return entry.messages.every((message) => {
+    const index = stored.messages.findIndex((candidate, candidateIndex) => {
+      if (matched.has(candidateIndex)) return false;
+      if (message.id) return candidate.id === message.id;
+      return (
+        candidate.from === message.from &&
+        candidate.text === message.text &&
+        candidate.createdAt === message.createdAt
+      );
+    });
+    if (index < 0) return false;
+    matched.add(index);
+    return true;
+  });
+}
+
+/**
+ * Keep one chat in the in-memory fallback cache, bounded to the
+ * archive limit with the oldest entries dropped first, exactly
+ * as archive trimming drops them.
+ */
+function rememberUnsavedChat(entry: SavedChatEntry): void {
+  unsavedChats.delete(entry.chatId);
+  unsavedChats.set(entry.chatId, { entry, epoch: savedChatsEpoch });
+  while (unsavedChats.size > SAVED_CHAT_LIMIT) {
+    const oldest = unsavedChats.keys().next().value;
+    if (oldest === undefined) break;
+    unsavedChats.delete(oldest);
+  }
+}
+
+/**
+ * Drop cached entries from before another tab cleared the
+ * archive. The clear starts a new epoch under the same lock;
+ * a tab that still holds pre-clear entries learns about it
+ * here, on its next write or storage event, instead of merging
+ * them back into the cleared archive.
+ */
+function dropPreClearUnsavedChats(): void {
+  const current = readStorage(SAVED_CHATS_EPOCH_KEY);
+  if (current === savedChatsEpoch) return;
+  savedChatsEpoch = current;
+  unsavedChats.clear();
+}
+
+/**
+ * Reconcile the fallback cache against the archive another tab
+ * just stored: an entry the stored archive already holds in
+ * full is durable there and leaves the cache, and a stored
+ * entry newer than the cached copy is merged into it, so a
+ * stale cached copy can never override the newer stored one.
+ */
+function reconcileUnsavedChats(stored: SavedChatEntry[]): void {
+  for (const [chatId, cached] of [...unsavedChats]) {
+    const storedEntry = stored.find((item) => item.chatId === chatId);
+    if (!storedEntry) continue;
+    if (
+      storedEntry.updatedAt >= cached.entry.updatedAt &&
+      archiveContains(storedEntry, cached.entry)
+    ) {
+      unsavedChats.delete(chatId);
+    } else {
+      unsavedChats.set(chatId, {
+        entry: mergeSavedEntry(cached.entry, storedEntry),
+        epoch: cached.epoch
+      });
+    }
+  }
+}
+
 /**
  * Run one saved-archive read-merge-write atomically across tabs.
- * The Web Locks API serialises tabs of this origin; the promise
- * chain serialises writes within this tab in call order, so a
- * later chunk never merges into an archive an earlier queued
- * write has not landed in yet. `crossTabLocked` is false where
- * Web Locks are unavailable (an old browser or a non-secure
- * context): the write still happens best-effort, but it is not
- * proof against another tab's stale copy overwriting it, so
- * callers must not treat it as durable enough to acknowledge a
- * replay chunk to the server.
+ * The Web Lock is requested immediately, in operation-call
+ * order, not after a per-tab queue: the lock manager grants
+ * exclusive requests in the order they were made, so a clear
+ * submitted after two writes in another tab runs after both of
+ * them and discards them, instead of jumping ahead of a write
+ * that was still waiting for its turn in its own tab and then
+ * being undone when that write landed. Where Web Locks are
+ * unavailable (an old browser or a non-secure context) the work
+ * runs synchronously in call order within this tab; that is
+ * best-effort across tabs, so `crossTabLocked` is false and
+ * callers must not treat the write as durable enough to
+ * acknowledge a replay chunk to the server.
  */
 function runSavedChatsWrite<T>(
   work: (crossTabLocked: boolean) => T
 ): Promise<T> {
-  const run = async (): Promise<T> => {
-    const locks =
-      typeof navigator !== "undefined" ? navigator.locks : undefined;
-    if (locks && typeof locks.request === "function") {
-      return locks.request(SAVED_CHATS_LOCK, async () => work(true));
-    }
-    return work(false);
-  };
-  const result = savedChatWriteChain.then(run, run);
-  savedChatWriteChain = result.then(
-    () => undefined,
-    () => undefined
-  );
-  return result;
+  const locks =
+    typeof navigator !== "undefined" ? navigator.locks : undefined;
+  if (locks && typeof locks.request === "function") {
+    return locks.request(SAVED_CHATS_LOCK, async () => work(true));
+  }
+  try {
+    return Promise.resolve(work(false));
+  } catch (error) {
+    return Promise.reject(error);
+  }
 }
 
 /**
@@ -1863,8 +1970,7 @@ function runSavedChatsWrite<T>(
 function writeSavedChat(
   chatId: string,
   messages: SavedChatMessage[],
-  ended: boolean,
-  merge: boolean
+  ended: boolean
 ): Promise<boolean> {
   if (!state.settings.saveChats || messages.length === 0) {
     return Promise.resolve(true);
@@ -1874,22 +1980,39 @@ function writeSavedChat(
     // behind another tab's; honour that instead of storing a
     // transcript the user just opted out of keeping.
     if (!state.settings.saveChats) return true;
+    // Another tab may have cleared the archive while this write
+    // waited for the lock: cached entries from before that clear
+    // must not come back with it.
+    dropPreClearUnsavedChats();
     // Read the latest archive inside the lock, so another tab's
     // saved chats are kept and cannot be overwritten by a stale
-    // copy this tab read earlier.
+    // copy this tab read earlier. Cached entries merge into the
+    // stored archive by union, never replace it: a stale cached
+    // copy must not override a newer stored one.
     const latest = loadSavedChats();
     const merged = new Map<string, SavedChatEntry>();
     for (const item of latest) merged.set(item.chatId, item);
-    for (const [savedId, item] of unsavedChats) merged.set(savedId, item);
+    for (const [savedId, cached] of unsavedChats) {
+      const storedEntry = merged.get(savedId);
+      merged.set(
+        savedId,
+        storedEntry ? mergeSavedEntry(storedEntry, cached.entry) : cached.entry
+      );
+    }
     const existing = merged.get(chatId);
+    // Always union with the existing entry, even for a completed
+    // transcript: this snapshot was captured before the write
+    // took its turn, so a replacement tab may already have
+    // stored and acknowledged newer messages for this chat, and
+    // replacing the entry would delete them. Messages are only
+    // ever added to a chat, so the union is the transcript.
     const entry: SavedChatEntry = {
       chatId,
       updatedAt: Date.now(),
-      ended: merge && existing ? ended || existing.ended : ended,
-      messages:
-        merge && existing
-          ? mergeSavedMessages(existing.messages, messages)
-          : messages
+      ended: ended || Boolean(existing?.ended),
+      messages: existing
+        ? mergeSavedMessages(existing.messages, messages)
+        : messages
     };
     // Reserve one archive slot for this entry: after a backward
     // clock step, saved chats with later updatedAt values could
@@ -1935,8 +2058,10 @@ function writeSavedChat(
     }
     // Not durable: storage rejected it, verification failed, or
     // another tab could still overwrite it with a stale copy.
-    // Keep this chat for the page until a later write succeeds.
-    unsavedChats.set(entry.chatId, entry);
+    // Keep this chat in the bounded fallback cache for the page
+    // until a later write stores it durably or another tab's
+    // stored archive is seen to hold it in full.
+    rememberUnsavedChat(entry);
     return false;
   }).then((durable) => {
     if (refs.settingsDialog.open) renderSavedChats();
@@ -1946,20 +2071,18 @@ function writeSavedChat(
 
 function persistCurrentChat(ended: boolean): Promise<boolean> {
   if (!state.chatId) return Promise.resolve(false);
-  // History is still arriving in chunks: the transcript on screen
-  // is partial, so merge it into the existing archive instead of
-  // replacing a complete archive with a truncated one. Live
-  // messages received during the replay are saved this way even
-  // if the remaining chunks never arrive, and the final chunk
-  // persists the completed transcript. The snapshot is taken now,
+  // The transcript on screen may be partial while history is
+  // still arriving in chunks; writeSavedChat unions it into the
+  // existing archive, so a partial replay never replaces a
+  // complete archive with a truncated one and live messages
+  // received during the replay are saved even if the remaining
+  // chunks never arrive. The snapshot is taken now,
   // synchronously, so a queued write cannot capture a later
   // chat's messages under this chat's id.
-  const incomplete = state.historyIncompleteFor === state.chatId;
   return writeSavedChat(
     state.chatId,
     toSavedMessages(state.messages),
-    ended,
-    incomplete
+    ended
   );
 }
 
@@ -1998,7 +2121,7 @@ function mergeEndedReplayChunk(
   endedReplay.messages = sortMessages(endedReplay.messages);
   const snapshot = toSavedMessages(endedReplay.messages);
   if (!message.moreHistory) endedReplay = null;
-  return writeSavedChat(message.chatId, snapshot, true, true);
+  return writeSavedChat(message.chatId, snapshot, true);
 }
 
 function renderSavedChats(): void {
@@ -2286,11 +2409,18 @@ function onRedeemBackupCode(): void {
 }
 
 function onClearSavedChats(): void {
-  // Clear under the same cross-tab lock and write chain as the
-  // archive writes, in call order: a write queued before the
-  // clear must not land after it and resurrect the archive, and
-  // another tab's write must not interleave with the removal.
+  // Clear under the same cross-tab lock as the archive writes,
+  // requested in call order: writes submitted before the clear
+  // land first and are discarded by it, and another tab's write
+  // must not interleave with the removal. The clear also starts
+  // a new archive epoch, so a tab still holding cached entries
+  // from before the clear drops them instead of merging them
+  // back on its next write. A write submitted after the clear
+  // may still store its chat; that is a new save, not a
+  // resurrection.
   void runSavedChatsWrite(() => {
+    savedChatsEpoch = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    writeStorage(SAVED_CHATS_EPOCH_KEY, savedChatsEpoch);
     savedChats = [];
     unsavedChats.clear();
     removeStorage(SAVED_CHATS_KEY);
@@ -2387,11 +2517,43 @@ window.addEventListener("online", () => {
 });
 // Keep saved chats in step when another tab adds, changes, or clears them.
 window.addEventListener("storage", (event) => {
-  if (event.key !== null && event.key !== SAVED_CHATS_KEY) return;
+  if (
+    event.key !== null &&
+    event.key !== SAVED_CHATS_KEY &&
+    event.key !== SAVED_CHATS_EPOCH_KEY
+  ) {
+    return;
+  }
+  // A clear in another tab starts a new epoch: cached entries
+  // from before it are dropped, not merged back.
+  dropPreClearUnsavedChats();
+  const stored = loadSavedChats();
+  if (
+    stored.length === 0 &&
+    (event.key === null || event.newValue === null)
+  ) {
+    // The archive itself was removed in another tab (or storage
+    // was cleared) without an epoch this tab can see, for
+    // example by an older tab: the fallback cache must not
+    // resurrect it on the next write either.
+    unsavedChats.clear();
+    savedChats = [];
+    if (refs.settingsDialog.open) renderSavedChats();
+    return;
+  }
+  reconcileUnsavedChats(stored);
   const merged = new Map<string, SavedChatEntry>();
-  for (const item of loadSavedChats()) merged.set(item.chatId, item);
-  for (const [chatId, item] of unsavedChats) merged.set(chatId, item);
-  savedChats = [...merged.values()].sort((left, right) => right.updatedAt - left.updatedAt).slice(0, SAVED_CHAT_LIMIT);
+  for (const item of stored) merged.set(item.chatId, item);
+  for (const [chatId, cached] of unsavedChats) {
+    const storedEntry = merged.get(chatId);
+    merged.set(
+      chatId,
+      storedEntry ? mergeSavedEntry(storedEntry, cached.entry) : cached.entry
+    );
+  }
+  savedChats = [...merged.values()]
+    .sort((left, right) => right.updatedAt - left.updatedAt)
+    .slice(0, SAVED_CHAT_LIMIT);
   if (refs.settingsDialog.open) renderSavedChats();
 });
 document.addEventListener("visibilitychange", () => {

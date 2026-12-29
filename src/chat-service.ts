@@ -176,6 +176,16 @@ interface PendingReplay {
   ackedThrough: number;
   /** Highest chunk index handed to any socket; acks beyond it are ignored. */
   sentThrough: number;
+  /**
+   * Connection each chunk was last handed to, by chunk index.
+   * An acknowledgement counts only from that connection: a
+   * delayed ack for a chunk received on a previous socket must
+   * not confirm the replacement replay's same-index chunk on
+   * the new socket before its own messages are stored. The
+   * unacknowledged chunk is simply resent, and the client
+   * merges by message id.
+   */
+  sentOnConnIds: (string | null)[];
   /** Every chunk has been handed to a socket; awaiting ack or expiry. */
   handedAll: boolean;
   /** Connection whose delivery chain is running, if any. */
@@ -503,7 +513,7 @@ export class ChatService {
         this.handleLogoutOtherDevices(session);
         break;
       case "history_ack":
-        this.handleHistoryAck(session, message.chatId, message.chunk);
+        this.handleHistoryAck(session, state.id, message.chatId, message.chunk);
         break;
       case "ping":
         this.send(session, { type: "pong", t: message.t });
@@ -1013,6 +1023,7 @@ export class ChatService {
       nextIndex: 0,
       ackedThrough: -1,
       sentThrough: -1,
+      sentOnConnIds: chunks.map(() => null),
       handedAll: false,
       deliveringConnId: null,
       ended: false,
@@ -1160,6 +1171,7 @@ export class ChatService {
     if (!last) {
       last = [];
       pending.chunks.push(last);
+      pending.sentOnConnIds.push(null);
     }
     const lastBytes = last.reduce(
       (total, message) =>
@@ -1168,6 +1180,7 @@ export class ChatService {
     );
     if (last.length > 0 && lastBytes + size > HISTORY_MAX_BYTES) {
       pending.chunks.push([view]);
+      pending.sentOnConnIds.push(null);
     } else {
       last.push(view);
     }
@@ -1182,12 +1195,16 @@ export class ChatService {
       const first = pending.chunks[0];
       if (!first || first.length === 0) {
         pending.chunks.shift();
+        pending.sentOnConnIds.shift();
+        if (pending.sentThrough >= 0) pending.sentThrough -= 1;
         continue;
       }
       first.shift();
       total -= 1;
       if (first.length === 0 && pending.chunks.length > 1) {
         pending.chunks.shift();
+        pending.sentOnConnIds.shift();
+        if (pending.sentThrough >= 0) pending.sentThrough -= 1;
       }
     }
     return true;
@@ -1196,11 +1213,16 @@ export class ChatService {
   /**
    * Record a client's confirmation that a replay chunk arrived and
    * was merged. Only chunks already handed to a socket can be
-   * acknowledged, and only for a replay this session still retains;
-   * acknowledging the final chunk releases the retained transcript.
+   * acknowledged, only for a replay this session still retains,
+   * and only from the connection that chunk was last handed to:
+   * an acknowledgement delayed past a reconnect must not confirm
+   * the replacement replay's same-index chunk, whose messages
+   * may not be stored yet. Acknowledging the final chunk
+   * releases the retained transcript.
    */
   private handleHistoryAck(
     session: SessionState,
+    connId: string,
     chatId: string,
     chunk: number
   ): void {
@@ -1209,6 +1231,7 @@ export class ChatService {
     );
     if (!pending) return;
     if (chunk > pending.sentThrough || chunk >= pending.chunks.length) return;
+    if (pending.sentOnConnIds[chunk] !== connId) return;
     if (chunk > pending.ackedThrough) pending.ackedThrough = chunk;
     if (pending.ackedThrough >= pending.chunks.length - 1) {
       this.removeReplay(session, pending);
@@ -1351,6 +1374,7 @@ export class ChatService {
       // bounds which acks are believable. Retention ends at the
       // final history_ack, not here.
       if (index > pending.sentThrough) pending.sentThrough = index;
+      pending.sentOnConnIds[index] = connId;
       pending.nextIndex = index + 1;
       if (pending.nextIndex >= pending.chunks.length) {
         pending.handedAll = true;

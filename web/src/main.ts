@@ -313,6 +313,26 @@ const unsavedChats = new Map<
   { entry: SavedChatEntry; epoch: string | null }
 >();
 let savedChatsEpoch: string | null = readStorage(SAVED_CHATS_EPOCH_KEY);
+// A clear requested in this tab whose locked callback has not
+// run yet. The epoch only changes when that callback runs, so a
+// save submitted after the click -- a new match and message
+// arriving while the archive lock is occupied -- still carries
+// the old epoch and would look exactly like a pre-clear
+// snapshot to the epoch check in writeSavedChat. Recording
+// which chats and messages already existed at click time lets
+// that check tell the two apart: messages that arrived after
+// the click are a new save and are kept, while the recorded
+// ones belong to the cleared archive and stay rejected.
+interface PendingSavedChatsClear {
+  epochBefore: string | null;
+  existingChatIds: Set<string>;
+  // Identity counts of the messages on screen and in the
+  // ended-replay buffer at click time, by server id and by the
+  // sender/text/time fallback, so a repeated text is counted
+  // with multiplicity instead of collapsing into one entry.
+  existingMessages: Map<string, number>;
+}
+let pendingSavedChatsClear: PendingSavedChatsClear | null = null;
 // The saved-chat archive is one localStorage value that every
 // tab reads, merges into, and rewrites whole, so each
 // read-merge-write must be atomic across tabs and take its turn
@@ -2214,6 +2234,80 @@ function runSavedChatsWrite<T>(
 }
 
 /**
+ * Record what a clear requested now is about to delete: every
+ * chat already saved, cached, on screen, or retained for
+ * replay, and the messages those last two hold. A second clear
+ * requested while the first is still queued unions into the
+ * first record, because both deletes are still ahead of any
+ * save submitted after either click.
+ */
+function capturePendingSavedChatsClear(
+  previous: PendingSavedChatsClear | null
+): PendingSavedChatsClear {
+  const existingChatIds = new Set(previous?.existingChatIds);
+  for (const chat of savedChats) existingChatIds.add(chat.chatId);
+  for (const chatId of unsavedChats.keys()) existingChatIds.add(chatId);
+  if (state.chatId) existingChatIds.add(state.chatId);
+  if (endedReplay) existingChatIds.add(endedReplay.chatId);
+  const existingMessages = new Map(previous?.existingMessages);
+  const record = (messages: SavedChatMessage[]): void => {
+    for (const message of messages) {
+      const fallback = JSON.stringify([
+        message.from,
+        message.text,
+        message.createdAt
+      ]);
+      existingMessages.set(fallback, (existingMessages.get(fallback) ?? 0) + 1);
+      if (message.id) {
+        const byId = `id:${message.id}`;
+        existingMessages.set(byId, (existingMessages.get(byId) ?? 0) + 1);
+      }
+    }
+  };
+  record(toSavedMessages(state.messages));
+  if (endedReplay) record(toSavedMessages(endedReplay.messages));
+  return {
+    epochBefore: previous?.epochBefore ?? savedChatsEpoch,
+    existingChatIds,
+    existingMessages
+  };
+}
+
+/**
+ * The part of `messages` that arrived after a clear was
+ * requested: everything the clear record does not already
+ * account for. A message with a server id the record does not
+ * hold is new even when its text and time repeat an older one;
+ * a message without an id matches the record by sender, text,
+ * and time, counted with multiplicity.
+ */
+function messagesAfterClear(
+  messages: SavedChatMessage[],
+  clear: PendingSavedChatsClear
+): SavedChatMessage[] {
+  const remaining = new Map(clear.existingMessages);
+  return messages.filter((message) => {
+    const fallback = JSON.stringify([
+      message.from,
+      message.text,
+      message.createdAt
+    ]);
+    if (message.id) {
+      const byId = `id:${message.id}`;
+      if ((remaining.get(byId) ?? 0) === 0) return true;
+      remaining.set(byId, remaining.get(byId)! - 1);
+      if ((remaining.get(fallback) ?? 0) > 0) {
+        remaining.set(fallback, remaining.get(fallback)! - 1);
+      }
+      return false;
+    }
+    if ((remaining.get(fallback) ?? 0) === 0) return true;
+    remaining.set(fallback, remaining.get(fallback)! - 1);
+    return false;
+  });
+}
+
+/**
  * Write one chat into the saved archive. Resolves true only when
  * the transcript is durably stored -- written under the cross-tab
  * lock, still present after archive trimming, and verified by
@@ -2231,17 +2325,34 @@ function runSavedChatsWrite<T>(
  * the locked callback runs, so checking the epoch only before
  * queueing would let the stale snapshot restore the cleared
  * prefix. The epoch is therefore re-read inside the lock and
- * a mismatched snapshot is rejected outright.
+ * a mismatched snapshot is rejected outright -- unless it was
+ * submitted after a clear requested in this tab, in which case
+ * only its pre-clear messages are rejected and the messages
+ * that arrived after the click are stored in the new epoch,
+ * so a new chat that started while the clear was still queued
+ * is not discarded with the old archive. A replay snapshot for
+ * a chat that already existed at click time is rejected whole:
+ * its chunks are cleared history arriving late, not new saves.
  */
 function writeSavedChat(
   chatId: string,
   messages: SavedChatMessage[],
   ended: boolean,
-  capturedEpoch: string | null
+  capturedEpoch: string | null,
+  replay = false
 ): Promise<boolean> {
   if (!state.settings.saveChats || messages.length === 0) {
     return Promise.resolve(true);
   }
+  // Captured at submit time, before queueing: a clear already
+  // requested in this tab runs ahead of this write in lock
+  // order, and this record is what separates the messages that
+  // arrived after that request from the cleared ones.
+  const clearAtSubmit =
+    pendingSavedChatsClear &&
+    capturedEpoch === pendingSavedChatsClear.epochBefore
+      ? pendingSavedChatsClear
+      : null;
   return runSavedChatsWrite((crossTabLocked) => {
     // Saving may have been turned off while this write queued
     // behind another tab's; honour that instead of storing a
@@ -2256,12 +2367,43 @@ function writeSavedChat(
     const currentEpoch = readStorage(SAVED_CHATS_EPOCH_KEY);
     if (currentEpoch !== capturedEpoch) {
       savedChatsEpoch = currentEpoch;
-      unsavedChats.clear();
-      endedReplay = null;
+      // Cached entries and a retained replay buffer from before
+      // the clear are dropped; ones for a chat that only
+      // started after the clear was requested belong to the new
+      // epoch and are kept, retagged so later writes merge them.
+      for (const [savedId, cached] of [...unsavedChats]) {
+        if (!clearAtSubmit || clearAtSubmit.existingChatIds.has(savedId)) {
+          unsavedChats.delete(savedId);
+        } else {
+          unsavedChats.set(savedId, {
+            entry: cached.entry,
+            epoch: currentEpoch
+          });
+        }
+      }
+      if (
+        !clearAtSubmit ||
+        !endedReplay ||
+        clearAtSubmit.existingChatIds.has(endedReplay.chatId)
+      ) {
+        endedReplay = null;
+      }
       savedChats = loadSavedChats();
-      return false;
+      if (
+        !clearAtSubmit ||
+        (replay && clearAtSubmit.existingChatIds.has(chatId))
+      ) {
+        return false;
+      }
+      // Submitted after the clear was requested in this tab:
+      // keep only the messages that arrived after the click
+      // and store those in the new epoch below. Nothing left
+      // means the snapshot was cleared history only.
+      messages = messagesAfterClear(messages, clearAtSubmit);
+      if (messages.length === 0) return false;
+    } else {
+      savedChatsEpoch = currentEpoch;
     }
-    savedChatsEpoch = currentEpoch;
     // Cached entries from before a clear must not come back with
     // this write either; only entries captured in the current
     // epoch may merge into the archive.
@@ -2414,7 +2556,7 @@ function mergeEndedReplayChunk(
   // clear queued ahead of this write lands first, writeSavedChat
   // rejects the snapshot inside the lock instead of restoring
   // the cleared prefix, and the chunk stays unacknowledged.
-  return writeSavedChat(message.chatId, snapshot, true, savedChatsEpoch);
+  return writeSavedChat(message.chatId, snapshot, true, savedChatsEpoch, true);
 }
 
 function renderSavedChats(): void {
@@ -2702,6 +2844,13 @@ function onRedeemBackupCode(): void {
 }
 
 function onClearSavedChats(): void {
+  // Record what exists at click time before queueing, so a
+  // save submitted after the click but before the locked
+  // callback runs -- a new match and message while the lock is
+  // occupied -- is recognised as a new save instead of being
+  // rejected with the cleared snapshots (see writeSavedChat).
+  const clearRequest = capturePendingSavedChatsClear(pendingSavedChatsClear);
+  pendingSavedChatsClear = clearRequest;
   // Drop the ended-replay buffer at click time, before the
   // clear is queued: a chunk arriving after the click but
   // before the locked callback runs would otherwise merge into
@@ -2721,30 +2870,49 @@ function onClearSavedChats(): void {
   // resurrection.
   refs.savedChatsStatus.textContent = "";
   void runSavedChatsWrite(() => {
-    const nextEpoch = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    // The new epoch is what tells other tabs to drop their
-    // pre-clear caches. If it cannot be stored (for example a
-    // full localStorage), removing the archive anyway would
-    // leave those tabs on the old epoch, free to merge cleared
-    // messages back in, so abort the clear and keep the archive
-    // until the epoch write can succeed.
-    if (
-      !writeStorage(SAVED_CHATS_EPOCH_KEY, nextEpoch) ||
-      readStorage(SAVED_CHATS_EPOCH_KEY) !== nextEpoch
-    ) {
-      return false;
+    try {
+      const nextEpoch = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      // The new epoch is what tells other tabs to drop their
+      // pre-clear caches. If it cannot be stored (for example a
+      // full localStorage), removing the archive anyway would
+      // leave those tabs on the old epoch, free to merge cleared
+      // messages back in, so abort the clear and keep the archive
+      // until the epoch write can succeed.
+      if (
+        !writeStorage(SAVED_CHATS_EPOCH_KEY, nextEpoch) ||
+        readStorage(SAVED_CHATS_EPOCH_KEY) !== nextEpoch
+      ) {
+        return false;
+      }
+      savedChatsEpoch = nextEpoch;
+      // Cached entries for chats that existed at click time are
+      // cleared with the archive; an entry for a chat that only
+      // started after the click belongs to the new epoch.
+      for (const [savedId, cached] of [...unsavedChats]) {
+        if (clearRequest.existingChatIds.has(savedId)) {
+          unsavedChats.delete(savedId);
+        } else {
+          unsavedChats.set(savedId, { entry: cached.entry, epoch: nextEpoch });
+        }
+      }
+      removeStorage(SAVED_CHATS_KEY);
+      if (readStorage(SAVED_CHATS_KEY) !== null) {
+        // The epoch moved but the archive itself is still stored;
+        // show what is actually there instead of an empty list.
+        savedChats = loadSavedChats();
+        return false;
+      }
+      savedChats = [];
+      return true;
+    } finally {
+      // Saves queued behind this clear captured the record at
+      // submit time; saves submitted from now on carry the new
+      // epoch and need no record. A second clear still queued
+      // keeps its own record.
+      if (pendingSavedChatsClear === clearRequest) {
+        pendingSavedChatsClear = null;
+      }
     }
-    savedChatsEpoch = nextEpoch;
-    unsavedChats.clear();
-    removeStorage(SAVED_CHATS_KEY);
-    if (readStorage(SAVED_CHATS_KEY) !== null) {
-      // The epoch moved but the archive itself is still stored;
-      // show what is actually there instead of an empty list.
-      savedChats = loadSavedChats();
-      return false;
-    }
-    savedChats = [];
-    return true;
   }).then((cleared) => {
     renderSavedChats();
     refs.savedChatsStatus.textContent = cleared

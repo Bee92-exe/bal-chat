@@ -33,6 +33,10 @@ interface SavedChatMessage {
   // into an existing archive can tell the same message apart
   // from a repeated text. Absent in archives saved before this.
   id?: string;
+  // Server sequence within the chat when known, so the archive
+  // keeps the displayed order even if the server clock stepped
+  // backward between messages. Absent in older archives.
+  seq?: number;
 }
 
 interface SavedChatEntry {
@@ -1791,8 +1795,80 @@ function toSavedMessages(messages: UiMessage[]): SavedChatMessage[] {
       from: entry.from,
       text: entry.text,
       createdAt: entry.createdAt,
-      ...(entry.serverId ? { id: entry.serverId } : {})
+      ...(entry.serverId ? { id: entry.serverId } : {}),
+      ...(entry.seq !== undefined && Number.isFinite(entry.seq)
+        ? { seq: entry.seq }
+        : {})
     }));
+}
+
+/** A usable server sequence, or undefined for a legacy message. */
+function savedSeq(message: SavedChatMessage): number | undefined {
+  return typeof message.seq === "number" && Number.isFinite(message.seq)
+    ? message.seq
+    : undefined;
+}
+
+/**
+ * Index saved messages for one-to-one matching in linear time:
+ * queues by server id, and counted fallback queues by sender,
+ * text, and time for legacy messages without an id, so a
+ * repeated text is matched with multiplicity instead of being
+ * collapsed. Each stored message can be taken at most once,
+ * whichever queue reaches it first. Ordinary saves carry the
+ * full transcript, so rescanning the archive for every message
+ * would make each live save quadratic in the chat length.
+ */
+function indexSavedMessages(messages: SavedChatMessage[]): {
+  takeById: (id: string) => number;
+  takeFallback: (message: SavedChatMessage, idlessOnly: boolean) => number;
+} {
+  const matched = new Set<number>();
+  const byId = new Map<string, number[]>();
+  const fallbackAll = new Map<string, number[]>();
+  const fallbackIdless = new Map<string, number[]>();
+  const enqueue = (
+    queues: Map<string, number[]>,
+    key: string,
+    index: number
+  ): void => {
+    const queue = queues.get(key);
+    if (queue) queue.push(index);
+    else queues.set(key, [index]);
+  };
+  messages.forEach((message, index) => {
+    if (message.id) enqueue(byId, message.id, index);
+    const key = JSON.stringify([message.from, message.text, message.createdAt]);
+    enqueue(fallbackAll, key, index);
+    if (!message.id) enqueue(fallbackIdless, key, index);
+  });
+  // Queues are consumed from the front by position, not shift(),
+  // so taking stays constant time however long the queue is.
+  const positions = new Map<number[], number>();
+  const take = (queue: number[] | undefined): number => {
+    if (!queue) return -1;
+    let position = positions.get(queue) ?? 0;
+    while (position < queue.length && matched.has(queue[position]!)) {
+      position += 1;
+    }
+    if (position >= queue.length) {
+      positions.set(queue, position);
+      return -1;
+    }
+    const index = queue[position]!;
+    positions.set(queue, position + 1);
+    matched.add(index);
+    return index;
+  };
+  return {
+    takeById: (id) => take(byId.get(id)),
+    takeFallback: (message, idlessOnly) =>
+      take(
+        (idlessOnly ? fallbackIdless : fallbackAll).get(
+          JSON.stringify([message.from, message.text, message.createdAt])
+        )
+      )
+  };
 }
 
 /**
@@ -1801,38 +1877,56 @@ function toSavedMessages(messages: UiMessage[]): SavedChatMessage[] {
  * messages received while chunks were still arriving are kept.
  * The same message is recognised by server id when both sides
  * have one, otherwise by sender, text, and time, counted with
- * multiplicity so a repeated text is not collapsed.
+ * multiplicity so a repeated text is not collapsed. The merged
+ * archive keeps server sequence order, so a backward server
+ * clock step cannot reorder it; legacy messages without a
+ * sequence keep their relative order after the sequenced ones,
+ * matching how the live transcript sorts.
  */
 function mergeSavedMessages(
   existing: SavedChatMessage[],
   incoming: SavedChatMessage[]
 ): SavedChatMessage[] {
   const result = existing.map((message) => ({ ...message }));
-  const matched = new Set<number>();
+  const index = indexSavedMessages(result);
   for (const message of incoming) {
-    const index = result.findIndex((candidate, candidateIndex) => {
-      if (matched.has(candidateIndex)) return false;
-      if (message.id && candidate.id) return candidate.id === message.id;
-      return (
-        candidate.from === message.from &&
-        candidate.text === message.text &&
-        candidate.createdAt === message.createdAt
-      );
-    });
-    if (index >= 0) {
-      matched.add(index);
-      if (message.id && !result[index]!.id) result[index]!.id = message.id;
+    // A message with an id may still be the legacy copy saved
+    // before ids were kept, so fall back to an idless match;
+    // a stored message with a different id is a different one.
+    const matchedIndex = message.id
+      ? index.takeById(message.id)
+      : index.takeFallback(message, false);
+    const found =
+      matchedIndex >= 0
+        ? matchedIndex
+        : message.id
+          ? index.takeFallback(message, true)
+          : -1;
+    if (found >= 0) {
+      const kept = result[found]!;
+      if (message.id && !kept.id) kept.id = message.id;
+      if (savedSeq(kept) === undefined && savedSeq(message) !== undefined) {
+        kept.seq = message.seq;
+      }
     } else {
       result.push({ ...message });
     }
   }
   return result
-    .map((message, index) => ({ message, index }))
-    .sort(
-      (left, right) =>
+    .map((message, position) => ({ message, position }))
+    .sort((left, right) => {
+      const leftSeq = savedSeq(left.message);
+      const rightSeq = savedSeq(right.message);
+      if (leftSeq !== undefined && rightSeq !== undefined) {
+        return leftSeq - rightSeq || left.position - right.position;
+      }
+      if (leftSeq !== undefined) return -1;
+      if (rightSeq !== undefined) return 1;
+      return (
         left.message.createdAt - right.message.createdAt ||
-        left.index - right.index
-    )
+        left.position - right.position
+      );
+    })
     .map(({ message }) => message);
 }
 
@@ -1854,21 +1948,12 @@ function archiveContains(
   stored: SavedChatEntry,
   entry: SavedChatEntry
 ): boolean {
-  const matched = new Set<number>();
-  return entry.messages.every((message) => {
-    const index = stored.messages.findIndex((candidate, candidateIndex) => {
-      if (matched.has(candidateIndex)) return false;
-      if (message.id) return candidate.id === message.id;
-      return (
-        candidate.from === message.from &&
-        candidate.text === message.text &&
-        candidate.createdAt === message.createdAt
-      );
-    });
-    if (index < 0) return false;
-    matched.add(index);
-    return true;
-  });
+  const index = indexSavedMessages(stored.messages);
+  return entry.messages.every((message) =>
+    message.id
+      ? index.takeById(message.id) >= 0
+      : index.takeFallback(message, false) >= 0
+  );
 }
 
 /**

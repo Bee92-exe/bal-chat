@@ -1872,6 +1872,56 @@ function indexSavedMessages(messages: SavedChatMessage[]): {
 }
 
 /**
+ * Order key for every position in one saved list, in server
+ * sequence space: a sequenced message keys by its sequence, and
+ * a run of legacy messages without one keys between the
+ * sequenced neighbours it sits between in the list, before the
+ * first of them, or after the last, keeping its relative order.
+ * A legacy prefix the replay window no longer reaches therefore
+ * stays at the front instead of moving behind every sequenced
+ * message. With no sequenced message in the list at all there
+ * is no anchor and every key is undefined.
+ */
+function savedOrderKeys(
+  seqs: ReadonlyArray<number | undefined>
+): Array<number | undefined> {
+  const keys: Array<number | undefined> = [...seqs];
+  let start = 0;
+  while (start < seqs.length) {
+    if (seqs[start] !== undefined) {
+      start += 1;
+      continue;
+    }
+    let end = start;
+    while (end < seqs.length && seqs[end] === undefined) end += 1;
+    const previousSeq = start > 0 ? seqs[start - 1] : undefined;
+    const nextSeq = end < seqs.length ? seqs[end] : undefined;
+    const count = end - start;
+    for (let offset = 0; offset < count; offset += 1) {
+      if (previousSeq !== undefined && nextSeq !== undefined) {
+        const fraction = (offset + 1) / (count + 1);
+        // Neighbours out of sequence order (a backward server
+        // clock step left the list in time order) still bound
+        // the run, but interpolating towards the smaller
+        // sequence would reverse the run itself, so key around
+        // the midpoint in list order instead.
+        keys[start + offset] =
+          nextSeq > previousSeq
+            ? previousSeq + (nextSeq - previousSeq) * fraction
+            : (previousSeq + nextSeq) / 2 +
+              (fraction - 0.5) * Math.min(1, previousSeq - nextSeq);
+      } else if (nextSeq !== undefined) {
+        keys[start + offset] = nextSeq - (count - offset);
+      } else if (previousSeq !== undefined) {
+        keys[start + offset] = previousSeq + offset + 1;
+      }
+    }
+    start = end;
+  }
+  return keys;
+}
+
+/**
  * Union of an existing archive and newly received messages, so a
  * partial replay never replaces a fuller archive and live
  * messages received while chunks were still arriving are kept.
@@ -1880,8 +1930,9 @@ function indexSavedMessages(messages: SavedChatMessage[]): {
  * multiplicity so a repeated text is not collapsed. The merged
  * archive keeps server sequence order, so a backward server
  * clock step cannot reorder it; legacy messages without a
- * sequence keep their relative order after the sequenced ones,
- * matching how the live transcript sorts.
+ * sequence keep the position they held relative to the
+ * sequenced messages around them, in whichever list they came
+ * from, instead of moving behind every sequenced message.
  */
 function mergeSavedMessages(
   existing: SavedChatMessage[],
@@ -1889,7 +1940,13 @@ function mergeSavedMessages(
 ): SavedChatMessage[] {
   const result = existing.map((message) => ({ ...message }));
   const index = indexSavedMessages(result);
-  for (const message of incoming) {
+  // Where each incoming message landed in the result, or -1 when
+  // it was appended as a new message, and the incoming position
+  // of every appended message, so its order key can come from
+  // its neighbours in the incoming list.
+  const incomingMatch: number[] = [];
+  const incomingPositionOf = new Map<number, number>();
+  incoming.forEach((message, incomingPosition) => {
     // A message with an id may still be the legacy copy saved
     // before ids were kept, so fall back to an idless match;
     // a stored message with a different id is a different one.
@@ -1908,20 +1965,123 @@ function mergeSavedMessages(
       if (savedSeq(kept) === undefined && savedSeq(message) !== undefined) {
         kept.seq = message.seq;
       }
+      incomingMatch.push(found);
     } else {
+      incomingMatch.push(-1);
+      incomingPositionOf.set(result.length, incomingPosition);
       result.push({ ...message });
     }
-  }
-  return result
-    .map((message, position) => ({ message, position }))
-    .sort((left, right) => {
-      const leftSeq = savedSeq(left.message);
-      const rightSeq = savedSeq(right.message);
-      if (leftSeq !== undefined && rightSeq !== undefined) {
-        return leftSeq - rightSeq || left.position - right.position;
+  });
+  // Keys are taken after matching, so a legacy copy the replay
+  // just gave a sequence anchors the legacy messages around it.
+  // An appended message keys from the incoming list, where a
+  // matched neighbour anchors it by the sequence either copy
+  // carries.
+  const existingKeys = savedOrderKeys(
+    existing.map((_, position) => savedSeq(result[position]!))
+  );
+  const incomingKeys = savedOrderKeys(
+    incoming.map((message, incomingPosition) => {
+      const matched = incomingMatch[incomingPosition]!;
+      return matched >= 0
+        ? (savedSeq(result[matched]!) ?? savedSeq(message))
+        : savedSeq(message);
+    })
+  );
+  const keyed = result.map((message, position) => {
+    const incomingPosition = incomingPositionOf.get(position);
+    return {
+      message,
+      position,
+      key:
+        incomingPosition === undefined
+          ? existingKeys[position]
+          : incomingKeys[incomingPosition]
+    };
+  });
+  // A list with no sequenced message at all gives its messages
+  // no key. When the other list anchored some, place the
+  // unkeyed ones by their saved time among the anchored ones,
+  // the only ordering a legacy list carries; with no anchor
+  // anywhere they simply sort by that time below.
+  const anchored = keyed.filter((entry) => entry.key !== undefined);
+  if (anchored.length > 0 && anchored.length < keyed.length) {
+    const byTime = [...anchored].sort(
+      (left, right) =>
+        left.message.createdAt - right.message.createdAt ||
+        left.key! - right.key! ||
+        left.position - right.position
+    );
+    const firstTime = byTime[0]!.message.createdAt;
+    const lastTime = byTime[byTime.length - 1]!.message.createdAt;
+    let minKey = anchored[0]!.key!;
+    let maxKey = minKey;
+    for (const entry of anchored) {
+      if (entry.key! < minKey) minKey = entry.key!;
+      if (entry.key! > maxKey) maxKey = entry.key!;
+    }
+    const unkeyed = keyed
+      .filter((entry) => entry.key === undefined)
+      .sort(
+        (left, right) =>
+          left.message.createdAt - right.message.createdAt ||
+          left.position - right.position
+      );
+    const beforeCount = unkeyed.filter(
+      (entry) => entry.message.createdAt < firstTime
+    ).length;
+    let beforeSeen = 0;
+    let afterSeen = 0;
+    for (const entry of unkeyed) {
+      const time = entry.message.createdAt;
+      if (time < firstTime) {
+        entry.key = minKey - (beforeCount - beforeSeen);
+        beforeSeen += 1;
+      } else if (time > lastTime) {
+        afterSeen += 1;
+        entry.key = maxKey + afterSeen;
+      } else {
+        // Binary search for the anchored neighbours in time, so
+        // placing many unkeyed messages stays linearithmic.
+        let low = 0;
+        let high = byTime.length;
+        while (low < high) {
+          const middle = (low + high) >> 1;
+          if (byTime[middle]!.message.createdAt <= time) low = middle + 1;
+          else high = middle;
+        }
+        const before = byTime[low - 1]!;
+        const after = byTime[low];
+        if (!after) {
+          entry.key = before.key;
+        } else {
+          const fraction =
+            (time - before.message.createdAt) /
+            (after.message.createdAt - before.message.createdAt);
+          entry.key =
+            after.key! > before.key!
+              ? before.key! + (after.key! - before.key!) * fraction
+              : (before.key! + after.key!) / 2 +
+                (fraction - 0.5) *
+                  Math.min(1, before.key! - after.key!);
+        }
       }
-      if (leftSeq !== undefined) return -1;
-      if (rightSeq !== undefined) return 1;
+    }
+  }
+  return keyed
+    .sort((left, right) => {
+      if (left.key !== undefined && right.key !== undefined) {
+        const bothSequenced =
+          savedSeq(left.message) !== undefined &&
+          savedSeq(right.message) !== undefined;
+        return (
+          left.key - right.key ||
+          (bothSequenced
+            ? left.position - right.position
+            : left.message.createdAt - right.message.createdAt ||
+              left.position - right.position)
+        );
+      }
       return (
         left.message.createdAt - right.message.createdAt ||
         left.position - right.position

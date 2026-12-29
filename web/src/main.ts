@@ -822,7 +822,15 @@ function onResumed(message: Extract<ServerMessage, { type: "resumed" }>): void {
   state.partnerPresent = wasEnded ? false : message.partnerPresent;
   state.chatEnded = wasEnded;
   state.endedReason = endedReason;
-  state.partnerTyping = false;
+  // A continuation chunk only completes the replay; a typing
+  // notification that arrived between chunks is still live, and
+  // the next one is throttled, so clearing it here would hide
+  // the indicator while the partner is still typing. A fresh
+  // resume, an ended chat, or an absent partner clears it.
+  state.partnerTyping =
+    continuation && !wasEnded && message.partnerPresent
+      ? state.partnerTyping
+      : false;
   state.messages = sortMessages([...historyItems, ...leftovers]);
   if (!keepLocal) state.notice = "";
   if (!continuation) {
@@ -2143,6 +2151,10 @@ function dropPreClearUnsavedChats(): void {
   if (current === savedChatsEpoch) return;
   savedChatsEpoch = current;
   unsavedChats.clear();
+  // The retained ended-replay buffer is pre-clear too: its next
+  // chunk would merge into it and store the cleared transcript
+  // again. Chunks arriving after the clear start a new buffer.
+  endedReplay = null;
 }
 
 /**
@@ -2340,6 +2352,10 @@ function persistCurrentChat(ended: boolean): Promise<boolean> {
 function mergeEndedReplayChunk(
   message: Extract<ServerMessage, { type: "resumed" }>
 ): Promise<boolean> {
+  // Another tab may have cleared the archive since the buffer
+  // was retained; learn that before merging, or this chunk's
+  // snapshot would carry the pre-clear messages back in.
+  dropPreClearUnsavedChats();
   if (!endedReplay || endedReplay.chatId !== message.chatId) {
     endedReplay = { chatId: message.chatId, messages: [] };
   }
@@ -2654,6 +2670,14 @@ function onRedeemBackupCode(): void {
 }
 
 function onClearSavedChats(): void {
+  // Drop the ended-replay buffer at click time, before the
+  // clear is queued: a chunk arriving after the click but
+  // before the locked callback runs would otherwise merge into
+  // the pre-clear buffer and queue a snapshot, after the clear,
+  // that restores the cleared transcript. Writes queued before
+  // the click requested the lock first and are removed by the
+  // clear; chunks after the click start a new buffer.
+  endedReplay = null;
   // Clear under the same cross-tab lock as the archive writes,
   // requested in call order: writes submitted before the clear
   // land first and are discarded by it, and another tab's write
@@ -2782,6 +2806,7 @@ window.addEventListener("storage", (event) => {
     // example by an older tab: the fallback cache must not
     // resurrect it on the next write either.
     unsavedChats.clear();
+    endedReplay = null;
     savedChats = [];
     if (refs.settingsDialog.open) renderSavedChats();
     return;

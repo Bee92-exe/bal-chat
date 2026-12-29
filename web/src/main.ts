@@ -210,6 +210,7 @@ const refs = {
   backupStatus: byId<HTMLParagraphElement>("backupStatus"),
   savedChats: byId<HTMLDivElement>("savedChats"),
   clearChatsBtn: byId<HTMLButtonElement>("clearChatsBtn"),
+  savedChatsStatus: byId<HTMLParagraphElement>("savedChatsStatus"),
   netStatus: byId<HTMLSpanElement>("netStatus"),
   netLabel: byId<HTMLSpanElement>("netLabel"),
   headerOnline: byId<HTMLSpanElement>("headerOnline"),
@@ -2222,12 +2223,21 @@ function runSavedChatsWrite<T>(
  * survive, or when the write could not be made atomic across
  * tabs; the entry is then kept in memory for this page, and a
  * replay chunk must not be acknowledged to the server, whose
- * retained copy stays recoverable on the next hello.
+ * retained copy stays recoverable on the next hello. It also
+ * resolves false, without keeping the entry, when the snapshot
+ * predates a clear: `capturedEpoch` is the archive epoch at the
+ * moment the caller captured `messages`, and a clear that was
+ * already queued ahead of this write changes the epoch before
+ * the locked callback runs, so checking the epoch only before
+ * queueing would let the stale snapshot restore the cleared
+ * prefix. The epoch is therefore re-read inside the lock and
+ * a mismatched snapshot is rejected outright.
  */
 function writeSavedChat(
   chatId: string,
   messages: SavedChatMessage[],
-  ended: boolean
+  ended: boolean,
+  capturedEpoch: string | null
 ): Promise<boolean> {
   if (!state.settings.saveChats || messages.length === 0) {
     return Promise.resolve(true);
@@ -2237,10 +2247,27 @@ function writeSavedChat(
     // behind another tab's; honour that instead of storing a
     // transcript the user just opted out of keeping.
     if (!state.settings.saveChats) return true;
-    // Another tab may have cleared the archive while this write
-    // waited for the lock: cached entries from before that clear
-    // must not come back with it.
-    dropPreClearUnsavedChats();
+    // A clear may have landed while this write waited for the
+    // lock, including one queued ahead of it before the caller
+    // captured the snapshot: the snapshot then belongs to the
+    // cleared epoch and storing it would resurrect cleared
+    // messages. Reject it without caching it, so a replay chunk
+    // stays unacknowledged and recoverable from the server.
+    const currentEpoch = readStorage(SAVED_CHATS_EPOCH_KEY);
+    if (currentEpoch !== capturedEpoch) {
+      savedChatsEpoch = currentEpoch;
+      unsavedChats.clear();
+      endedReplay = null;
+      savedChats = loadSavedChats();
+      return false;
+    }
+    savedChatsEpoch = currentEpoch;
+    // Cached entries from before a clear must not come back with
+    // this write either; only entries captured in the current
+    // epoch may merge into the archive.
+    for (const [savedId, cached] of [...unsavedChats]) {
+      if (cached.epoch !== currentEpoch) unsavedChats.delete(savedId);
+    }
     // Read the latest archive inside the lock, so another tab's
     // saved chats are kept and cannot be overwritten by a stale
     // copy this tab read earlier. Cached entries merge into the
@@ -2339,7 +2366,8 @@ function persistCurrentChat(ended: boolean): Promise<boolean> {
   return writeSavedChat(
     state.chatId,
     toSavedMessages(state.messages),
-    ended
+    ended,
+    savedChatsEpoch
   );
 }
 
@@ -2382,7 +2410,11 @@ function mergeEndedReplayChunk(
   endedReplay.messages = sortMessages(endedReplay.messages);
   const snapshot = toSavedMessages(endedReplay.messages);
   if (!message.moreHistory) endedReplay = null;
-  return writeSavedChat(message.chatId, snapshot, true);
+  // Tag the snapshot with the epoch it was captured in: if a
+  // clear queued ahead of this write lands first, writeSavedChat
+  // rejects the snapshot inside the lock instead of restoring
+  // the cleared prefix, and the chunk stays unacknowledged.
+  return writeSavedChat(message.chatId, snapshot, true, savedChatsEpoch);
 }
 
 function renderSavedChats(): void {
@@ -2687,13 +2719,38 @@ function onClearSavedChats(): void {
   // back on its next write. A write submitted after the clear
   // may still store its chat; that is a new save, not a
   // resurrection.
+  refs.savedChatsStatus.textContent = "";
   void runSavedChatsWrite(() => {
-    savedChatsEpoch = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    writeStorage(SAVED_CHATS_EPOCH_KEY, savedChatsEpoch);
-    savedChats = [];
+    const nextEpoch = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    // The new epoch is what tells other tabs to drop their
+    // pre-clear caches. If it cannot be stored (for example a
+    // full localStorage), removing the archive anyway would
+    // leave those tabs on the old epoch, free to merge cleared
+    // messages back in, so abort the clear and keep the archive
+    // until the epoch write can succeed.
+    if (
+      !writeStorage(SAVED_CHATS_EPOCH_KEY, nextEpoch) ||
+      readStorage(SAVED_CHATS_EPOCH_KEY) !== nextEpoch
+    ) {
+      return false;
+    }
+    savedChatsEpoch = nextEpoch;
     unsavedChats.clear();
     removeStorage(SAVED_CHATS_KEY);
-  }).then(() => renderSavedChats());
+    if (readStorage(SAVED_CHATS_KEY) !== null) {
+      // The epoch moved but the archive itself is still stored;
+      // show what is actually there instead of an empty list.
+      savedChats = loadSavedChats();
+      return false;
+    }
+    savedChats = [];
+    return true;
+  }).then((cleared) => {
+    renderSavedChats();
+    refs.savedChatsStatus.textContent = cleared
+      ? ""
+      : "Saved chats could not be cleared because browser storage is full or blocked. Nothing was deleted; free up space and try again.";
+  });
 }
 
 // --- Config and boot --------------------------------------------------------
@@ -2735,6 +2792,7 @@ refs.logoutOthersBtn.addEventListener("click", () => {
 });
 refs.settingsBtn.addEventListener("click", () => {
   refs.backupStatus.textContent = "";
+  refs.savedChatsStatus.textContent = "";
   renderSettingsForm();
   renderSavedChats();
   refs.settingsDialog.showModal();

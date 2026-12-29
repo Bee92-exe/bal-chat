@@ -2372,7 +2372,14 @@ function messagesAfterClear(
  * already existed at click time are rejected even when their
  * chunk arrived after the click: they are cleared history
  * arriving late, not new saves, while live messages in the
- * same snapshot that arrived after the click are kept.
+ * same snapshot that arrived after the click are kept. That
+ * filter cannot tell cleared history from a partner message
+ * sent after the click while this page was disconnected, so
+ * when it removes any replayed message the write still stores
+ * what remains but resolves false: the chunk stays
+ * unacknowledged and the server keeps its retained copy
+ * recoverable until expiry, instead of releasing a message
+ * that exists only on screen.
  */
 function writeSavedChat(
   chatId: string,
@@ -2394,6 +2401,9 @@ function writeSavedChat(
       ? pendingSavedChatsClear
       : null;
   return runSavedChatsWrite((crossTabLocked) => {
+    // Set when the cleared-history filter below removes a
+    // replayed message from this snapshot; see the doc comment.
+    let omittedReplayMessages = false;
     // Saving may have been turned off while this write queued
     // behind another tab's; honour that instead of storing a
     // transcript the user just opted out of keeping.
@@ -2449,12 +2459,18 @@ function writeSavedChat(
       // cleared history only, and returning false keeps a
       // replay chunk unacknowledged and recoverable.
       if (clearAtSubmit.existingChatIds.has(chatId)) {
+        const beforeFilter = messages.length;
         messages = messages.filter(
           (message) =>
             !message.id ||
             !replayedIds.has(message.id) ||
             clearAtSubmit.liveMessageIds.has(message.id)
         );
+        // A removed replayed message may have been sent after
+        // the click while disconnected rather than being
+        // cleared history; it is not stored below, so this
+        // write must not let its chunk be acknowledged.
+        omittedReplayMessages = messages.length < beforeFilter;
       }
       messages = messagesAfterClear(messages, clearAtSubmit);
       if (messages.length === 0) return false;
@@ -2537,7 +2553,11 @@ function writeSavedChat(
       // Entries that survived trimming are durable now; any the
       // trim dropped stay in memory for a later write.
       for (const item of savedChats) unsavedChats.delete(item.chatId);
-      return true;
+      // The remaining messages are stored, but replayed
+      // messages the cleared-history filter omitted are not:
+      // resolving false keeps the chunk unacknowledged so the
+      // server's retained copy stays recoverable.
+      return !omittedReplayMessages;
     }
     // Not durable: storage rejected it, verification failed, or
     // another tab could still overwrite it with a stale copy.

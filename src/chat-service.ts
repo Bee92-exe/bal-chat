@@ -2512,6 +2512,34 @@ export class ChatService {
       return;
     }
 
+    // Changing seat clears retained replays, which belong to the old
+    // seat. If the still-active chat's replay has chunks that have not
+    // been handed to this socket yet, clearing it would strand the
+    // partial transcript the client already replaced its history with,
+    // while the chat stays open and no replacement replay starts.
+    // Reject before touching credentials or the lock counters, so the
+    // user can retry once the history finishes loading. A replay whose
+    // chunks are all queued on the socket is fine: they arrive ahead of
+    // seat_restored. Ended replays keep the old behaviour, and so does
+    // recovering the seat this session is already on.
+    if (
+      session.seatId !== seat.id &&
+      session.chatId &&
+      session.pendingReplays.some(
+        (pending) =>
+          pending.chatId === session.chatId &&
+          !pending.ended &&
+          pending.nextIndex < pending.chunks.length
+      )
+    ) {
+      this.sendErrorToSession(
+        session,
+        "bad_code",
+        "Wait for this chat's history to finish loading, then try your backup code again."
+      );
+      return;
+    }
+
     // Clear only this session's direct entry. A shared overflow lock may
     // also hold other sessions' failures; deleting it on this success
     // would hand them fresh attempts before expiry. It stays until its

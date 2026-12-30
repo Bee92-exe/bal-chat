@@ -13,7 +13,7 @@ grab it, customise it, and run your own.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Node](https://img.shields.io/badge/node-%3E%3D22-5FA04E)
 ![TypeScript](https://img.shields.io/badge/TypeScript-7-3178C6)
-![Tests](https://img.shields.io/badge/tests-135%20integration-brightgreen)
+![Tests](https://img.shields.io/badge/tests-137%20integration-brightgreen)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-orange.svg)](CONTRIBUTING.md)
 
 [Quick start](#quick-start) ·
@@ -78,7 +78,7 @@ The bundled reference client (optional — the server works with any WebSocket c
 | Real-time | **`ws` 8** (raw WebSocket) | Small JSON protocol on `/ws`; no framework lock-in for clients |
 | Database | **SQLite (WAL)** via `better-sqlite3` | One file, in-place migrations, online backup; no external services |
 | Reference client | **Plain TypeScript + Vite 8**, no framework | Optional UI you can delete or replace; self-hosted fonts |
-| Tests | **Vitest 5** — 135 integration tests | Real HTTP + WebSocket sockets against a temporary SQLite DB |
+| Tests | **Vitest 5** — 137 integration tests | Real HTTP + WebSocket sockets against a temporary SQLite DB |
 | Ops | **Docker / Compose**, backup · restore · load-test scripts | Single container, loopback bind by default, non-root |
 | Tooling | `tsx` for dev/scripts, GitHub Actions CI, Dependabot, CodeQL | Typecheck + tests + build on every PR |
 
@@ -161,7 +161,7 @@ docker compose up --build -d
 # open http://127.0.0.1:3000
 ```
 
-The Compose port binds to loopback only and keeps data in the `bal-chat-data` volume. Set `BAL_CHAT_PORT=3080` if port 3000 is busy, `BAL_CHAT_BIND` to change the host address, and `ADMIN_TOKEN` to turn on `/admin`.
+The Compose port binds to loopback only and keeps data in the `bal-chat-data` volume. Set `BAL_CHAT_PORT=3080` if port 3000 is busy, `BAL_CHAT_BIND` to change the host address, and `ADMIN_TOKEN` to turn on `/admin`. Settings in `.env` are forwarded to the container, including `REPORT_SNAPSHOT_ENABLED`. For extra moderation rules from a file, put `words.txt` in `./moderation-words` (mounted read-only at `/app/moderation-words`) and set `MODERATION_WORDS_FILE=/app/moderation-words/words.txt`.
 
 Without Compose:
 
@@ -365,7 +365,7 @@ digest = sha256(table)              # hex must start with BOT_CHECK_DIFFICULTY z
 | `report` | `chatId`, `category`, `note?`, `includeSnapshot?` | Store a report, end the chat, and block the pair. `category`: `harassment`, `sexual`, `threats`, `spam`, `other`. `note`: up to 500 chars. Send `includeSnapshot: true` to ask for the last 10 messages; the server attaches them only when `REPORT_SNAPSHOT_ENABLED` is on. |
 | `appeal` | `text` | Send one appeal for the current pause (1–500 chars). |
 | `backup_code_create` | — | Make a new backup code for this seat; the old code stops working. |
-| `backup_redeem` | `code` | Move this session to the seat that owns the code. Five bad tries lock tries for one minute. |
+| `backup_redeem` | `code` | Move this session to the seat that owns the code. Five bad tries lock tries for one minute. While the active chat's history is still loading, a different-seat recovery is refused with `bad_code` (not counted as a bad try); retry once loading finishes. |
 | `friend_request` | `chatId` | Ask the partner to be a friend. Mutual requests become a friendship at once. |
 | `friend_respond` | `seatId`, `accept` | Accept or decline a request from that seat. |
 | `friend_remove` | `seatId` | Remove a friend or clear a request. Undo stays possible for 60 seconds. |
@@ -446,7 +446,7 @@ stateDiagram-v2
 - **Appeals.** A paused seat can connect and send one `appeal` per pause. An admin lifts or dismisses it on `/admin`; lifting sends `unbanned`.
 - **Reports.** `report` stores chat id, sessions, seat ids, category, and trimmed note, adds the block, and ends the chat in one transaction. Reports stay 30 days.
 - **Report snapshots.** Off by default. With `REPORT_SNAPSHOT_ENABLED=true`, the report form shows a checkbox. If the reporter ticks it, the server saves the last 10 chat messages with the report as "reporter" and "reported" lines. Only `/admin` reads them. The report stays 30 days; the snapshot text is cleared after 7 days.
-- **Custom words.** Built-in rules live in `src/moderation.ts`. Extra rules come from `MODERATION_WORDS_FILE` at startup and from the admin page (saved as the `moderation_words` setting). Both add to the built-in rules and apply to the next message. The admin page shows the saved list only; file rules stay active too.
+- **Custom words.** Built-in rules live in `src/moderation.ts`. Extra rules come from `MODERATION_WORDS_FILE` at startup and from the admin page (saved as the `moderation_words` setting). Both add to the built-in rules and apply to the next message. The admin page shows the saved list only; file rules stay active too. Each source can hold up to 500 severe and 500 abuse rules, and merging never discards one source for the other.
 - **Blocks.** `block` writes a session block and a seat block. Matching and private invites both refuse blocked pairs; block/report also delete pending invites between the pair.
 - **Safety window.** `report` and `block` stay available for five minutes after a chat ends. A stale or mismatched `chatId` returns `stale_chat` and changes nothing.
 - **Live settings.** `settings` rows override environment defaults on the next message or search, e.g. `INSERT INTO settings (key, value) VALUES ('strike_limit', '2') ON CONFLICT(key) DO UPDATE SET value = excluded.value;`.
@@ -544,7 +544,7 @@ All settings come from environment variables; invalid values stop the server at 
 | `MODERATION_ENABLED` | `true` | Turn the safety rules on or off. |
 | `STRIKE_LIMIT` | `3` | Abuse strikes inside the window that pause a seat (1–20). |
 | `STRIKE_WINDOW_HOURS` | `24` | Window for counting strikes (1–720). |
-| `MODERATION_WORDS_FILE` | empty | Optional path to a text file with extra rules: one per line, `severe: phrase` or `abuse: phrase` (plain line = abuse; `#` starts a comment). Read once at startup. |
+| `MODERATION_WORDS_FILE` | empty | Optional path to a text file with extra rules: one per line, `severe: phrase` or `abuse: phrase` (plain line = abuse; `#` starts a comment). Read once at startup. With Compose, use a container path under `/app/moderation-words` (see Docker above). |
 | `REPORT_SNAPSHOT_ENABLED` | `false` | Let a reporter tick a box to attach the last 10 chat messages to a report. Snapshot text is cleared after 7 days. |
 | `AUTO_PAUSE_REPORTS` | `3` | Reports from different seats that pause a seat (0–20; 0 = off). |
 | `AUTO_PAUSE_WINDOW_HOURS` | `24` | Window for the auto-pause rule (1–168). |
@@ -675,7 +675,7 @@ Keep the MIT notice in [LICENSE](LICENSE) for inherited code and add your own li
 
 ```bash
 npm run typecheck   # server, tests, and web type check
-npm test            # 135 integration tests against a real HTTP + WebSocket server and temp SQLite
+npm test            # 137 integration tests against a real HTTP + WebSocket server and temp SQLite
 npm run build       # compiles the server and builds the reference page into web/dist
 ```
 
@@ -684,7 +684,7 @@ The tests use real sockets and a temporary database; they do not mock the chat s
 The seeded simulation uses a fixed seed set. To replay one seed, run `SIM_SEED=7 npx vitest run tests/simulation.test.ts`.
 
 <details>
-<summary>Test files (20 files, 135 tests)</summary>
+<summary>Test files (20 files, 137 tests)</summary>
 
 | File | Covers |
 | --- | --- |

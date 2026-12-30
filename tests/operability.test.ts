@@ -1,5 +1,5 @@
 import WebSocket, { WebSocketServer } from "ws";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   hasOversizedFrameAllowance,
   hasPendingCredentialClose,
@@ -15,6 +15,46 @@ import {
   TestClient,
   type TestServer
 } from "./helpers.js";
+
+/**
+ * Establish a real backlog synchronously inside the first resumed send
+ * for `chunk`, before that send returns. Corking only after the client
+ * receives the chunk races the server's next-chunk timer (10 ms, no
+ * acknowledgement wait): a continuation can legitimately be handed to
+ * the socket before the backlog exists, which makes assertions about
+ * later chunks (ended flags, seat changes) flaky. With the backlog in
+ * place first, every later chunk attempt waits behind it.
+ */
+function corkAfterFirstResumed(
+  socket: WebSocket,
+  corked: WebSocket[],
+  chunk = 0
+): () => boolean {
+  const originalSend = socket.send.bind(socket);
+  let backlogEstablished = false;
+  socket.send = ((...args: Parameters<WebSocket["send"]>) => {
+    originalSend(...args);
+    if (backlogEstablished || typeof args[0] !== "string") return;
+    let frame: { type?: unknown; chunk?: unknown };
+    try {
+      frame = JSON.parse(args[0]) as { type?: unknown; chunk?: unknown };
+    } catch {
+      return;
+    }
+    if (frame.type !== "resumed" || frame.chunk !== chunk) return;
+    backlogEstablished = true;
+    (socket as unknown as { _socket: { cork(): void } })._socket.cork();
+    corked.push(socket);
+    expect(
+      sendSocket(socket, {
+        type: "error",
+        code: "bad_message",
+        message: "x".repeat(1_200_000)
+      })
+    ).toBe(true);
+  }) as WebSocket["send"];
+  return () => backlogEstablished;
+}
 
 describe("operability", () => {
   let server: TestServer | undefined;
@@ -1930,23 +1970,41 @@ describe("operability", () => {
       (client as unknown as { _socket: { pause(): void } })._socket.pause();
       (serverSocket as unknown as { _socket: { cork(): void } })._socket.cork();
 
-      expect(
-        sendSocket(
-          serverSocket,
-          { type: "error", code: "bad_message", message: "x".repeat(1_200_000) },
-          { oversizedFrameGraceMs: 60_000 }
-        )
-      ).toBe(true);
-      expect(hasOversizedFrameAllowance(serverSocket)).toBe(true);
+      // Call-through timer instrumentation: capture the allowance timer
+      // handle itself, so the close assertion below fails if the
+      // clearTimeout call is removed but the map entry is still deleted.
+      const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+      const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout");
+      try {
+        expect(
+          sendSocket(
+            serverSocket,
+            { type: "error", code: "bad_message", message: "x".repeat(1_200_000) },
+            { oversizedFrameGraceMs: 60_000 }
+          )
+        ).toBe(true);
+        expect(hasOversizedFrameAllowance(serverSocket)).toBe(true);
+        const allowanceCall = setTimeoutSpy.mock.calls.findIndex(
+          (call) => call[1] === 60_000
+        );
+        expect(allowanceCall).toBeGreaterThanOrEqual(0);
+        const allowanceTimer =
+          setTimeoutSpy.mock.results[allowanceCall]?.value;
+        expect(allowanceTimer).toBeDefined();
 
-      // The socket goes away long before the grace deadline; the
-      // timer must be cancelled at close, not retained until then.
-      const closed = new Promise<void>((resolve) => {
-        serverSocket.once("close", () => resolve());
-      });
-      serverSocket.terminate();
-      await closed;
-      expect(hasOversizedFrameAllowance(serverSocket)).toBe(false);
+        // The socket goes away long before the grace deadline; the
+        // timer must be cancelled at close, not retained until then.
+        const closed = new Promise<void>((resolve) => {
+          serverSocket.once("close", () => resolve());
+        });
+        serverSocket.terminate();
+        await closed;
+        expect(hasOversizedFrameAllowance(serverSocket)).toBe(false);
+        expect(clearTimeoutSpy).toHaveBeenCalledWith(allowanceTimer);
+      } finally {
+        setTimeoutSpy.mockRestore();
+        clearTimeoutSpy.mockRestore();
+      }
     } finally {
       client.terminate();
       for (const ws of wss.clients) ws.terminate();
@@ -1980,23 +2038,18 @@ describe("operability", () => {
       clients.push(held);
       const heldSocket = [...srv.sockets].find((ws) => !socketsBefore.has(ws));
       if (!heldSocket) throw new Error("No server socket for the resume.");
+      // Hold the remaining chunks behind a backlog, established inside
+      // the first resumed send, so the chat definitely ends before
+      // they are sent and every later chunk carries `ended`.
+      const backlogEstablished = corkAfterFirstResumed(heldSocket, corked);
       await held.hello(pair.bReady.token);
       const first = await held.next("resumed", undefined, 5_000);
       expect(first.chunk).toBe(0);
       expect(first.moreHistory).toBe(true);
+      expect(backlogEstablished()).toBe(true);
+      expect(heldSocket.bufferedAmount).toBeGreaterThan(1024 * 1024);
       held.send({ type: "history_ack", chatId: first.chatId, chunk: 0 });
       let acknowledgedMessages = first.messages.length;
-      // Hold the remaining chunks behind a backlog so the chat
-      // definitely ends before they are sent.
-      (heldSocket as unknown as { _socket: { cork(): void } })._socket.cork();
-      corked.push(heldSocket);
-      expect(
-        sendSocket(heldSocket, {
-          type: "error",
-          code: "bad_message",
-          message: "x".repeat(1_200_000)
-        })
-      ).toBe(true);
       await sleep(100);
       pair.a.send({ type: "leave" });
       await pair.a.next("left");
@@ -2059,6 +2112,10 @@ describe("operability", () => {
         (ws) => !socketsBeforeAgain.has(ws)
       );
       if (!againSocket) throw new Error("No server socket for the resume.");
+      // A's replay resumes at chunk 2; hold its remaining chunks
+      // behind a backlog from that first send, so B's replay is
+      // definitely still queued when the live message below is sent.
+      const againBacklog = corkAfterFirstResumed(againSocket, corked, 2);
       await again.hello(pair.bReady.token);
       const order: string[] = [];
       const bTexts: string[] = [];
@@ -2081,22 +2138,15 @@ describe("operability", () => {
           if (!chunk.moreHistory) aDone = true;
           if (!liveSent) {
             liveSent = true;
-            // Hold A's remaining chunks behind a backlog so B's
-            // replay is definitely still queued, then B's partner
-            // sends a live message. It must be preserved in B's
-            // replay transcript, not delivered ahead of B's first
-            // resumed frame to a client with no chat installed,
-            // where it would be discarded and then overwritten by
-            // the captured snapshot.
-            (againSocket as unknown as { _socket: { cork(): void } })._socket.cork();
-            corked.push(againSocket);
-            expect(
-              sendSocket(againSocket, {
-                type: "error",
-                code: "bad_message",
-                message: "x".repeat(1_200_000)
-              })
-            ).toBe(true);
+            // A's remaining chunks are held behind the backlog
+            // established in its first resumed send, so B's replay
+            // is definitely still queued. B's partner now sends a
+            // live message. It must be preserved in B's replay
+            // transcript, not delivered ahead of B's first resumed
+            // frame to a client with no chat installed, where it
+            // would be discarded and then overwritten by the
+            // captured snapshot.
+            expect(againBacklog()).toBe(true);
             await sleep(100);
             partnerB.client.send({
               type: "send",
@@ -2147,7 +2197,7 @@ describe("operability", () => {
     }
   }, 30_000);
 
-  it("stops a scheduled replay when backup-code recovery changes the seat", async () => {
+  it("defers seat recovery until the active chat replay finishes", async () => {
     server = await startTestServer();
     const srv = server;
     const clients: TestClient[] = [];
@@ -2169,48 +2219,55 @@ describe("operability", () => {
       }
       await pair.b.terminate();
 
-      // Resume with the replay held behind a backlog after chunk 0,
-      // so a delivery chain is scheduled and waiting to send more.
+      // Resume with the replay held behind a backlog established
+      // inside the first resumed send, so a delivery chain is
+      // scheduled and waiting to send more.
       const socketsBefore = new Set(srv.sockets);
       const held = await TestClient.connect(srv.wsUrl);
       clients.push(held);
       const socket = [...srv.sockets].find((ws) => !socketsBefore.has(ws));
       if (!socket) throw new Error("No server socket for the resume.");
+      const backlogEstablished = corkAfterFirstResumed(socket, corked);
       await held.hello(pair.bReady.token);
       const first = await held.next("resumed", undefined, 5_000);
+      expect(first.chunk).toBe(0);
       expect(first.moreHistory).toBe(true);
-      (socket as unknown as { _socket: { cork(): void } })._socket.cork();
-      corked.push(socket);
-      // Fill the backlog past the slow-consumer limit so the next
-      // chunk cannot queue and its delivery chain waits on its
-      // pacing retry instead of sending.
-      const filler = JSON.stringify({
-        type: "error",
-        code: "bad_message",
-        message: "x".repeat(16 * 1024)
-      });
-      for (let i = 0; i < 200 && socket.bufferedAmount <= 1024 * 1024; i += 1) {
-        socket.send(filler);
-      }
+      expect(backlogEstablished()).toBe(true);
       expect(socket.bufferedAmount).toBeGreaterThan(1024 * 1024);
+      let replayedMessages = first.messages.length;
       await sleep(100);
-      // Drain below the limit while the chain is still waiting for
-      // its retry, so the seat_restored credential below queues
-      // normally and no credential close can mask a stray chunk:
-      // if the scheduled chain still sent, the chunk would arrive.
-      (socket as unknown as { _socket: { uncork(): void } })._socket.uncork();
-      const drainDeadline = Date.now() + 5_000;
-      while (socket.bufferedAmount > 900_000) {
-        if (Date.now() > drainDeadline) {
-          throw new Error("Backlog did not drain below the limit.");
-        }
-        await sleep(5);
-      }
 
-      // Redeeming another seat's backup code on the same socket
-      // cancels the retained replay. The scheduled chain must not
-      // keep sending the old seat's history after seat_restored.
+      // Redeeming another seat's backup code while the active chat's
+      // replay still has unsent chunks is rejected before any
+      // credential changes: clearing the replay would strand the
+      // partial transcript while the chat stays open. The rejection
+      // is not a failed try, so the same code works below.
       const seatBefore = srv.store.getSeatIdForSession(pair.bReady.sessionId);
+      held.send({ type: "backup_redeem", code: created.code });
+      (socket as unknown as { _socket: { uncork(): void } })._socket.uncork();
+      const rejected = await held.next(
+        "error",
+        (message) => message.code === "bad_code",
+        5_000
+      );
+      expect(rejected.message).toContain("history to finish loading");
+      expect(srv.store.getSeatIdForSession(pair.bReady.sessionId)).toBe(
+        seatBefore
+      );
+      await held.expectNo("seat_restored", 300);
+
+      // The remaining chunks are pre-redemption chunks: they complete
+      // the transcript instead of being cancelled.
+      for (;;) {
+        const chunk = await held.next("resumed", undefined, 5_000);
+        expect(chunk.chatId).toBe(pair.aMatched.chatId);
+        replayedMessages += chunk.messages.length;
+        if (!chunk.moreHistory) break;
+      }
+      expect(replayedMessages).toBe(500);
+
+      // With the replay handed off, the same code now recovers the
+      // other seat, and no old-seat history arrives after it.
       held.send({ type: "backup_redeem", code: created.code });
       await held.next("seat_restored", undefined, 5_000);
       expect(srv.store.getSeatIdForSession(pair.bReady.sessionId)).not.toBe(

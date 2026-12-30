@@ -13,7 +13,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Node](https://img.shields.io/badge/node-%3E%3D22-5FA04E)
 ![TypeScript](https://img.shields.io/badge/TypeScript-7-3178C6)
-![Tests](https://img.shields.io/badge/tests-135%20integration-brightgreen)
+![Tests](https://img.shields.io/badge/tests-137%20integration-brightgreen)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-orange.svg)](CONTRIBUTING.md)
 
 [দ্রুত শুরু](#quick-start) ·
@@ -80,7 +80,7 @@
 | Real-time | **`ws` 8** (raw WebSocket) | `/ws`-এ ছোট JSON প্রোটোকল; ক্লায়েন্টের জন্য কোনো framework lock-in নেই |
 | ডেটাবেস | **SQLite (WAL)** via `better-sqlite3` | একটি ফাইল, in-place migration, online backup; বাইরের সার্ভিস লাগে না |
 | রেফারেন্স ক্লায়েন্ট | **Plain TypeScript + Vite 8**, কোনো framework নেই | ঐচ্ছিক UI যা মুছে ফেলা বা বদলানো যায়; self-hosted ফন্ট |
-| টেস্ট | **Vitest 5** — ১৩৫টি integration test | অস্থায়ী SQLite DB-র বিপরীতে আসল HTTP + WebSocket socket |
+| টেস্ট | **Vitest 5** — ১৩৭টি integration test | অস্থায়ী SQLite DB-র বিপরীতে আসল HTTP + WebSocket socket |
 | Ops | **Docker / Compose**, backup · restore · load-test স্ক্রিপ্ট | একটি container, ডিফল্টে loopback bind, non-root |
 | Tooling | dev/স্ক্রিপ্টের জন্য `tsx`, GitHub Actions CI, Dependabot, CodeQL | প্রতিটি PR-এ typecheck + test + build |
 
@@ -164,7 +164,7 @@ docker compose up --build -d
 # open http://127.0.0.1:3000
 ```
 
-Compose-এর পোর্ট শুধু loopback-এ bind হয় এবং ডেটা `bal-chat-data` volume-এ থাকে। ৩০০০ পোর্ট ব্যস্ত থাকলে `BAL_CHAT_PORT=3080` সেট করুন, হোস্ট ঠিকানা বদলাতে `BAL_CHAT_BIND`, আর `/admin` চালু করতে `ADMIN_TOKEN` সেট করুন।
+Compose-এর পোর্ট শুধু loopback-এ bind হয় এবং ডেটা `bal-chat-data` volume-এ থাকে। ৩০০০ পোর্ট ব্যস্ত থাকলে `BAL_CHAT_PORT=3080` সেট করুন, হোস্ট ঠিকানা বদলাতে `BAL_CHAT_BIND`, আর `/admin` চালু করতে `ADMIN_TOKEN` সেট করুন। `.env`-এর সেটিংস container-এ পাঠানো হয়, `REPORT_SNAPSHOT_ENABLED` সহ। ফাইল থেকে বাড়তি moderation নিয়মের জন্য `./moderation-words`-এ `words.txt` রাখুন (read-only হিসেবে `/app/moderation-words`-এ mount হয়) এবং `MODERATION_WORDS_FILE=/app/moderation-words/words.txt` সেট করুন।
 
 Compose ছাড়া:
 
@@ -369,7 +369,7 @@ digest = sha256(table)              # hex must start with BOT_CHECK_DIFFICULTY z
 | `report` | `chatId`, `category`, `note?`, `includeSnapshot?` | রিপোর্ট সংরক্ষণ করে, চ্যাট শেষ করে এবং জুটিকে block করে। `category`: `harassment`, `sexual`, `threats`, `spam`, `other`। `note`: সর্বোচ্চ ৫০০ অক্ষর। শেষ ১০টি মেসেজ রিপোর্টে যুক্ত করতে `includeSnapshot: true` পাঠান; `REPORT_SNAPSHOT_ENABLED` চালু থাকলে তবেই সার্ভার সেগুলো যুক্ত করে। |
 | `appeal` | `text` | বর্তমান pause-এর বিরুদ্ধে একটি appeal পাঠায় (১–৫০০ অক্ষর)। |
 | `backup_code_create` | — | এই seat-এর জন্য নতুন backup code বানায়; পুরোনো code আর কাজ করে না। |
-| `backup_redeem` | `code` | এই session-কে code-এর মালিক seat-এ সরিয়ে নেয়। পাঁচবার ভুল হলে এক মিনিটের জন্য চেষ্টা বন্ধ। |
+| `backup_redeem` | `code` | এই session-কে code-এর মালিক seat-এ সরিয়ে নেয়। পাঁচবার ভুল হলে এক মিনিটের জন্য চেষ্টা বন্ধ। সক্রিয় chat-এর history লোড হওয়ার সময় অন্য seat-এ recovery `bad_code` দিয়ে ফিরিয়ে দেওয়া হয় (ভুল চেষ্টা হিসেবে গণনা হয় না); লোড শেষ হলে আবার চেষ্টা করুন। |
 | `friend_request` | `chatId` | পার্টনারকে বন্ধু হওয়ার অনুরোধ পাঠায়। পারস্পরিক অনুরোধ সাথে সাথে বন্ধুত্বে পরিণত হয়। |
 | `friend_respond` | `seatId`, `accept` | সেই seat-এর অনুরোধ গ্রহণ বা প্রত্যাখ্যান করে। |
 | `friend_remove` | `seatId` | বন্ধু সরায় বা অনুরোধ মুছে দেয়। ৬০ সেকেন্ড পর্যন্ত undo করা যায়। |
@@ -450,7 +450,7 @@ stateDiagram-v2
 - **Appeal।** Pause হওয়া seat কানেক্ট করতে পারে এবং প্রতি pause-এ একটি `appeal` পাঠাতে পারে। অ্যাডমিন `/admin`-এ সেটি তুলে নেয় বা খারিজ করে; তুলে নিলে `unbanned` যায়।
 - **Report।** `report` একটি transaction-এ চ্যাট id, session, seat id, category ও ছাঁটা নোট সংরক্ষণ করে, block যোগ করে এবং চ্যাট শেষ করে। রিপোর্ট ৩০ দিন থাকে।
 - **Report snapshot।** ডিফল্টে বন্ধ। `REPORT_SNAPSHOT_ENABLED=true` হলে রিপোর্ট ফর্মে একটি চেকবক্স আসে। রিপোর্টার টিক দিলে সার্ভার শেষ ১০টি মেসেজ "reporter" ও "reported" লেবেলে রিপোর্টের সাথে রাখে। শুধু `/admin` সেগুলো পড়ে। রিপোর্ট ৩০ দিন থাকে; snapshot-এর লেখা ৭ দিন পর মুছে যায়।
-- **কাস্টম শব্দ।** বিল্ট-ইন নিয়ম `src/moderation.ts`-এ থাকে। বাড়তি নিয়ম আসে স্টার্টআপে `MODERATION_WORDS_FILE` থেকে এবং admin পেজ থেকে (`moderation_words` setting হিসেবে সেভ হয়)। দুটোই বিল্ট-ইন নিয়মের সাথে যোগ হয় এবং পরের মেসেজ থেকেই কাজ করে। Admin পেজ শুধু সেভ করা তালিকা দেখায়; ফাইলের নিয়মও চালু থাকে।
+- **কাস্টম শব্দ।** বিল্ট-ইন নিয়ম `src/moderation.ts`-এ থাকে। বাড়তি নিয়ম আসে স্টার্টআপে `MODERATION_WORDS_FILE` থেকে এবং admin পেজ থেকে (`moderation_words` setting হিসেবে সেভ হয়)। দুটোই বিল্ট-ইন নিয়মের সাথে যোগ হয় এবং পরের মেসেজ থেকেই কাজ করে। Admin পেজ শুধু সেভ করা তালিকা দেখায়; ফাইলের নিয়মও চালু থাকে। প্রতিটি উৎসে সর্বোচ্চ ৫০০টি severe ও ৫০০টি abuse নিয়ম থাকতে পারে, এবং merge করার সময় একটি উৎসের জন্য অন্যটি বাদ যায় না।
 - **Block।** `block` একটি session block ও একটি seat block লেখে। Matching ও প্রাইভেট invite দুটোই blocked জুটি প্রত্যাখ্যান করে; block/report জুটির মধ্যে অপেক্ষমাণ invite-ও মুছে দেয়।
 - **সেফটি window।** চ্যাট শেষ হওয়ার পর পাঁচ মিনিট পর্যন্ত `report` ও `block` করা যায়। পুরোনো বা না-মেলা `chatId` `stale_chat` ফেরত দেয় এবং কিছুই বদলায় না।
 - **Live settings।** `settings` সারি পরের মেসেজ বা অনুসন্ধানেই environment ডিফল্টকে ছাপিয়ে যায়, যেমন: `INSERT INTO settings (key, value) VALUES ('strike_limit', '2') ON CONFLICT(key) DO UPDATE SET value = excluded.value;`।
@@ -549,7 +549,7 @@ npm run soak -- ws://127.0.0.1:3000/ws # নির্দিষ্ট সময�
 | `MODERATION_ENABLED` | `true` | সেফটি নিয়ম চালু বা বন্ধ করে। |
 | `STRIKE_LIMIT` | `3` | Window-এর মধ্যে যত গালিগালাজ-স্ট্রাইকে seat pause হয় (1–20)। |
 | `STRIKE_WINDOW_HOURS` | `24` | স্ট্রাইক গণনার window (1–720)। |
-| `MODERATION_WORDS_FILE` | খালি | বাড়তি নিয়মের টেক্সট ফাইলের ঐচ্ছিক path: প্রতি লাইনে একটি, `severe: phrase` বা `abuse: phrase` (সাধারণ লাইন = abuse; `#` = মন্তব্য)। স্টার্টআপে একবার পড়া হয়। |
+| `MODERATION_WORDS_FILE` | খালি | বাড়তি নিয়মের টেক্সট ফাইলের ঐচ্ছিক path: প্রতি লাইনে একটি, `severe: phrase` বা `abuse: phrase` (সাধারণ লাইন = abuse; `#` = মন্তব্য)। স্টার্টআপে একবার পড়া হয়। Compose-এ `/app/moderation-words`-এর নিচে container path ব্যবহার করুন (উপরে Docker অংশ দেখুন)। |
 | `REPORT_SNAPSHOT_ENABLED` | `false` | রিপোর্টার চাইলে টিক দিয়ে শেষ ১০টি মেসেজ রিপোর্টে যুক্ত করতে পারে। Snapshot-এর লেখা ৭ দিন পর মুছে যায়। |
 | `AUTO_PAUSE_REPORTS` | `3` | যত ভিন্ন seat-এর রিপোর্টে একটি seat pause হয় (0–20; 0 = বন্ধ)। |
 | `AUTO_PAUSE_WINDOW_HOURS` | `24` | Auto-pause নিয়মের window (1–168)। |
@@ -683,7 +683,7 @@ ws.onmessage = (event) => {
 
 ```bash
 npm run typecheck # server, tests, and web type check
-npm test # 135 integration tests against a real HTTP + WebSocket server and temp SQLite
+npm test # 137 integration tests against a real HTTP + WebSocket server and temp SQLite
 npm run build # compiles the server and builds the reference page into web/dist
 ```
 
@@ -692,7 +692,7 @@ npm run build # compiles the server and builds the reference page into web/dist
 Seeded simulation একটি নির্দিষ্ট seed সেট ব্যবহার করে। একটি seed আবার চালাতে `SIM_SEED=7 npx vitest run tests/simulation.test.ts` চালান।
 
 <details>
-<summary>টেস্ট ফাইল (২০টি ফাইল, ১৩৫টি টেস্ট)</summary>
+<summary>টেস্ট ফাইল (২০টি ফাইল, ১৩৭টি টেস্ট)</summary>
 
 | ফাইল | যা covered |
 | --- | --- |

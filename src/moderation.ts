@@ -32,8 +32,8 @@ export interface ModerationWordLists {
   abuse: string[];
 }
 
-const MAX_WORD_RULES_PER_LIST = 500;
-const MAX_WORD_RULE_LENGTH = 100;
+export const MAX_WORD_RULES_PER_LIST = 500;
+export const MAX_WORD_RULE_LENGTH = 100;
 
 const LEET: Record<string, string> = {
   "0": "o",
@@ -181,7 +181,10 @@ const SEVERE_NORMALIZED = SEVERE_RULES.map(normalizeWords);
 const ABUSE_NORMALIZED = ABUSE_RULES.map(normalizeWords);
 
 /** Trim, drop duplicates, and cap a custom rule list. */
-function cleanWordRules(rules: readonly string[]): string[] {
+function cleanWordRules(
+  rules: readonly string[],
+  cap: number = MAX_WORD_RULES_PER_LIST
+): string[] {
   const seen = new Set<string>();
   const cleaned: string[] = [];
   for (const raw of rules) {
@@ -192,7 +195,7 @@ function cleanWordRules(rules: readonly string[]): string[] {
     seen.add(key);
     cleaned.push(rule);
   }
-  return cleaned.slice(0, MAX_WORD_RULES_PER_LIST);
+  return cleaned.slice(0, cap);
 }
 
 /**
@@ -263,11 +266,20 @@ export function validateWordLists(
   return { ok: true, lists: { severe: cleanWordRules(severe), abuse: cleanWordRules(abuse) } };
 }
 
-/** Combine several custom rule sets into one, with duplicates removed. */
+/**
+ * Combine several custom rule sets into one, with duplicates removed.
+ * Each source list was already capped where it was accepted (the startup
+ * file parse and the admin validator), so merging must not re-apply the
+ * per-list cap to the combined list: with 500 startup rules, that would
+ * silently discard every validated admin rule. The cap here is one
+ * per-list allowance per input list, which keeps both validated lists
+ * whole while still bounding a caller that hands in unvalidated lists.
+ */
 export function mergeWordLists(...lists: ModerationWordLists[]): ModerationWordLists {
+  const cap = MAX_WORD_RULES_PER_LIST * lists.length;
   return {
-    severe: cleanWordRules(lists.flatMap((list) => list.severe)),
-    abuse: cleanWordRules(lists.flatMap((list) => list.abuse))
+    severe: cleanWordRules(lists.flatMap((list) => list.severe), cap),
+    abuse: cleanWordRules(lists.flatMap((list) => list.abuse), cap)
   };
 }
 

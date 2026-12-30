@@ -212,4 +212,100 @@ describe("Phase C safety decisions", () => {
     const banned = await pair.a.next("banned");
     expect(banned.until).toBeGreaterThan(Date.now());
   });
+
+  it("keeps admin rules when the startup file already holds 500 per tier", async () => {
+    // Distinct rules with no repeated letters, so normalisation cannot
+    // collapse two of them into one.
+    const syllables = [..."bcdfghjklmnpqrstvwxz"].flatMap((consonant) =>
+      [..."aeiou"].map((vowel) => consonant + vowel)
+    );
+    const rule = (index: number): string =>
+      `zx${syllables[index % syllables.length]}${syllables[Math.floor(index / syllables.length)]}qx`;
+    const dir = mkdtempSync(join(tmpdir(), "bal-words-full-"));
+    tempDirs.push(dir);
+    const file = join(dir, "words.txt");
+    writeFileSync(
+      file,
+      [
+        ...Array.from({ length: 500 }, (_, index) => `abuse: ${rule(index)}`),
+        ...Array.from({ length: 500 }, (_, index) => `severe: ${rule(index)}`)
+      ].join("\n")
+    );
+    await server.close();
+    server = await startTestServer({ moderationWordsFile: file, adminToken: "secret" });
+    const headers = { Authorization: "Bearer secret", "Content-Type": "application/json" };
+    const saved = await fetch(`${server.url}/api/admin/settings`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        moderation_words: { severe: ["threatwordx"], abuse: ["jerkwordx"] }
+      })
+    });
+    expect(saved.status).toBe(200);
+
+    // The validated admin rules must stay active next to the full
+    // startup lists, not be discarded by a combined-list cap.
+    const pair = await matchPair(server, clients);
+    pair.a.send({ type: "send", clientMsgId: "full-words-001", text: "you jerkwordx" });
+    const blocked = await pair.a.next("error");
+    expect(blocked.code).toBe("blocked_content");
+    expect(blocked.message).toContain("Warning 1 of 3");
+
+    pair.a.send({ type: "send", clientMsgId: "full-words-002", text: "threatwordx" });
+    const severe = await pair.a.next("error");
+    expect(severe.code).toBe("blocked_content");
+    const banned = await pair.a.next("banned");
+    expect(banned.until).toBeGreaterThan(Date.now());
+  });
+
+  it("accepts maximum-size word lists through the settings body limit", async () => {
+    await server.close();
+    server = await startTestServer({ adminToken: "secret" });
+    const headers = { Authorization: "Bearer secret", "Content-Type": "application/json" };
+    // 500 rules of 100 codepoints per list, mostly Bangla (3 bytes per
+    // codepoint in UTF-8): far past the 64 KiB global body cap, but
+    // inside what the validator permits.
+    const syllables = [..."bcdfghjklmnpqrstvwxz"].flatMap((consonant) =>
+      [..."aeiou"].map((vowel) => consonant + vowel)
+    );
+    const maxRule = (index: number): string => {
+      const prefix = `zx${syllables[index % syllables.length]}${syllables[Math.floor(index / syllables.length)]}qx`;
+      return prefix + "অ".repeat(100 - prefix.length);
+    };
+    const body = JSON.stringify({
+      moderation_words: {
+        severe: Array.from({ length: 500 }, (_, index) => maxRule(index)),
+        abuse: Array.from({ length: 500 }, (_, index) => maxRule(index))
+      }
+    });
+    expect(Buffer.byteLength(body)).toBeGreaterThan(64 * 1024);
+
+    // Auth runs before the larger body is parsed.
+    const unauthenticated = await fetch(`${server.url}/api/admin/settings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body
+    });
+    expect(unauthenticated.status).toBe(401);
+
+    const saved = await fetch(`${server.url}/api/admin/settings`, {
+      method: "POST",
+      headers,
+      body
+    });
+    expect(saved.status).toBe(200);
+    const overview = (await (
+      await fetch(`${server.url}/api/admin/overview`, { headers })
+    ).json()) as { moderationWords: { severe: string[]; abuse: string[] } };
+    expect(overview.moderationWords.severe).toHaveLength(500);
+    expect(overview.moderationWords.abuse).toHaveLength(500);
+
+    // Other routes keep the smaller global cap.
+    const otherRoute = await fetch(`${server.url}/api/admin/appeals/some-id`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ action: "lift", padding: "x".repeat(100_000) })
+    });
+    expect(otherRoute.status).toBe(413);
+  });
 });

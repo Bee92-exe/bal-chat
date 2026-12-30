@@ -29,6 +29,14 @@ interface SavedChatMessage {
   from: "you" | "them";
   text: string;
   createdAt: number;
+  // Server message id when known, so merging a partial replay
+  // into an existing archive can tell the same message apart
+  // from a repeated text. Absent in archives saved before this.
+  id?: string;
+  // Server sequence within the chat when known, so the archive
+  // keeps the displayed order even if the server clock stepped
+  // backward between messages. Absent in older archives.
+  seq?: number;
 }
 
 interface SavedChatEntry {
@@ -62,6 +70,16 @@ interface UiMessage {
   status: MessageStatus;
   /** Set when the server or transport will never accept this message (for example, too large). */
   permanent?: boolean;
+  /**
+   * Set when this entry first reached the page as resumed
+   * history rather than as a live message. A replay chunk can
+   * arrive after the user asks to clear the saved archive, and
+   * its messages are history from before that click even though
+   * they were received after it, so a save submitted after the
+   * click must be able to tell them apart from live messages
+   * that genuinely arrived after the click (see writeSavedChat).
+   */
+  replayed?: boolean;
   order: number;
 }
 
@@ -71,6 +89,8 @@ interface AppState {
   online: number;
   token: string | null;
   chatId: string | null;
+  // Chat whose resumed history is still arriving in chunks.
+  historyIncompleteFor: string | null;
   partnerPresent: boolean;
   chatEnded: boolean;
   endedReason: "left" | "timeout" | null;
@@ -91,6 +111,8 @@ const TOKEN_KEY = "bal_token";
 const SEAT_KEY = "bal_seat";
 const SETTINGS_KEY = "bal_settings";
 const SAVED_CHATS_KEY = "bal_saved_chats";
+const SAVED_CHATS_LOCK = "bal_saved_chats_lock";
+const SAVED_CHATS_EPOCH_KEY = "bal_saved_chats_epoch";
 const SAVED_CHAT_LIMIT = 20;
 const DEFAULT_MAX_LENGTH = 500;
 const DEFAULT_MAX_RAW_LENGTH = 16 * 1024;
@@ -199,6 +221,7 @@ const refs = {
   backupStatus: byId<HTMLParagraphElement>("backupStatus"),
   savedChats: byId<HTMLDivElement>("savedChats"),
   clearChatsBtn: byId<HTMLButtonElement>("clearChatsBtn"),
+  savedChatsStatus: byId<HTMLParagraphElement>("savedChatsStatus"),
   netStatus: byId<HTMLSpanElement>("netStatus"),
   netLabel: byId<HTMLSpanElement>("netLabel"),
   headerOnline: byId<HTMLSpanElement>("headerOnline"),
@@ -269,6 +292,7 @@ const state: AppState = {
   online: 0,
   token: readStoredToken(),
   chatId: null,
+  historyIncompleteFor: null,
   partnerPresent: false,
   chatEnded: false,
   endedReason: null,
@@ -286,8 +310,92 @@ const state: AppState = {
 };
 
 let savedChats: SavedChatEntry[] = loadSavedChats();
-// Chats whose storage write failed stay in memory until a later write succeeds.
-const unsavedChats = new Map<string, SavedChatEntry>();
+// Transcript of a chat that left the screen while its history
+// replay was still arriving (the recipient left, blocked, or
+// reported, or a reconnect found the chat ended). The remaining
+// chunks arrive marked ended and merge into this buffer and the
+// saved archive instead of reopening the chat.
+let endedReplay: { chatId: string; messages: UiMessage[] } | null = null;
+// Chats whose storage write failed, or whose write could not be
+// made atomic across tabs, stay in memory until a later write
+// stores them durably. The cache is capped like the archive
+// itself, and each entry carries the archive epoch it belongs
+// to: clearing the archive in any tab starts a new epoch, so a
+// cached entry from before the clear is dropped instead of
+// resurrecting cleared chats on this tab's next write.
+const unsavedChats = new Map<
+  string,
+  { entry: SavedChatEntry; epoch: string | null }
+>();
+let savedChatsEpoch: string | null = readStorage(SAVED_CHATS_EPOCH_KEY);
+// A clear requested in this tab whose locked callback has not
+// run yet. The epoch only changes when that callback runs, so a
+// save submitted after the click -- a new match and message
+// arriving while the archive lock is occupied -- still carries
+// the old epoch and would look exactly like a pre-clear
+// snapshot to the epoch check in writeSavedChat. Recording
+// which chats and messages already existed at click time lets
+// that check tell the two apart: messages that arrived after
+// the click are a new save and are kept, while the recorded
+// ones belong to the cleared archive and stay rejected.
+interface PendingSavedChatsClear {
+  epochBefore: string | null;
+  existingChatIds: Set<string>;
+  // Identity counts of the messages on screen and in the
+  // ended-replay buffer at click time, by server id and by the
+  // sender/text/time fallback, so a repeated text is counted
+  // with multiplicity instead of collapsing into one entry.
+  existingMessages: Map<string, number>;
+  // Server ids of live messages that arrived after the click.
+  // One can later be repeated to this page as resumed history
+  // (the chat left the screen and was resumed), which would
+  // otherwise make it look like cleared history arriving late.
+  liveMessageIds: Set<string>;
+}
+let pendingSavedChatsClear: PendingSavedChatsClear | null = null;
+// Replayed messages a write omitted because a clear landed
+// ahead of it, by chat. The omission outlives that write: the
+// epoch transition drops the ended-replay buffer, so a later
+// chunk's snapshot no longer carries the omitted message, and
+// acknowledging that later chunk would release the server's
+// whole retained replay -- acknowledgements are cumulative --
+// including the message this page never stored. A write for
+// the chat therefore resolves false while any omitted id is
+// still missing from the stored archive, and only a write
+// that verifiably stores every omitted id (a fresh replay
+// after reconnect carries them again) clears the record. A
+// clear does not clear this map; that is the point of it.
+const omittedReplayByChat = new Map<string, Set<string>>();
+
+function recordOmittedReplayMessages(
+  chatId: string,
+  messageIds: Iterable<string>
+): void {
+  const ids = [...messageIds];
+  if (ids.length === 0) return;
+  const existing = omittedReplayByChat.get(chatId);
+  if (existing) {
+    for (const id of ids) existing.add(id);
+    return;
+  }
+  omittedReplayByChat.set(chatId, new Set(ids));
+  // Bound the record like the archive itself; the oldest
+  // chat's omission is the one whose retained replay is
+  // closest to expiring on the server anyway.
+  while (omittedReplayByChat.size > SAVED_CHAT_LIMIT) {
+    const oldest = omittedReplayByChat.keys().next().value;
+    if (oldest === undefined) break;
+    omittedReplayByChat.delete(oldest);
+  }
+}
+// The saved-chat archive is one localStorage value that every
+// tab reads, merges into, and rewrites whole, so each
+// read-merge-write must be atomic across tabs and take its turn
+// in operation-call order (see runSavedChatsWrite): without
+// that, a tab that read the archive before a replay chunk was
+// saved can write its stale copy back over the acknowledged
+// prefix, and the server would already have released its
+// retained replay.
 let friendRequestPending = false;
 let knownIncomingIds: Set<string> | null = null;
 let pendingUndo: PendingUndo | null = null;
@@ -374,6 +482,10 @@ function startHeartbeat(socket: WebSocket): void {
 function sendHello(socket: WebSocket, pow?: string): void {
   const hello: ClientMessage = {
     type: "hello",
+    // This client merges chunked resumed history; declaring it
+    // lets the server pace a large replay instead of sending the
+    // whole window in one frame.
+    historyChunks: true,
     ...(state.token ? { token: state.token } : {}),
     ...(state.seatToken ? { seatToken: state.seatToken } : {}),
     ...(pow ? { pow } : {})
@@ -543,6 +655,14 @@ function handleServerMessage(message: ServerMessage): void {
       onResumed(message);
       break;
     case "searching":
+      // A matched frame could not be delivered and that chat was
+      // rolled back: clear exactly that chat (partner_left kept it
+      // on screen as ended) before restoring the searching view,
+      // or this frame would be ignored and the page would stay on
+      // a chat the server no longer has.
+      if (message.recoveredChatId && state.chatId === message.recoveredChatId) {
+        resetChatState();
+      }
       if (state.chatId === null && state.view !== "searching") setView("searching");
       break;
     case "idle":
@@ -578,7 +698,7 @@ function handleServerMessage(message: ServerMessage): void {
       state.partnerTyping = false;
       state.chatEnded = true;
       state.endedReason = message.reason;
-      persistCurrentChat(true);
+      void persistCurrentChat(true);
       failPendingMessages();
       stopTyping();
       disarmEnd();
@@ -693,11 +813,53 @@ function onReady(message: Extract<ServerMessage, { type: "ready" }>): void {
 }
 
 function onResumed(message: Extract<ServerMessage, { type: "resumed" }>): void {
+  // The acknowledgement for this chunk must go out on the socket
+  // that received it, and only while that socket is still the
+  // current one. Persistence can wait behind another tab's
+  // archive lock while this page reconnects; acknowledging then,
+  // on the replacement socket, would confirm a fresh replay
+  // chunk whose own messages are not stored yet, and the server
+  // would release history this page has not durably saved. A
+  // suppressed acknowledgement is safe: the chunk stays
+  // unacknowledged and is resent on the next hello.
+  const receivingSocket = ws;
   const previousChatId = state.chatId;
   const keepLocal = previousChatId !== null && previousChatId === message.chatId;
 
+  // Chunks of a replay whose chat already ended, arriving after
+  // that chat left the screen: merge them into the retained
+  // transcript and the saved archive only. They must not reopen
+  // the chat, replace a newer one, or interrupt searching.
+  if (message.ended && !keepLocal) {
+    // Acknowledge only once the chunk is safely stored when chat
+    // saving is on: acknowledging a chunk whose archive write
+    // failed would release the server's retained replay, and a
+    // reload would lose the transcript for good. Withholding the
+    // acknowledgement keeps it recoverable on the next hello,
+    // subject to the server's expiry and eviction limits.
+    void mergeEndedReplayChunk(message).then((persisted) => {
+      if (persisted && ws === receivingSocket) ackHistoryChunk(message);
+    });
+    return;
+  }
+
+  // A continuation only completes the replay its first chunk
+  // started, on the chat still on screen. One for a chat already
+  // left or replaced must not reopen or replace the current view.
+  if (message.continuation && !keepLocal) return;
+
   if (!keepLocal) clearPendingTimers();
 
+  // A message this page already held as a live entry keeps
+  // that origin when a later resume repeats it as history:
+  // only entries first seen in a replay chunk are replayed.
+  const liveIds = new Set(
+    keepLocal
+      ? state.messages
+          .filter((entry) => !entry.replayed && entry.serverId !== undefined)
+          .map((entry) => entry.serverId as string)
+      : []
+  );
   const historyItems: UiMessage[] = message.messages.map((entry) => ({
     key: `srv:${entry.id}`,
     serverId: entry.id,
@@ -707,6 +869,7 @@ function onResumed(message: Extract<ServerMessage, { type: "resumed" }>): void {
     createdAt: entry.createdAt,
     seq: entry.seq,
     status: "sent",
+    replayed: !liveIds.has(entry.id),
     order: nextOrder()
   }));
 
@@ -716,38 +879,105 @@ function onResumed(message: Extract<ServerMessage, { type: "resumed" }>): void {
       .map((entry) => entry.clientMsgId as string)
   );
 
+  // A continuation chunk merges into the history already shown;
+  // a fresh resume replaces it, keeping only unsent local entries.
+  const continuation =
+    keepLocal &&
+    (message.continuation || state.historyIncompleteFor === message.chatId);
+  const historyIds = new Set(historyItems.map((entry) => entry.serverId));
   const leftovers = keepLocal
     ? state.messages.filter(
         (entry) =>
-          entry.from === "you" &&
-          entry.status !== "sent" &&
-          typeof entry.clientMsgId === "string" &&
-          !ownClientIds.has(entry.clientMsgId)
+          (continuation &&
+            entry.serverId !== undefined &&
+            !historyIds.has(entry.serverId)) ||
+          (entry.from === "you" &&
+            entry.status !== "sent" &&
+            typeof entry.clientMsgId === "string" &&
+            !ownClientIds.has(entry.clientMsgId))
       )
     : [];
 
+  // The partner may have ended the chat between chunks; the
+  // remaining replay still completes the transcript, but it must
+  // not resurrect the ended chat as live.
+  const wasEnded = Boolean(message.ended) || (continuation && state.chatEnded);
+  const endedReason = wasEnded ? (state.endedReason ?? "left") : null;
+
   state.chatId = message.chatId;
-  state.partnerPresent = message.partnerPresent;
-  state.chatEnded = false;
-  state.endedReason = null;
-  state.partnerTyping = false;
+  state.historyIncompleteFor = message.moreHistory ? message.chatId : null;
+  state.partnerPresent = wasEnded ? false : message.partnerPresent;
+  state.chatEnded = wasEnded;
+  state.endedReason = endedReason;
+  // A continuation chunk only completes the replay; a typing
+  // notification that arrived between chunks is still live, and
+  // the next one is throttled, so clearing it here would hide
+  // the indicator while the partner is still typing. A fresh
+  // resume, an ended chat, or an absent partner clears it.
+  state.partnerTyping =
+    continuation && !wasEnded && message.partnerPresent
+      ? state.partnerTyping
+      : false;
   state.messages = sortMessages([...historyItems, ...leftovers]);
   if (!keepLocal) state.notice = "";
-  friendRequestPending = false;
-  disarmBlock();
-  closeReportDialog();
-  if (refs.friendsDialog.open) refs.friendsDialog.close();
+  if (!continuation) {
+    // Fresh-resume resets only. A later chunk arriving while the
+    // user is composing a report, arming Block, or using Friends
+    // must not interrupt what they started after the first chunk.
+    friendRequestPending = false;
+    disarmBlock();
+    closeReportDialog();
+    if (refs.friendsDialog.open) refs.friendsDialog.close();
+  }
 
   setView("chat");
+
+  // Archive every chunk, not only the final one: while chunks are
+  // still arriving, persistCurrentChat merges the partial history
+  // into the archive instead of replacing it, and the final chunk
+  // persists the completed transcript.
+  const persisted = persistCurrentChat(state.chatEnded);
 
   // Anything still pending was not confirmed before the drop. Resend it with the same clientMsgId.
   const pending = state.messages.filter((entry) => entry.from === "you" && entry.status === "pending");
   for (const entry of pending) transmit(entry);
+
+  // The chunk is merged, so the server can stop retaining it for a
+  // reconnect — but only once it is safely stored when chat
+  // saving is on. Acknowledging a chunk that lives only in page
+  // memory, or whose archive write failed, would release the
+  // server's retained replay; a reload before a later save would
+  // then lose that part of the transcript even though the server
+  // still had it. Withholding the acknowledgement keeps it
+  // recoverable on the next hello, subject to the server's expiry
+  // and eviction limits. A chunk that was not merged above is not
+  // acknowledged either and will be sent again.
+  void persisted.then((durable) => {
+    if (durable && ws === receivingSocket) ackHistoryChunk(message);
+  });
+}
+
+/**
+ * Confirm a resumed-history chunk was received and merged. The
+ * server retains an ended chat's replay until the final chunk is
+ * acknowledged, because queueing a chunk on a socket does not
+ * prove this page got it.
+ */
+function ackHistoryChunk(
+  message: Extract<ServerMessage, { type: "resumed" }>
+): void {
+  if (typeof message.chunk !== "number") return;
+  socketSend({
+    type: "history_ack",
+    chatId: message.chatId,
+    chunk: message.chunk
+  });
 }
 
 function onMatched(chatId: string): void {
   clearPendingTimers();
   state.chatId = chatId;
+  state.historyIncompleteFor = null;
   state.partnerPresent = true;
   state.chatEnded = false;
   state.endedReason = null;
@@ -763,7 +993,7 @@ function onMatched(chatId: string): void {
 }
 
 function onLeft(reason: LeftReason): void {
-  persistCurrentChat(true);
+  void persistCurrentChat(true);
   const note =
     reason === "reported"
       ? "Report sent. You will not meet that person again."
@@ -775,7 +1005,7 @@ function onLeft(reason: LeftReason): void {
 }
 
 function onBanned(until: number): void {
-  persistCurrentChat(true);
+  void persistCurrentChat(true);
   state.bannedUntil = until;
   state.appealSent = false;
   resetChatState();
@@ -802,6 +1032,10 @@ function scheduleBanExpiry(until: number): void {
 function onIncoming(view: MessageView): void {
   if (view.from !== "them" || !state.chatId) return;
   if (state.messages.some((entry) => entry.serverId === view.id)) return;
+  // A live message arriving while a clear is still queued is a
+  // post-click save, even if a later resume repeats it as
+  // history (see PendingSavedChatsClear.liveMessageIds).
+  pendingSavedChatsClear?.liveMessageIds.add(view.id);
 
   state.messages.push({
     key: `srv:${view.id}`,
@@ -818,7 +1052,7 @@ function onIncoming(view: MessageView): void {
   bumpUnreadIfHidden();
   playIncomingSound();
   notifyIncoming(view.text);
-  persistCurrentChat(false);
+  void persistCurrentChat(false);
   renderChrome();
   renderMessages(false);
 }
@@ -830,6 +1064,9 @@ function onAck(message: Extract<ServerMessage, { type: "ack" }>): void {
   );
   if (!entry) return;
 
+  // As in onIncoming: an own message confirmed while a clear
+  // is still queued arrived after the click.
+  pendingSavedChatsClear?.liveMessageIds.add(message.messageId);
   entry.serverId = message.messageId;
   entry.seq = message.seq;
   entry.createdAt = message.createdAt;
@@ -839,7 +1076,7 @@ function onAck(message: Extract<ServerMessage, { type: "ack" }>): void {
   state.messages = sortMessages(
     state.messages.filter((candidate) => candidate === entry || candidate.serverId !== message.messageId)
   );
-  persistCurrentChat(false);
+  void persistCurrentChat(false);
   renderChrome();
   renderMessages(false);
 }
@@ -1036,9 +1273,23 @@ function sortMessages(list: UiMessage[]): UiMessage[] {
 }
 
 function resetChatState(): void {
+  // A replay still arriving for the chat leaving the screen is
+  // retained, with any live messages already received, so its
+  // remaining ended chunks can complete the archive. Saving now
+  // merges into the existing archive instead of replacing it
+  // with the partial transcript.
+  if (
+    state.chatId &&
+    state.historyIncompleteFor === state.chatId &&
+    state.messages.length > 0
+  ) {
+    endedReplay = { chatId: state.chatId, messages: [...state.messages] };
+    void persistCurrentChat(true);
+  }
   clearPendingTimers();
   closeReportDialog();
   state.chatId = null;
+  state.historyIncompleteFor = null;
   state.messages = [];
   state.chatEnded = false;
   state.endedReason = null;
@@ -1649,33 +1900,850 @@ function notifyIncoming(text: string): void {
   }
 }
 
-function persistCurrentChat(ended: boolean): void {
-  if (!state.settings.saveChats || !state.chatId) return;
-  const messages: SavedChatMessage[] = state.messages
+function toSavedMessages(messages: UiMessage[]): SavedChatMessage[] {
+  return messages
     .filter((entry) => entry.from === "them" || entry.status === "sent")
-    .map((entry) => ({ from: entry.from, text: entry.text, createdAt: entry.createdAt }));
-  if (messages.length === 0) return;
+    .map((entry) => ({
+      from: entry.from,
+      text: entry.text,
+      createdAt: entry.createdAt,
+      ...(entry.serverId ? { id: entry.serverId } : {}),
+      ...(entry.seq !== undefined && Number.isFinite(entry.seq)
+        ? { seq: entry.seq }
+        : {})
+    }));
+}
 
-  const entry: SavedChatEntry = {
-    chatId: state.chatId,
-    updatedAt: Date.now(),
-    ended,
-    messages
+/** A usable server sequence, or undefined for a legacy message. */
+function savedSeq(message: SavedChatMessage): number | undefined {
+  return typeof message.seq === "number" && Number.isFinite(message.seq)
+    ? message.seq
+    : undefined;
+}
+
+/**
+ * Index saved messages for one-to-one matching in linear time:
+ * queues by server id, and counted fallback queues by sender,
+ * text, and time for legacy messages without an id, so a
+ * repeated text is matched with multiplicity instead of being
+ * collapsed. Each stored message can be taken at most once,
+ * whichever queue reaches it first. Ordinary saves carry the
+ * full transcript, so rescanning the archive for every message
+ * would make each live save quadratic in the chat length.
+ */
+function indexSavedMessages(messages: SavedChatMessage[]): {
+  takeById: (id: string) => number;
+  takeFallback: (message: SavedChatMessage, idlessOnly: boolean) => number;
+} {
+  const matched = new Set<number>();
+  const byId = new Map<string, number[]>();
+  const fallbackAll = new Map<string, number[]>();
+  const fallbackIdless = new Map<string, number[]>();
+  const enqueue = (
+    queues: Map<string, number[]>,
+    key: string,
+    index: number
+  ): void => {
+    const queue = queues.get(key);
+    if (queue) queue.push(index);
+    else queues.set(key, [index]);
   };
-  // Read the latest archive before writing, so another tab's saved chats are kept.
-  const latest = loadSavedChats();
-  const merged = new Map<string, SavedChatEntry>();
-  for (const item of latest) merged.set(item.chatId, item);
-  for (const [chatId, item] of unsavedChats) merged.set(chatId, item);
-  merged.set(entry.chatId, entry);
-  savedChats = [...merged.values()].sort((left, right) => right.updatedAt - left.updatedAt).slice(0, SAVED_CHAT_LIMIT);
-  if (writeStorage(SAVED_CHATS_KEY, JSON.stringify(savedChats))) {
-    unsavedChats.clear();
-  } else {
-    // Storage rejected the write. Keep this chat for the page until a later write succeeds.
-    unsavedChats.set(entry.chatId, entry);
+  messages.forEach((message, index) => {
+    if (message.id) enqueue(byId, message.id, index);
+    const key = JSON.stringify([message.from, message.text, message.createdAt]);
+    enqueue(fallbackAll, key, index);
+    if (!message.id) enqueue(fallbackIdless, key, index);
+  });
+  // Queues are consumed from the front by position, not shift(),
+  // so taking stays constant time however long the queue is.
+  const positions = new Map<number[], number>();
+  const take = (queue: number[] | undefined): number => {
+    if (!queue) return -1;
+    let position = positions.get(queue) ?? 0;
+    while (position < queue.length && matched.has(queue[position]!)) {
+      position += 1;
+    }
+    if (position >= queue.length) {
+      positions.set(queue, position);
+      return -1;
+    }
+    const index = queue[position]!;
+    positions.set(queue, position + 1);
+    matched.add(index);
+    return index;
+  };
+  return {
+    takeById: (id) => take(byId.get(id)),
+    takeFallback: (message, idlessOnly) =>
+      take(
+        (idlessOnly ? fallbackIdless : fallbackAll).get(
+          JSON.stringify([message.from, message.text, message.createdAt])
+        )
+      )
+  };
+}
+
+/**
+ * Order key for every position in one saved list, in server
+ * sequence space: a sequenced message keys by its sequence, and
+ * a run of legacy messages without one keys between the
+ * sequenced neighbours it sits between in the list, before the
+ * first of them, or after the last, keeping its relative order.
+ * A legacy prefix the replay window no longer reaches therefore
+ * stays at the front instead of moving behind every sequenced
+ * message. With no sequenced message in the list at all there
+ * is no anchor and every key is undefined.
+ */
+function savedOrderKeys(
+  seqs: ReadonlyArray<number | undefined>
+): Array<number | undefined> {
+  const keys: Array<number | undefined> = [...seqs];
+  let start = 0;
+  while (start < seqs.length) {
+    if (seqs[start] !== undefined) {
+      start += 1;
+      continue;
+    }
+    let end = start;
+    while (end < seqs.length && seqs[end] === undefined) end += 1;
+    const previousSeq = start > 0 ? seqs[start - 1] : undefined;
+    const nextSeq = end < seqs.length ? seqs[end] : undefined;
+    const count = end - start;
+    for (let offset = 0; offset < count; offset += 1) {
+      if (previousSeq !== undefined && nextSeq !== undefined) {
+        const fraction = (offset + 1) / (count + 1);
+        // Neighbours out of sequence order (a backward server
+        // clock step left the list in time order) still bound
+        // the run, but interpolating towards the smaller
+        // sequence would reverse the run itself, so key around
+        // the midpoint in list order instead.
+        keys[start + offset] =
+          nextSeq > previousSeq
+            ? previousSeq + (nextSeq - previousSeq) * fraction
+            : (previousSeq + nextSeq) / 2 +
+              (fraction - 0.5) * Math.min(1, previousSeq - nextSeq);
+      } else if (nextSeq !== undefined) {
+        keys[start + offset] = nextSeq - (count - offset);
+      } else if (previousSeq !== undefined) {
+        keys[start + offset] = previousSeq + offset + 1;
+      }
+    }
+    start = end;
   }
-  if (refs.settingsDialog.open) renderSavedChats();
+  return keys;
+}
+
+/**
+ * Union of an existing archive and newly received messages, so a
+ * partial replay never replaces a fuller archive and live
+ * messages received while chunks were still arriving are kept.
+ * The same message is recognised by server id when both sides
+ * have one, otherwise by sender, text, and time, counted with
+ * multiplicity so a repeated text is not collapsed. The merged
+ * archive keeps server sequence order, so a backward server
+ * clock step cannot reorder it; legacy messages without a
+ * sequence keep the position they held relative to the
+ * sequenced messages around them, in whichever list they came
+ * from, instead of moving behind every sequenced message.
+ */
+function mergeSavedMessages(
+  existing: SavedChatMessage[],
+  incoming: SavedChatMessage[]
+): SavedChatMessage[] {
+  const result = existing.map((message) => ({ ...message }));
+  const index = indexSavedMessages(result);
+  // Where each incoming message landed in the result, or -1 when
+  // it was appended as a new message, and the incoming position
+  // of every appended message, so its order key can come from
+  // its neighbours in the incoming list.
+  const incomingMatch: number[] = [];
+  const incomingPositionOf = new Map<number, number>();
+  incoming.forEach((message, incomingPosition) => {
+    // A message with an id may still be the legacy copy saved
+    // before ids were kept, so fall back to an idless match;
+    // a stored message with a different id is a different one.
+    const matchedIndex = message.id
+      ? index.takeById(message.id)
+      : index.takeFallback(message, false);
+    const found =
+      matchedIndex >= 0
+        ? matchedIndex
+        : message.id
+          ? index.takeFallback(message, true)
+          : -1;
+    if (found >= 0) {
+      const kept = result[found]!;
+      if (message.id && !kept.id) kept.id = message.id;
+      if (savedSeq(kept) === undefined && savedSeq(message) !== undefined) {
+        kept.seq = message.seq;
+      }
+      incomingMatch.push(found);
+    } else {
+      incomingMatch.push(-1);
+      incomingPositionOf.set(result.length, incomingPosition);
+      result.push({ ...message });
+    }
+  });
+  // Keys are taken after matching, so a legacy copy the replay
+  // just gave a sequence anchors the legacy messages around it.
+  // An appended message keys from the incoming list, where a
+  // matched neighbour anchors it by the sequence either copy
+  // carries.
+  const existingKeys = savedOrderKeys(
+    existing.map((_, position) => savedSeq(result[position]!))
+  );
+  const incomingKeys = savedOrderKeys(
+    incoming.map((message, incomingPosition) => {
+      const matched = incomingMatch[incomingPosition]!;
+      return matched >= 0
+        ? (savedSeq(result[matched]!) ?? savedSeq(message))
+        : savedSeq(message);
+    })
+  );
+  const keyed = result.map((message, position) => {
+    const incomingPosition = incomingPositionOf.get(position);
+    return {
+      message,
+      position,
+      key:
+        incomingPosition === undefined
+          ? existingKeys[position]
+          : incomingKeys[incomingPosition]
+    };
+  });
+  // A list with no sequenced message at all gives its messages
+  // no key. When the other list anchored some, place the
+  // unkeyed ones by their saved time among the anchored ones,
+  // the only ordering a legacy list carries; with no anchor
+  // anywhere they simply sort by that time below.
+  const anchored = keyed.filter((entry) => entry.key !== undefined);
+  if (anchored.length > 0 && anchored.length < keyed.length) {
+    const byTime = [...anchored].sort(
+      (left, right) =>
+        left.message.createdAt - right.message.createdAt ||
+        left.key! - right.key! ||
+        left.position - right.position
+    );
+    const firstTime = byTime[0]!.message.createdAt;
+    const lastTime = byTime[byTime.length - 1]!.message.createdAt;
+    let minKey = anchored[0]!.key!;
+    let maxKey = minKey;
+    for (const entry of anchored) {
+      if (entry.key! < minKey) minKey = entry.key!;
+      if (entry.key! > maxKey) maxKey = entry.key!;
+    }
+    const unkeyed = keyed
+      .filter((entry) => entry.key === undefined)
+      .sort(
+        (left, right) =>
+          left.message.createdAt - right.message.createdAt ||
+          left.position - right.position
+      );
+    const beforeCount = unkeyed.filter(
+      (entry) => entry.message.createdAt < firstTime
+    ).length;
+    let beforeSeen = 0;
+    let afterSeen = 0;
+    for (const entry of unkeyed) {
+      const time = entry.message.createdAt;
+      if (time < firstTime) {
+        entry.key = minKey - (beforeCount - beforeSeen);
+        beforeSeen += 1;
+      } else if (time > lastTime) {
+        afterSeen += 1;
+        entry.key = maxKey + afterSeen;
+      } else {
+        // Binary search for the anchored neighbours in time, so
+        // placing many unkeyed messages stays linearithmic.
+        let low = 0;
+        let high = byTime.length;
+        while (low < high) {
+          const middle = (low + high) >> 1;
+          if (byTime[middle]!.message.createdAt <= time) low = middle + 1;
+          else high = middle;
+        }
+        const before = byTime[low - 1]!;
+        const after = byTime[low];
+        if (!after) {
+          entry.key = before.key;
+        } else {
+          const fraction =
+            (time - before.message.createdAt) /
+            (after.message.createdAt - before.message.createdAt);
+          entry.key =
+            after.key! > before.key!
+              ? before.key! + (after.key! - before.key!) * fraction
+              : (before.key! + after.key!) / 2 +
+                (fraction - 0.5) *
+                  Math.min(1, before.key! - after.key!);
+        }
+      }
+    }
+  }
+  return keyed
+    .sort((left, right) => {
+      if (left.key !== undefined && right.key !== undefined) {
+        const bothSequenced =
+          savedSeq(left.message) !== undefined &&
+          savedSeq(right.message) !== undefined;
+        return (
+          left.key - right.key ||
+          (bothSequenced
+            ? left.position - right.position
+            : left.message.createdAt - right.message.createdAt ||
+              left.position - right.position)
+        );
+      }
+      return (
+        left.message.createdAt - right.message.createdAt ||
+        left.position - right.position
+      );
+    })
+    .map(({ message }) => message);
+}
+
+/** Union of two archive entries for the same chat. */
+function mergeSavedEntry(
+  existing: SavedChatEntry,
+  incoming: SavedChatEntry
+): SavedChatEntry {
+  return {
+    chatId: existing.chatId,
+    updatedAt: Math.max(existing.updatedAt, incoming.updatedAt),
+    ended: existing.ended || incoming.ended,
+    messages: mergeSavedMessages(existing.messages, incoming.messages)
+  };
+}
+
+/** True when every message of `entry` is already in `stored`. */
+function archiveContains(
+  stored: SavedChatEntry,
+  entry: SavedChatEntry
+): boolean {
+  const index = indexSavedMessages(stored.messages);
+  return entry.messages.every((message) =>
+    message.id
+      ? index.takeById(message.id) >= 0
+      : index.takeFallback(message, false) >= 0
+  );
+}
+
+/**
+ * Keep one chat in the in-memory fallback cache, bounded to the
+ * archive limit with the oldest entries dropped first, exactly
+ * as archive trimming drops them.
+ */
+function rememberUnsavedChat(entry: SavedChatEntry): void {
+  unsavedChats.delete(entry.chatId);
+  unsavedChats.set(entry.chatId, { entry, epoch: savedChatsEpoch });
+  while (unsavedChats.size > SAVED_CHAT_LIMIT) {
+    const oldest = unsavedChats.keys().next().value;
+    if (oldest === undefined) break;
+    unsavedChats.delete(oldest);
+  }
+}
+
+/**
+ * Drop cached entries from before another tab cleared the
+ * archive. The clear starts a new epoch under the same lock;
+ * a tab that still holds pre-clear entries learns about it
+ * here, on its next write or storage event, instead of merging
+ * them back into the cleared archive.
+ */
+function dropPreClearUnsavedChats(): void {
+  const current = readStorage(SAVED_CHATS_EPOCH_KEY);
+  if (current === savedChatsEpoch) return;
+  savedChatsEpoch = current;
+  unsavedChats.clear();
+  // The retained ended-replay buffer is pre-clear too: its next
+  // chunk would merge into it and store the cleared transcript
+  // again. Chunks arriving after the clear start a new buffer.
+  endedReplay = null;
+}
+
+/**
+ * Reconcile the fallback cache against the archive another tab
+ * just stored: an entry the stored archive already holds in
+ * full is durable there and leaves the cache, and a stored
+ * entry newer than the cached copy is merged into it, so a
+ * stale cached copy can never override the newer stored one.
+ */
+function reconcileUnsavedChats(stored: SavedChatEntry[]): void {
+  for (const [chatId, cached] of [...unsavedChats]) {
+    const storedEntry = stored.find((item) => item.chatId === chatId);
+    if (!storedEntry) continue;
+    if (
+      storedEntry.updatedAt >= cached.entry.updatedAt &&
+      archiveContains(storedEntry, cached.entry)
+    ) {
+      unsavedChats.delete(chatId);
+    } else {
+      unsavedChats.set(chatId, {
+        entry: mergeSavedEntry(cached.entry, storedEntry),
+        epoch: cached.epoch
+      });
+    }
+  }
+}
+
+/**
+ * Run one saved-archive read-merge-write atomically across tabs.
+ * The Web Lock is requested immediately, in operation-call
+ * order, not after a per-tab queue: the lock manager grants
+ * exclusive requests in the order they were made, so a clear
+ * submitted after two writes in another tab runs after both of
+ * them and discards them, instead of jumping ahead of a write
+ * that was still waiting for its turn in its own tab and then
+ * being undone when that write landed. Where Web Locks are
+ * unavailable (an old browser or a non-secure context) the work
+ * runs synchronously in call order within this tab; that is
+ * best-effort across tabs, so `crossTabLocked` is false and
+ * callers must not treat the write as durable enough to
+ * acknowledge a replay chunk to the server.
+ */
+function runSavedChatsWrite<T>(
+  work: (crossTabLocked: boolean) => T
+): Promise<T> {
+  const locks =
+    typeof navigator !== "undefined" ? navigator.locks : undefined;
+  if (locks && typeof locks.request === "function") {
+    return locks.request(SAVED_CHATS_LOCK, async () => work(true));
+  }
+  try {
+    return Promise.resolve(work(false));
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+/**
+ * Record what a clear requested now is about to delete: every
+ * chat already saved, cached, on screen, or retained for
+ * replay, and the messages those last two hold. A second clear
+ * requested while the first is still queued unions into the
+ * first record, because both deletes are still ahead of any
+ * save submitted after either click.
+ */
+function capturePendingSavedChatsClear(
+  previous: PendingSavedChatsClear | null
+): PendingSavedChatsClear {
+  const existingChatIds = new Set(previous?.existingChatIds);
+  for (const chat of savedChats) existingChatIds.add(chat.chatId);
+  for (const chatId of unsavedChats.keys()) existingChatIds.add(chatId);
+  if (state.chatId) existingChatIds.add(state.chatId);
+  if (endedReplay) existingChatIds.add(endedReplay.chatId);
+  const existingMessages = new Map(previous?.existingMessages);
+  const record = (messages: SavedChatMessage[]): void => {
+    for (const message of messages) {
+      const fallback = JSON.stringify([
+        message.from,
+        message.text,
+        message.createdAt
+      ]);
+      existingMessages.set(fallback, (existingMessages.get(fallback) ?? 0) + 1);
+      if (message.id) {
+        const byId = `id:${message.id}`;
+        existingMessages.set(byId, (existingMessages.get(byId) ?? 0) + 1);
+      }
+    }
+  };
+  record(toSavedMessages(state.messages));
+  if (endedReplay) record(toSavedMessages(endedReplay.messages));
+  return {
+    epochBefore: previous?.epochBefore ?? savedChatsEpoch,
+    existingChatIds,
+    existingMessages,
+    // Not carried over from a previous queued clear: a message
+    // live after that click but before this one is part of
+    // what this clear deletes.
+    liveMessageIds: new Set()
+  };
+}
+
+/**
+ * The part of `messages` that arrived after a clear was
+ * requested: everything the clear record does not already
+ * account for. A message with a server id the record does not
+ * hold is new even when its text and time repeat an older one;
+ * a message without an id matches the record by sender, text,
+ * and time, counted with multiplicity.
+ */
+function messagesAfterClear(
+  messages: SavedChatMessage[],
+  clear: PendingSavedChatsClear
+): SavedChatMessage[] {
+  const remaining = new Map(clear.existingMessages);
+  return messages.filter((message) => {
+    const fallback = JSON.stringify([
+      message.from,
+      message.text,
+      message.createdAt
+    ]);
+    if (message.id) {
+      const byId = `id:${message.id}`;
+      if ((remaining.get(byId) ?? 0) === 0) return true;
+      remaining.set(byId, remaining.get(byId)! - 1);
+      if ((remaining.get(fallback) ?? 0) > 0) {
+        remaining.set(fallback, remaining.get(fallback)! - 1);
+      }
+      return false;
+    }
+    if ((remaining.get(fallback) ?? 0) === 0) return true;
+    remaining.set(fallback, remaining.get(fallback)! - 1);
+    return false;
+  });
+}
+
+/**
+ * Write one chat into the saved archive. Resolves true only when
+ * the transcript is durably stored -- written under the cross-tab
+ * lock, still present after archive trimming, and verified by
+ * reading the archive back -- or when there is nothing to store
+ * because chat saving is off or the chat is empty. Resolves
+ * false when storage rejected the write, when the entry did not
+ * survive, or when the write could not be made atomic across
+ * tabs; the entry is then kept in memory for this page, and a
+ * replay chunk must not be acknowledged to the server, whose
+ * retained copy stays recoverable on the next hello. It also
+ * resolves false, without keeping the entry, when the snapshot
+ * predates a clear: `capturedEpoch` is the archive epoch at the
+ * moment the caller captured `messages`, and a clear that was
+ * already queued ahead of this write changes the epoch before
+ * the locked callback runs, so checking the epoch only before
+ * queueing would let the stale snapshot restore the cleared
+ * prefix. The epoch is therefore re-read inside the lock and
+ * a mismatched snapshot is rejected outright -- unless it was
+ * submitted after a clear requested in this tab, in which case
+ * only its pre-clear messages are rejected and the messages
+ * that arrived after the click are stored in the new epoch,
+ * so a new chat that started while the clear was still queued
+ * is not discarded with the old archive. Messages that reached
+ * the page as resumed history (`replayedIds`) for a chat that
+ * already existed at click time are rejected even when their
+ * chunk arrived after the click: they are cleared history
+ * arriving late, not new saves, while live messages in the
+ * same snapshot that arrived after the click are kept. That
+ * filter cannot tell cleared history from a partner message
+ * sent after the click while this page was disconnected, so
+ * when it removes any replayed message the write still stores
+ * what remains but resolves false: the chunk stays
+ * unacknowledged and the server keeps its retained copy
+ * recoverable until expiry, instead of releasing a message
+ * that exists only on screen. The omitted ids are recorded
+ * per chat (see omittedReplayByChat), because the epoch
+ * transition drops the ended-replay buffer and a later
+ * chunk's snapshot no longer carries them: acknowledging
+ * that later chunk would release the whole retained replay
+ * cumulatively, omitted prefix included. Writes for the
+ * chat keep resolving false until one of them verifiably
+ * stores every omitted id.
+ */
+function writeSavedChat(
+  chatId: string,
+  messages: SavedChatMessage[],
+  ended: boolean,
+  capturedEpoch: string | null,
+  replayedIds: ReadonlySet<string> = new Set()
+): Promise<boolean> {
+  if (!state.settings.saveChats || messages.length === 0) {
+    return Promise.resolve(true);
+  }
+  // Captured at submit time, before queueing: a clear already
+  // requested in this tab runs ahead of this write in lock
+  // order, and this record is what separates the messages that
+  // arrived after that request from the cleared ones.
+  const clearAtSubmit =
+    pendingSavedChatsClear &&
+    capturedEpoch === pendingSavedChatsClear.epochBefore
+      ? pendingSavedChatsClear
+      : null;
+  return runSavedChatsWrite((crossTabLocked) => {
+    // Saving may have been turned off while this write queued
+    // behind another tab's; honour that instead of storing a
+    // transcript the user just opted out of keeping.
+    if (!state.settings.saveChats) return true;
+    // A clear may have landed while this write waited for the
+    // lock, including one queued ahead of it before the caller
+    // captured the snapshot: the snapshot then belongs to the
+    // cleared epoch and storing it would resurrect cleared
+    // messages. Reject it without caching it, so a replay chunk
+    // stays unacknowledged and recoverable from the server.
+    const currentEpoch = readStorage(SAVED_CHATS_EPOCH_KEY);
+    if (currentEpoch !== capturedEpoch) {
+      savedChatsEpoch = currentEpoch;
+      // Cached entries and a retained replay buffer from before
+      // the clear are dropped; ones for a chat that only
+      // started after the clear was requested belong to the new
+      // epoch and are kept, retagged so later writes merge them.
+      // An entry already tagged with the current epoch was
+      // cached by a save that ran after the clear landed, so it
+      // is post-clear data even when its chat existed at click
+      // time, and this later save must not discard it.
+      for (const [savedId, cached] of [...unsavedChats]) {
+        if (cached.epoch === currentEpoch) continue;
+        if (!clearAtSubmit || clearAtSubmit.existingChatIds.has(savedId)) {
+          unsavedChats.delete(savedId);
+        } else {
+          unsavedChats.set(savedId, {
+            entry: cached.entry,
+            epoch: currentEpoch
+          });
+        }
+      }
+      if (
+        !clearAtSubmit ||
+        !endedReplay ||
+        clearAtSubmit.existingChatIds.has(endedReplay.chatId)
+      ) {
+        endedReplay = null;
+      }
+      savedChats = loadSavedChats();
+      if (!clearAtSubmit) {
+        // The whole snapshot is rejected, replayed messages
+        // included. Record them like a filter omission: a
+        // later chunk captured in the new epoch no longer
+        // carries them once the replay buffer above is
+        // dropped, and acknowledging it would release them.
+        recordOmittedReplayMessages(
+          chatId,
+          messages
+            .map((message) => message.id)
+            .filter(
+              (id): id is string =>
+                typeof id === "string" && replayedIds.has(id)
+            )
+        );
+        return false;
+      }
+      // Submitted after the clear was requested in this tab:
+      // keep only the messages that arrived after the click
+      // and store those in the new epoch below. Resumed-history
+      // messages for a chat that already existed at click time
+      // are dropped first, however late their chunk arrived:
+      // the click-time record cannot list history that had not
+      // been received yet, so messagesAfterClear alone would
+      // mistake it for new messages and restore the cleared
+      // archive. Live messages in the same snapshot still go
+      // through messagesAfterClear, so one that arrived after
+      // the click is kept. Nothing left means the snapshot was
+      // cleared history only, and returning false keeps a
+      // replay chunk unacknowledged and recoverable.
+      if (clearAtSubmit.existingChatIds.has(chatId)) {
+        // A removed replayed message may have been sent after
+        // the click while disconnected rather than being
+        // cleared history; it is not stored below, so record
+        // it as omitted for this chat: this write must not
+        // let its chunk be acknowledged, and neither must a
+        // later chunk whose snapshot no longer carries it.
+        recordOmittedReplayMessages(
+          chatId,
+          messages
+            .map((message) => message.id)
+            .filter(
+              (id): id is string =>
+                typeof id === "string" &&
+                replayedIds.has(id) &&
+                !clearAtSubmit.liveMessageIds.has(id)
+            )
+        );
+        messages = messages.filter(
+          (message) =>
+            !message.id ||
+            !replayedIds.has(message.id) ||
+            clearAtSubmit.liveMessageIds.has(message.id)
+        );
+      }
+      messages = messagesAfterClear(messages, clearAtSubmit);
+      if (messages.length === 0) return false;
+    } else {
+      savedChatsEpoch = currentEpoch;
+    }
+    // Cached entries from before a clear must not come back with
+    // this write either; only entries captured in the current
+    // epoch may merge into the archive.
+    for (const [savedId, cached] of [...unsavedChats]) {
+      if (cached.epoch !== currentEpoch) unsavedChats.delete(savedId);
+    }
+    // Read the latest archive inside the lock, so another tab's
+    // saved chats are kept and cannot be overwritten by a stale
+    // copy this tab read earlier. Cached entries merge into the
+    // stored archive by union, never replace it: a stale cached
+    // copy must not override a newer stored one.
+    const latest = loadSavedChats();
+    const merged = new Map<string, SavedChatEntry>();
+    for (const item of latest) merged.set(item.chatId, item);
+    for (const [savedId, cached] of unsavedChats) {
+      const storedEntry = merged.get(savedId);
+      merged.set(
+        savedId,
+        storedEntry ? mergeSavedEntry(storedEntry, cached.entry) : cached.entry
+      );
+    }
+    const existing = merged.get(chatId);
+    // Always union with the existing entry, even for a completed
+    // transcript: this snapshot was captured before the write
+    // took its turn, so a replacement tab may already have
+    // stored and acknowledged newer messages for this chat, and
+    // replacing the entry would delete them. Messages are only
+    // ever added to a chat, so the union is the transcript.
+    const entry: SavedChatEntry = {
+      chatId,
+      updatedAt: Date.now(),
+      ended: ended || Boolean(existing?.ended),
+      messages: existing
+        ? mergeSavedMessages(existing.messages, messages)
+        : messages
+    };
+    // Reserve one archive slot for this entry: after a backward
+    // clock step, saved chats with later updatedAt values could
+    // otherwise push it out of the sorted, trimmed archive while
+    // the storage write still succeeds, and acknowledging the
+    // chunk would release the server's retained replay for a
+    // transcript that was never saved.
+    const others = [...merged.values()]
+      .filter((item) => item.chatId !== chatId)
+      .sort((left, right) => right.updatedAt - left.updatedAt)
+      .slice(0, SAVED_CHAT_LIMIT - 1);
+    savedChats = [entry, ...others]
+      .sort((left, right) => right.updatedAt - left.updatedAt)
+      .slice(0, SAVED_CHAT_LIMIT);
+    const survived = savedChats.some((item) => item.chatId === chatId);
+    const stored =
+      survived &&
+      writeStorage(SAVED_CHATS_KEY, JSON.stringify(savedChats));
+    // Verify by reading back inside the lock: the entry that
+    // would be acknowledged must be in the stored archive with
+    // every message this write carried.
+    const readBack = stored
+      ? loadSavedChats().find((item) => item.chatId === chatId)
+      : undefined;
+    const storedIds = new Set(
+      (readBack?.messages ?? [])
+        .map((message) => message.id)
+        .filter((id): id is string => typeof id === "string")
+    );
+    const verified =
+      stored &&
+      readBack !== undefined &&
+      entry.messages.every(
+        (message) => message.id === undefined || storedIds.has(message.id)
+      );
+    if (verified && crossTabLocked) {
+      // Entries that survived trimming are durable now; any the
+      // trim dropped stay in memory for a later write.
+      for (const item of savedChats) unsavedChats.delete(item.chatId);
+      // An earlier write may have omitted replayed messages
+      // for this chat that a later chunk's snapshot no longer
+      // carries. The omission is only over once the stored
+      // archive verifiably holds every omitted id -- this
+      // write carried them again, or another tab stored them
+      // -- because acknowledging any chunk before that would
+      // release the server's retained replay cumulatively,
+      // omitted prefix included. Until then resolve false so
+      // no chunk of this chat is acknowledged.
+      const omitted = omittedReplayByChat.get(chatId);
+      if (omitted && [...omitted].every((id) => storedIds.has(id))) {
+        omittedReplayByChat.delete(chatId);
+      }
+      return !omittedReplayByChat.has(chatId);
+    }
+    // Not durable: storage rejected it, verification failed, or
+    // another tab could still overwrite it with a stale copy.
+    // Keep this chat in the bounded fallback cache for the page
+    // until a later write stores it durably or another tab's
+    // stored archive is seen to hold it in full.
+    rememberUnsavedChat(entry);
+    return false;
+  }).then((durable) => {
+    if (refs.settingsDialog.open) renderSavedChats();
+    return durable;
+  });
+}
+
+/** Server ids of the entries that reached the page as resumed history. */
+function replayedIdsOf(messages: UiMessage[]): Set<string> {
+  return new Set(
+    messages
+      .filter((entry) => entry.replayed && entry.serverId !== undefined)
+      .map((entry) => entry.serverId as string)
+  );
+}
+
+function persistCurrentChat(ended: boolean): Promise<boolean> {
+  if (!state.chatId) return Promise.resolve(false);
+  // The transcript on screen may be partial while history is
+  // still arriving in chunks; writeSavedChat unions it into the
+  // existing archive, so a partial replay never replaces a
+  // complete archive with a truncated one and live messages
+  // received during the replay are saved even if the remaining
+  // chunks never arrive. The snapshot is taken now,
+  // synchronously, so a queued write cannot capture a later
+  // chat's messages under this chat's id.
+  return writeSavedChat(
+    state.chatId,
+    toSavedMessages(state.messages),
+    ended,
+    savedChatsEpoch,
+    replayedIdsOf(state.messages)
+  );
+}
+
+/**
+ * Merge one ended replay chunk into the retained transcript and
+ * the saved archive. The chat is not reopened; once the final
+ * chunk lands, the archive holds the complete transcript,
+ * including any live messages received before the chat ended.
+ */
+function mergeEndedReplayChunk(
+  message: Extract<ServerMessage, { type: "resumed" }>
+): Promise<boolean> {
+  // Another tab may have cleared the archive since the buffer
+  // was retained; learn that before merging, or this chunk's
+  // snapshot would carry the pre-clear messages back in.
+  dropPreClearUnsavedChats();
+  if (!endedReplay || endedReplay.chatId !== message.chatId) {
+    endedReplay = { chatId: message.chatId, messages: [] };
+  }
+  const known = new Set(
+    endedReplay.messages
+      .map((entry) => entry.serverId)
+      .filter((id): id is string => typeof id === "string")
+  );
+  for (const entry of message.messages) {
+    if (known.has(entry.id)) continue;
+    known.add(entry.id);
+    endedReplay.messages.push({
+      key: `srv:${entry.id}`,
+      serverId: entry.id,
+      clientMsgId: entry.clientMsgId,
+      from: entry.from,
+      text: entry.text,
+      createdAt: entry.createdAt,
+      seq: entry.seq,
+      status: "sent",
+      replayed: true,
+      order: nextOrder()
+    });
+  }
+  endedReplay.messages = sortMessages(endedReplay.messages);
+  const snapshot = toSavedMessages(endedReplay.messages);
+  const replayedIds = replayedIdsOf(endedReplay.messages);
+  if (!message.moreHistory) endedReplay = null;
+  // Tag the snapshot with the epoch it was captured in: if a
+  // clear queued ahead of this write lands first, writeSavedChat
+  // rejects the replayed part inside the lock instead of
+  // restoring the cleared prefix, and a chunk with nothing else
+  // to store stays unacknowledged. Live messages retained in
+  // the buffer from before the chat left the screen are not
+  // tagged replayed, so one that arrived after a clear click
+  // is still stored.
+  return writeSavedChat(
+    message.chatId,
+    snapshot,
+    true,
+    savedChatsEpoch,
+    replayedIds
+  );
 }
 
 function renderSavedChats(): void {
@@ -1963,10 +3031,82 @@ function onRedeemBackupCode(): void {
 }
 
 function onClearSavedChats(): void {
-  savedChats = [];
-  unsavedChats.clear();
-  removeStorage(SAVED_CHATS_KEY);
-  renderSavedChats();
+  // Record what exists at click time before queueing, so a
+  // save submitted after the click but before the locked
+  // callback runs -- a new match and message while the lock is
+  // occupied -- is recognised as a new save instead of being
+  // rejected with the cleared snapshots (see writeSavedChat).
+  const clearRequest = capturePendingSavedChatsClear(pendingSavedChatsClear);
+  pendingSavedChatsClear = clearRequest;
+  // Drop the ended-replay buffer at click time, before the
+  // clear is queued: a chunk arriving after the click but
+  // before the locked callback runs would otherwise merge into
+  // the pre-clear buffer and queue a snapshot, after the clear,
+  // that restores the cleared transcript. Writes queued before
+  // the click requested the lock first and are removed by the
+  // clear; chunks after the click start a new buffer.
+  endedReplay = null;
+  // Clear under the same cross-tab lock as the archive writes,
+  // requested in call order: writes submitted before the clear
+  // land first and are discarded by it, and another tab's write
+  // must not interleave with the removal. The clear also starts
+  // a new archive epoch, so a tab still holding cached entries
+  // from before the clear drops them instead of merging them
+  // back on its next write. A write submitted after the clear
+  // may still store its chat; that is a new save, not a
+  // resurrection.
+  refs.savedChatsStatus.textContent = "";
+  void runSavedChatsWrite(() => {
+    try {
+      const nextEpoch = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      // The new epoch is what tells other tabs to drop their
+      // pre-clear caches. If it cannot be stored (for example a
+      // full localStorage), removing the archive anyway would
+      // leave those tabs on the old epoch, free to merge cleared
+      // messages back in, so abort the clear and keep the archive
+      // until the epoch write can succeed.
+      if (
+        !writeStorage(SAVED_CHATS_EPOCH_KEY, nextEpoch) ||
+        readStorage(SAVED_CHATS_EPOCH_KEY) !== nextEpoch
+      ) {
+        return false;
+      }
+      savedChatsEpoch = nextEpoch;
+      // The whole fallback cache goes with the archive. Every
+      // entry in it was cached by a write that requested the
+      // lock before this clear, so it predates the click --
+      // including a pre-click write for a chat that had already
+      // left the screen and so was missing from the click-time
+      // record, which retagging by chat id would have kept as
+      // post-clear data and later merged back. A save submitted
+      // after the click requests the lock after this clear, so
+      // it cannot have populated the cache yet; when it runs it
+      // caches under the new epoch if it still cannot store.
+      unsavedChats.clear();
+      removeStorage(SAVED_CHATS_KEY);
+      if (readStorage(SAVED_CHATS_KEY) !== null) {
+        // The epoch moved but the archive itself is still stored;
+        // show what is actually there instead of an empty list.
+        savedChats = loadSavedChats();
+        return false;
+      }
+      savedChats = [];
+      return true;
+    } finally {
+      // Saves queued behind this clear captured the record at
+      // submit time; saves submitted from now on carry the new
+      // epoch and need no record. A second clear still queued
+      // keeps its own record.
+      if (pendingSavedChatsClear === clearRequest) {
+        pendingSavedChatsClear = null;
+      }
+    }
+  }).then((cleared) => {
+    renderSavedChats();
+    refs.savedChatsStatus.textContent = cleared
+      ? ""
+      : "Saved chats could not be cleared because browser storage is full or blocked. Nothing was deleted; free up space and try again.";
+  });
 }
 
 // --- Config and boot --------------------------------------------------------
@@ -2012,6 +3152,7 @@ refs.logoutOthersBtn.addEventListener("click", () => {
 });
 refs.settingsBtn.addEventListener("click", () => {
   refs.backupStatus.textContent = "";
+  refs.savedChatsStatus.textContent = "";
   renderSettingsForm();
   renderSavedChats();
   refs.settingsDialog.showModal();
@@ -2026,7 +3167,7 @@ refs.notifyToggle.addEventListener("change", onNotifyToggle);
 refs.saveChatsToggle.addEventListener("change", () => {
   state.settings.saveChats = refs.saveChatsToggle.checked;
   saveSettings();
-  if (state.settings.saveChats) persistCurrentChat(false);
+  if (state.settings.saveChats) void persistCurrentChat(false);
 });
 refs.backupCreateBtn.addEventListener("click", onCreateBackupCode);
 refs.backupRedeemBtn.addEventListener("click", onRedeemBackupCode);
@@ -2063,11 +3204,44 @@ window.addEventListener("online", () => {
 });
 // Keep saved chats in step when another tab adds, changes, or clears them.
 window.addEventListener("storage", (event) => {
-  if (event.key !== null && event.key !== SAVED_CHATS_KEY) return;
+  if (
+    event.key !== null &&
+    event.key !== SAVED_CHATS_KEY &&
+    event.key !== SAVED_CHATS_EPOCH_KEY
+  ) {
+    return;
+  }
+  // A clear in another tab starts a new epoch: cached entries
+  // from before it are dropped, not merged back.
+  dropPreClearUnsavedChats();
+  const stored = loadSavedChats();
+  if (
+    stored.length === 0 &&
+    (event.key === null || event.newValue === null)
+  ) {
+    // The archive itself was removed in another tab (or storage
+    // was cleared) without an epoch this tab can see, for
+    // example by an older tab: the fallback cache must not
+    // resurrect it on the next write either.
+    unsavedChats.clear();
+    endedReplay = null;
+    savedChats = [];
+    if (refs.settingsDialog.open) renderSavedChats();
+    return;
+  }
+  reconcileUnsavedChats(stored);
   const merged = new Map<string, SavedChatEntry>();
-  for (const item of loadSavedChats()) merged.set(item.chatId, item);
-  for (const [chatId, item] of unsavedChats) merged.set(chatId, item);
-  savedChats = [...merged.values()].sort((left, right) => right.updatedAt - left.updatedAt).slice(0, SAVED_CHAT_LIMIT);
+  for (const item of stored) merged.set(item.chatId, item);
+  for (const [chatId, cached] of unsavedChats) {
+    const storedEntry = merged.get(chatId);
+    merged.set(
+      chatId,
+      storedEntry ? mergeSavedEntry(storedEntry, cached.entry) : cached.entry
+    );
+  }
+  savedChats = [...merged.values()]
+    .sort((left, right) => right.updatedAt - left.updatedAt)
+    .slice(0, SAVED_CHAT_LIMIT);
   if (refs.settingsDialog.open) renderSavedChats();
 });
 document.addEventListener("visibilitychange", () => {

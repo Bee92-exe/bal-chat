@@ -136,6 +136,13 @@ describe("Phase C safety decisions", () => {
     const fresh = reports.find((report) => report.note === "new");
     expect(old?.snapshot).toBeNull();
     expect(fresh?.snapshot).toEqual(snapshot);
+
+    // A corrupt or legacy snapshot value must not break the reports list.
+    server.store.db
+      .prepare("UPDATE reports SET snapshot = ? WHERE note = 'new'")
+      .run(JSON.stringify([{ seq: "x", from: "nobody", text: 42 }, "junk"]));
+    const afterCorrupt = server.store.getReports().find((report) => report.note === "new");
+    expect(afterCorrupt?.snapshot).toBeNull();
   });
 
   it("loads custom moderation words from a startup file", async () => {
@@ -144,7 +151,7 @@ describe("Phase C safety decisions", () => {
     const file = join(dir, "words.txt");
     writeFileSync(
       file,
-      ["# custom rules", "", "severe: severewordx", "plainabuse", "abuse: jerkwordx", ""].join("\n")
+      ["# custom rules", "", "severe: severewordx", "plainabuse", "abuse: jerkwordx", "x".repeat(101), ""].join("\n")
     );
     await server.close();
     server = await startTestServer({ moderationWordsFile: file });

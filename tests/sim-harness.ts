@@ -5,6 +5,11 @@
  * retry, report, block, twin tabs). Every step checks the core safety
  * invariants. The same seed always makes the same choices, so any failure can
  * be replayed by running that seed again.
+ *
+ * This in-process run drives ChatService directly for deterministic replay.
+ * The real HTTP/WebSocket lifecycle (upgrade, close event, detach, resume)
+ * is covered separately by the seeded socket simulation in
+ * tests/simulation.test.ts, which routes actors through a temporary server.
  */
 import { solveBotCheck } from "../src/bot-check.js";
 import {
@@ -280,7 +285,7 @@ export function runSimulation(seed: number, options: SimulationOptions = {}): Si
           .get(message.chatId) as
           | { a_session: string; b_session: string; a_seat: string | null; b_seat: string | null }
           | undefined;
-        if (!row) fail(`matched chat ${message.chatId} is not in the store`);
+        if (!row) fail("matched chat is not in the store");
         if (row!.a_session === row!.b_session) fail("a session matched with itself");
         if (!row!.a_seat || !row!.b_seat || row!.a_seat === row!.b_seat) {
           fail("two tabs of one seat matched");
@@ -335,6 +340,7 @@ export function runSimulation(seed: number, options: SimulationOptions = {}): Si
   const drain = (): void => {
     let guard = 0;
     for (;;) {
+      clock.flushImmediates();
       let handled = false;
       for (const actor of actors) {
         const conn = actor.conn;
@@ -345,7 +351,6 @@ export function runSimulation(seed: number, options: SimulationOptions = {}): Si
           handleMessage(actor, message);
         }
       }
-      clock.flushImmediates();
       if (!handled) return;
       guard += 1;
       if (guard > 500) fail("server messages did not settle");
@@ -355,6 +360,16 @@ export function runSimulation(seed: number, options: SimulationOptions = {}): Si
   const randomActor = (): Actor => actors[Math.floor(actionRng() * actors.length)]!;
 
   const connect = (actor: Actor, mode: "new" | "resume" | "same-seat"): void => {
+    if (actor.state) {
+      // Replacement connection: detach the previous one so its session cannot
+      // keep matching or receiving events nobody validates.
+      const previous = actor.state;
+      actor.conn = null;
+      actor.state = null;
+      actor.inChatId = null;
+      service.detach(previous);
+      drain();
+    }
     const conn = new SimConnection(`conn-${connSeq++}`, "203.0.113.7");
     actor.conn = conn;
     actor.state = service.attach(conn);
@@ -389,7 +404,7 @@ export function runSimulation(seed: number, options: SimulationOptions = {}): Si
          HAVING MIN(seq) != 1 OR MAX(seq) != COUNT(*)`
       )
       .all() as Array<{ chat_id: string }>;
-    if (gaps.length > 0) fail(`sequence gap in chat ${gaps[0]!.chat_id}`);
+    if (gaps.length > 0) fail(`sequence gap in ${gaps.length} chat(s)`);
 
     const duplicates = store.db
       .prepare(
@@ -397,7 +412,7 @@ export function runSimulation(seed: number, options: SimulationOptions = {}): Si
          GROUP BY sender_session, client_msg_id HAVING COUNT(*) > 1`
       )
       .all() as Array<{ client_msg_id: string }>;
-    if (duplicates.length > 0) fail(`duplicate stored message ${duplicates[0]!.client_msg_id}`);
+    if (duplicates.length > 0) fail(`duplicate stored message in ${duplicates.length} sender/id pair(s)`);
 
     const selfMatches = store.db
       .prepare(
@@ -405,7 +420,7 @@ export function runSimulation(seed: number, options: SimulationOptions = {}): Si
          WHERE a_session = b_session OR (a_seat IS NOT NULL AND a_seat = b_seat)`
       )
       .all() as Array<{ id: string }>;
-    if (selfMatches.length > 0) fail(`stored self-match chat ${selfMatches[0]!.id}`);
+    if (selfMatches.length > 0) fail(`stored self-match in ${selfMatches.length} chat(s)`);
 
     const sharedSessions = store.db
       .prepare(
@@ -416,10 +431,11 @@ export function runSimulation(seed: number, options: SimulationOptions = {}): Si
          ) GROUP BY session_id HAVING COUNT(*) > 1`
       )
       .all() as Array<{ session_id: string }>;
-    if (sharedSessions.length > 0) fail(`session ${sharedSessions[0]!.session_id} is in two open chats`);
+    if (sharedSessions.length > 0) fail(`${sharedSessions.length} session(s) in two open chats`);
   };
 
   const performAction = (): string => {
+    actionName = "choosing";
     const actor = randomActor();
     const roll = actionRng();
     const nextId = (): string => {
@@ -429,62 +445,78 @@ export function runSimulation(seed: number, options: SimulationOptions = {}): Si
 
     if (!actor.conn) {
       if (roll < 0.45 && actor.token) {
+        actionName = "resume";
         connect(actor, "resume");
         return "resume";
       }
       if (roll < 0.85) {
+        actionName = "connect";
         connect(actor, actor.seatToken && roll < 0.65 ? "same-seat" : "new");
         return "connect";
       }
+      actionName = "tick";
       clock.advance(2_000 + Math.floor(actionRng() * 8_000));
+      drain();
       return "tick";
     }
 
     if (actor.inChatId) {
       if (roll < 0.42) {
+        actionName = "send";
         actor.helloBase = null;
         sendRaw(actor, { type: "send", clientMsgId: nextId(), text: `hello from ${actor.index}` });
         return "send";
       }
       if (roll < 0.58 && actor.retryIds.length > 0) {
+        actionName = "retry";
         const id = actor.retryIds[Math.floor(actionRng() * actor.retryIds.length)]!;
         sendRaw(actor, { type: "send", clientMsgId: id, text: "retry" });
         return "retry";
       }
       if (roll < 0.68) {
+        actionName = "leave";
         sendRaw(actor, { type: "leave" });
         return "leave";
       }
       if (roll < 0.74) {
+        actionName = "block";
         sendRaw(actor, { type: "block", chatId: actor.inChatId });
         return "block";
       }
       if (roll < 0.80) {
+        actionName = "report";
         sendRaw(actor, { type: "report", chatId: actor.inChatId, category: "spam", note: "sim" });
         return "report";
       }
       if (roll < 0.86) {
+        actionName = "typing";
         sendRaw(actor, { type: "typing", on: actionRng() < 0.5 });
         return "typing";
       }
       if (roll < 0.94) {
+        actionName = "drop";
         disconnect(actor);
         return "drop";
       }
+      actionName = "tick";
       clock.advance(1_000 + Math.floor(actionRng() * 14_000));
+      drain();
       return "tick";
     }
 
     if (roll < 0.40) {
+      actionName = "find";
       actor.helloBase = null;
       sendRaw(actor, { type: "find" });
       return "find";
     }
     if (roll < 0.50) {
+      actionName = "cancel";
       sendRaw(actor, { type: "cancel_find" });
       return "cancel";
     }
     if (roll < 0.56 && actor.seatToken && actors.length < 12) {
+      actionName = "twin";
       // A second tab on the same seat. Matching must never pair the two.
       const twin = newActor(actors.length, actor.seatToken);
       actors.push(twin);
@@ -492,14 +524,18 @@ export function runSimulation(seed: number, options: SimulationOptions = {}): Si
       return "twin";
     }
     if (roll < 0.72) {
+      actionName = "drop";
       disconnect(actor);
       return "drop";
     }
     if (roll < 0.82) {
+      actionName = "tab";
       connect(actor, "new");
       return "tab";
     }
+    actionName = "tick";
     clock.advance(1_000 + Math.floor(actionRng() * 14_000));
+    drain();
     return "tick";
   };
 
@@ -519,6 +555,9 @@ export function runSimulation(seed: number, options: SimulationOptions = {}): Si
       .count;
     return { seed, ok: true, error: null, log, chats, messages };
   } catch (error) {
+    // Record the step that threw. The probe path already logged its step
+    // before running, so only append when the log is short by one entry.
+    if (stepNo > 0 && log.length < stepNo) log.push(`${stepNo}:${actionName}`);
     const message = error instanceof Error ? error.message : String(error);
     return {
       seed,

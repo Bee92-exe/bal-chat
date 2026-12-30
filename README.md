@@ -13,7 +13,7 @@ grab it, customise it, and run your own.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Node](https://img.shields.io/badge/node-%3E%3D22-5FA04E)
 ![TypeScript](https://img.shields.io/badge/TypeScript-7-3178C6)
-![Tests](https://img.shields.io/badge/tests-107%20integration-brightgreen)
+![Tests](https://img.shields.io/badge/tests-135%20integration-brightgreen)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-orange.svg)](CONTRIBUTING.md)
 
 [Quick start](#quick-start) ·
@@ -78,7 +78,7 @@ The bundled reference client (optional — the server works with any WebSocket c
 | Real-time | **`ws` 8** (raw WebSocket) | Small JSON protocol on `/ws`; no framework lock-in for clients |
 | Database | **SQLite (WAL)** via `better-sqlite3` | One file, in-place migrations, online backup; no external services |
 | Reference client | **Plain TypeScript + Vite 8**, no framework | Optional UI you can delete or replace; self-hosted fonts |
-| Tests | **Vitest 5** — 107 integration tests | Real HTTP + WebSocket sockets against a temporary SQLite DB |
+| Tests | **Vitest 5** — 135 integration tests | Real HTTP + WebSocket sockets against a temporary SQLite DB |
 | Ops | **Docker / Compose**, backup · restore · load-test scripts | Single container, loopback bind by default, non-root |
 | Tooling | `tsx` for dev/scripts, GitHub Actions CI, Dependabot, CodeQL | Typecheck + tests + build on every PR |
 
@@ -355,7 +355,7 @@ digest = sha256(table)              # hex must start with BOT_CHECK_DIFFICULTY z
 
 | Type | Fields | Effect |
 | --- | --- | --- |
-| `hello` | `token?`, `seatToken?`, `pow?` | Start or resume a session. Unknown token starts a new session; unknown `seatToken` starts a new seat. New sessions get `challenge` first, then `hello` again with `pow`. |
+| `hello` | `token?`, `seatToken?`, `pow?`, `historyChunks?` | Start or resume a session. Unknown token starts a new session; unknown `seatToken` starts a new seat. New sessions get `challenge` first, then `hello` again with `pow`. Set `historyChunks: true` only if the client merges chunked `resumed` history (below); without it, the whole replay window arrives in one frame. |
 | `find` | — | Join the waiting queue. Errors with `already_in_chat` when in a chat. |
 | `cancel_find` | — | Leave the waiting queue. |
 | `send` | `clientMsgId`, `text` | Store and send one message. |
@@ -373,6 +373,7 @@ digest = sha256(table)              # hex must start with BOT_CHECK_DIFFICULTY z
 | `friend_invite` | `seatId` | Invite an online friend to a private chat. |
 | `friend_invite_respond` | `seatId`, `accept` | Accept or decline an invite. Accepting starts a chat for both. |
 | `seat_logout_others` | — | Remove every other seat token for this seat and disconnect other devices (close `4003`). This device keeps its token. |
+| `history_ack` | `chatId`, `chunk` | Confirm a chunked `resumed` chunk was received and merged. The server retains an ended chat's replay until its final chunk is acknowledged, then releases it; an unacknowledged replay resumes from the last acknowledged chunk on the next `hello`, so merge resent chunks by message `id`. Acknowledgement is not the only limit on recoverability: an ended replay is retained for only 15 minutes once it is marked ended, and enqueueing a fifth retained replay for the session can evict an unacknowledged ended replay, so a client that needs the transcript must merge (and, when it saves chats, store) each chunk promptly instead of relying on a later resume. Acknowledge only once that store is durable: if the archive is shared (for example one `localStorage` value rewritten whole by every browser tab), the read-merge-write must be atomic across tabs -- the reference client serialises it with the Web Locks API and withholds the acknowledgement where that lock is unavailable -- or another tab's stale copy can overwrite the acknowledged prefix after the server has released it. Send the acknowledgement only on the connection that received the chunk, and only while it is still current: if storing the chunk finishes after a reconnect, withhold it instead of confirming the replacement replay's same-index chunk, whose own messages may not be stored yet -- the server likewise ignores an acknowledgement for a chunk last handed to a different connection, and the unacknowledged chunk is resent. Tabs still running an older client that rewrites the shared archive without the lock can overwrite an acknowledged prefix the same way, so reload or close older tabs sharing the archive before relying on a saved transcript during a rollout. |
 | `ping` | `t` | Liveness check; server answers `pong` with the same `t`. |
 
 ### Server → client
@@ -382,13 +383,13 @@ digest = sha256(table)              # hex must start with BOT_CHECK_DIFFICULTY z
 | `challenge` | `challenge`, `difficulty` | Solve the proof of work for a new session, then send `hello` again with `pow`. |
 | `ready` | `protocol`, `token`, `sessionId`, `seatToken`, `activeChat`, `bannedUntil?` | Reply to `hello`. Keep `token` for reconnects and `seatToken` for the seat. |
 | `online` | `count` | Connected session count after presence changes. |
-| `resumed` | `chatId`, `partnerPresent`, `messages[]` | Restored chat, with up to 500 saved messages. |
-| `searching` / `idle` | — | Queue state changed. |
+| `resumed` | `chatId`, `partnerPresent`, `messages[]`, `moreHistory`, `chunk`, `continuation`, `ended?` | Restored chat, with up to 500 saved messages, oldest first. For `historyChunks` clients a large history arrives in several frames: merge chunks while `moreHistory` is true, answer each with `history_ack` carrying its zero-based `chunk` index, and merge by message `id` because unacknowledged chunks are resent after a reconnect; `continuation: true` marks every chunk after the first. If the chat ends during the replay — the partner leaves, or the recipient leaves, blocks, or reports — the remaining chunks still arrive, marked `ended: true`, finish ahead of any newer chat's replay, and resume from the last acknowledged chunk on the next `hello` if the socket drops first; merge them into the saved transcript without reopening the chat. That recovery is bounded: an ended replay is retained for only 15 minutes once it is marked ended, and enqueueing a fifth retained replay for the session can evict an unacknowledged ended replay, so acknowledgement alone does not guarantee a later resume. Other clients get one frame with `moreHistory: false`. |
+| `searching` / `idle` | `recoveredChatId?` (searching only) | Queue state changed. `recoveredChatId` is set when searching is restored after a matched frame could not be delivered and that chat was rolled back: clear exactly that chat before showing the searching view. |
 | `matched` | `chatId`, `role`, `partner` | Chat started; roles are `a` and `b`, partner label is `Stranger`. |
 | `message` | `message` | Incoming message: `id`, `seq`, `text`, `from: "them"`, `createdAt`. |
 | `ack` | `clientMsgId`, `messageId`, `seq`, `createdAt`, `duplicate`, `delivered` | Message stored. Retries return the first ids with `duplicate: true`. |
 | `typing` | `on` | Partner typing state. |
-| `partner_away` | `graceMs` | Partner lost connection; seat held for this long. |
+| `partner_away` | `graceMs`, `graceStarted` | Partner lost connection. `graceStarted: false` is an early presence notice while the partner socket is closing but has not detached; only `graceStarted: true` starts the `graceMs` countdown. |
 | `partner_back` | — | Partner returned inside the grace time. |
 | `partner_left` | `reason` | Chat ended: `left` or `timeout`. |
 | `left` | `reason` | Reply to the leaver: `you_left`, `blocked`, or `reported`. |
@@ -491,8 +492,8 @@ npm run soak -- ws://127.0.0.1:3000/ws    # repeated chats for a set time
 
 - **Backup** uses the SQLite online backup API and is safe while the server runs. Both scripts load `.env`, and explicit environment values win.
 - **Restore** refuses while the server holds the lock database (`<db>.server.lock`), checkpoints the stopped database, refuses if stale `-wal`/`-shm` sidecars remain, stages the copy next to the target, swaps it in, and keeps the previous database as `<db>.before-restore`.
-- **Load test** env: `PAIRS` (20), `MESSAGES` (10), `BOTH_SIDES=1`, `PRESSURE=1`, `QUIET_WAIT_MS=41000`, `TIMEOUT_MS`, `ADMIN_TOKEN`, `ADMIN_OVERVIEW_URL`. It prints throughput, p50/p95/p99/max latency, client event-loop lag, and optional server metrics, server lag, and memory. Keep `MESSAGES` below 290 so the frame cap does not close the client. Raise per-IP limits on the test server when one machine acts as many users. `ADMIN_TOKEN` is sent only over HTTPS or to a loopback address.
-- **Soak test** env: `DURATION_MS` (60000), `PAIRS` (5), `MESSAGES` (5), `PAUSE_MS` (200), `SAMPLE_MS` (5000), `TIMEOUT_MS`, `ADMIN_TOKEN`. It repeats full chats for the whole time and prints event-loop lag. With `ADMIN_TOKEN` it samples server memory from the admin overview, so flat memory is visible. The pause keeps clients under the frame-flood limit. Raise server limits as for the load test.
+- **Load test** env: `PAIRS` (20), `MESSAGES` (10), `BOTH_SIDES=1`, `PRESSURE=1`, `QUIET_WAIT_MS=41000`, `TIMEOUT_MS`, `ADMIN_TOKEN` + `ADMIN_OVERVIEW=1`, `ADMIN_OVERVIEW_URL`. It prints throughput, p50/p95/p99/max latency, client event-loop lag, and optional server metrics, server lag, and memory. Keep `MESSAGES` below 290 so the frame cap does not close the client. Raise per-IP limits on the test server when one machine acts as many users. `ADMIN_TOKEN` is sent only with the separate `ADMIN_OVERVIEW=1` opt-in, and only over HTTPS or to a loopback address, so an inherited token is never sent to a target by accident.
+- **Soak test** env: `DURATION_MS` (60000), `PAIRS` (5), `MESSAGES` (5), `PAUSE_MS` (200), `SAMPLE_MS` (5000), `TIMEOUT_MS`, `ADMIN_TOKEN` + `ADMIN_OVERVIEW=1`. It repeats full chats for the whole time and prints event-loop lag. With `ADMIN_TOKEN` and `ADMIN_OVERVIEW=1` it samples server memory from the admin overview, so flat memory is visible. The pause keeps clients under the frame-flood limit. Raise server limits as for the load test.
 
 ---
 
@@ -674,7 +675,7 @@ Keep the MIT notice in [LICENSE](LICENSE) for inherited code and add your own li
 
 ```bash
 npm run typecheck   # server, tests, and web type check
-npm test            # 107 integration tests against a real HTTP + WebSocket server and temp SQLite
+npm test            # 135 integration tests against a real HTTP + WebSocket server and temp SQLite
 npm run build       # compiles the server and builds the reference page into web/dist
 ```
 
@@ -683,7 +684,7 @@ The tests use real sockets and a temporary database; they do not mock the chat s
 The seeded simulation uses a fixed seed set. To replay one seed, run `SIM_SEED=7 npx vitest run tests/simulation.test.ts`.
 
 <details>
-<summary>Test files (20 files, 107 tests)</summary>
+<summary>Test files (20 files, 135 tests)</summary>
 
 | File | Covers |
 | --- | --- |
@@ -702,7 +703,7 @@ The seeded simulation uses a fixed seed set. To replay one seed, run `SIM_SEED=7
 | `tests/reliability.test.ts` | Seat auto-pause, adaptive bucket, shared seat bucket, cooldown, queue cap, write queue, bot-check cost, lock across eviction |
 | `tests/migrations.test.ts` | Legacy database gets seats before strikes, pauses, reports, chat seats, and blocks are backfilled |
 | `tests/lock.test.ts` | Single-owner database lock, stable lock file across owners, non-database lock refusal |
-| `tests/simulation.test.ts` | Seeded simulation on a fake clock: no self-match, no blocked-seat match, no session in two chats, no duplicate on retry, no sequence gaps, exact seed replay |
+| `tests/simulation.test.ts` | Seeded simulation on a fake clock (no self-match, no blocked-seat match, no session in two chats, no duplicate on retry, no sequence gaps, exact seed replay) plus a seeded run over real WebSockets: match, message, leave, drop and resume |
 | `tests/log-redaction.test.ts` | Logs hold no admin token, session or seat token, backup code, message body, or report note |
 | `tests/crash-safety.test.ts` | Hard-kill server, database integrity, open chats closed on restart, saved session and retry still work |
 | `tests/operability.test.ts` | Slow-consumer close, admin event-loop lag and memory, bounded cleanup batches |

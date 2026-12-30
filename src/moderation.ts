@@ -186,7 +186,7 @@ function cleanWordRules(rules: readonly string[]): string[] {
   const cleaned: string[] = [];
   for (const raw of rules) {
     const rule = raw.trim();
-    if (!rule) continue;
+    if (!rule || Array.from(rule).length > MAX_WORD_RULE_LENGTH) continue;
     const key = normalizeWords(rule);
     if (!key || seen.has(key)) continue;
     seen.add(key);
@@ -296,18 +296,34 @@ function looksLikeContact(rawLower: string): boolean {
   return LOCAL_PHONE_PATTERN.test(compactDigits) || LONG_DIGITS_PATTERN.test(compactDigits);
 }
 
+// Custom lists are cached by identity in the chat service, so normalising
+// them once per list object keeps per-message work to matching only.
+const NORMALIZED_CUSTOM = new WeakMap<
+  ModerationWordLists,
+  { severe: string[]; abuse: string[] }
+>();
+
+function normalizedCustom(custom: ModerationWordLists): { severe: string[]; abuse: string[] } {
+  let cached = NORMALIZED_CUSTOM.get(custom);
+  if (!cached) {
+    cached = {
+      severe: custom.severe.map(normalizeWords).filter(Boolean),
+      abuse: custom.abuse.map(normalizeWords).filter(Boolean)
+    };
+    NORMALIZED_CUSTOM.set(custom, cached);
+  }
+  return cached;
+}
+
 export function moderateText(input: string, custom?: ModerationWordLists): ModerationHit | null {
   const rawLower = stripInvisible(input);
   const words = normalizeWords(input);
 
+  const extra = custom ? normalizedCustom(custom) : null;
   const severeRules =
-    custom && custom.severe.length > 0
-      ? [...SEVERE_NORMALIZED, ...custom.severe.map(normalizeWords)]
-      : SEVERE_NORMALIZED;
+    extra && extra.severe.length > 0 ? [...SEVERE_NORMALIZED, ...extra.severe] : SEVERE_NORMALIZED;
   const abuseRules =
-    custom && custom.abuse.length > 0
-      ? [...ABUSE_NORMALIZED, ...custom.abuse.map(normalizeWords)]
-      : ABUSE_NORMALIZED;
+    extra && extra.abuse.length > 0 ? [...ABUSE_NORMALIZED, ...extra.abuse] : ABUSE_NORMALIZED;
 
   if (severeRules.some((rule) => matchesWord(words, rule))) {
     return { tier: 3, category: "severe" };

@@ -13,7 +13,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Node](https://img.shields.io/badge/node-%3E%3D22-5FA04E)
 ![TypeScript](https://img.shields.io/badge/TypeScript-7-3178C6)
-![Tests](https://img.shields.io/badge/tests-107%20integration-brightgreen)
+![Tests](https://img.shields.io/badge/tests-135%20integration-brightgreen)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-orange.svg)](CONTRIBUTING.md)
 
 [দ্রুত শুরু](#quick-start) ·
@@ -80,7 +80,7 @@
 | Real-time | **`ws` 8** (raw WebSocket) | `/ws`-এ ছোট JSON প্রোটোকল; ক্লায়েন্টের জন্য কোনো framework lock-in নেই |
 | ডেটাবেস | **SQLite (WAL)** via `better-sqlite3` | একটি ফাইল, in-place migration, online backup; বাইরের সার্ভিস লাগে না |
 | রেফারেন্স ক্লায়েন্ট | **Plain TypeScript + Vite 8**, কোনো framework নেই | ঐচ্ছিক UI যা মুছে ফেলা বা বদলানো যায়; self-hosted ফন্ট |
-| টেস্ট | **Vitest 5** — ১০৭টি integration test | অস্থায়ী SQLite DB-র বিপরীতে আসল HTTP + WebSocket socket |
+| টেস্ট | **Vitest 5** — ১৩৫টি integration test | অস্থায়ী SQLite DB-র বিপরীতে আসল HTTP + WebSocket socket |
 | Ops | **Docker / Compose**, backup · restore · load-test স্ক্রিপ্ট | একটি container, ডিফল্টে loopback bind, non-root |
 | Tooling | dev/স্ক্রিপ্টের জন্য `tsx`, GitHub Actions CI, Dependabot, CodeQL | প্রতিটি PR-এ typecheck + test + build |
 
@@ -496,8 +496,8 @@ npm run soak -- ws://127.0.0.1:3000/ws # নির্দিষ্ট সময�
 
 - **Backup** SQLite online backup API ব্যবহার করে এবং সার্ভার চলাকালীনও নিরাপদ। দুটি স্ক্রিপ্টই `.env` লোড করে, আর স্পষ্ট environment মান অগ্রাধিকার পায়।
 - **Restore** সার্ভার lock database ধরে রাখলে (`<db>.server.lock`) প্রত্যাখ্যান করে, বন্ধ হওয়া ডেটাবেসের checkpoint করে, পুরোনো `-wal`/`-shm` ফাইল থাকলে প্রত্যাখ্যান করে, কপিটি টার্গেটের পাশে stage করে, জায়গায় বসায় এবং আগের ডেটাবেস `<db>.before-restore` হিসেবে রেখে দেয়।
-- **Load test** env: `PAIRS` (20), `MESSAGES` (10), `BOTH_SIDES=1`, `PRESSURE=1`, `QUIET_WAIT_MS=41000`, `TIMEOUT_MS`, `ADMIN_TOKEN`, `ADMIN_OVERVIEW_URL`। এটি throughput, p50/p95/p99/max latency, ক্লায়েন্ট event-loop lag এবং ঐচ্ছিক সার্ভার metrics, সার্ভার lag ও memory প্রিন্ট করে। `MESSAGES` ২৯০-এর নিচে রাখুন, যাতে frame সীমা ক্লায়েন্ট বন্ধ না করে। একটি মেশিন অনেক ব্যবহারকারী সেজে টেস্ট করলে টেস্ট সার্ভারে per-IP সীমা বাড়ান। `ADMIN_TOKEN` শুধু HTTPS-এ বা loopback ঠিকানায় পাঠানো হয়।
-- **Soak test** env: `DURATION_MS` (60000), `PAIRS` (5), `MESSAGES` (5), `PAUSE_MS` (200), `SAMPLE_MS` (5000), `TIMEOUT_MS`, `ADMIN_TOKEN`। এটি পুরো সময় ধরে পূর্ণ চ্যাট বারবার চালায় এবং event-loop lag প্রিন্ট করে। `ADMIN_TOKEN` দিলে admin overview থেকে সার্ভারের memory নমুনা নেয়, তাই memory স্থির আছে কি না দেখা যায়। এই pause ক্লায়েন্টকে frame-flood সীমার নিচে রাখে। Load test-এর মতো সার্ভারের সীমা বাড়ান।
+- **Load test** env: `PAIRS` (20), `MESSAGES` (10), `BOTH_SIDES=1`, `PRESSURE=1`, `QUIET_WAIT_MS=41000`, `TIMEOUT_MS`, `ADMIN_TOKEN` + `ADMIN_OVERVIEW=1`, `ADMIN_OVERVIEW_URL`। এটি throughput, p50/p95/p99/max latency, ক্লায়েন্ট event-loop lag এবং ঐচ্ছিক সার্ভার metrics, সার্ভার lag ও memory প্রিন্ট করে। `MESSAGES` ২৯০-এর নিচে রাখুন, যাতে frame সীমা ক্লায়েন্ট বন্ধ না করে। একটি মেশিন অনেক ব্যবহারকারী সেজে টেস্ট করলে টেস্ট সার্ভারে per-IP সীমা বাড়ান। `ADMIN_TOKEN` শুধু আলাদা `ADMIN_OVERVIEW=1` opt-in দিলেই পাঠানো হয়, এবং শুধু HTTPS-এ বা loopback ঠিকানায়, যাতে inherited token ভুল করে কোনো target-এ না যায়।
+- **Soak test** env: `DURATION_MS` (60000), `PAIRS` (5), `MESSAGES` (5), `PAUSE_MS` (200), `SAMPLE_MS` (5000), `TIMEOUT_MS`, `ADMIN_TOKEN` + `ADMIN_OVERVIEW=1`। এটি পুরো সময় ধরে পূর্ণ চ্যাট বারবার চালায় এবং event-loop lag প্রিন্ট করে। `ADMIN_TOKEN` ও `ADMIN_OVERVIEW=1` দিলে admin overview থেকে সার্ভারের memory নমুনা নেয়, তাই memory স্থির আছে কি না দেখা যায়। এই pause ক্লায়েন্টকে frame-flood সীমার নিচে রাখে। Load test-এর মতো সার্ভারের সীমা বাড়ান।
 
 ---
 
@@ -683,7 +683,7 @@ ws.onmessage = (event) => {
 
 ```bash
 npm run typecheck # server, tests, and web type check
-npm test # 107 integration tests against a real HTTP + WebSocket server and temp SQLite
+npm test # 135 integration tests against a real HTTP + WebSocket server and temp SQLite
 npm run build # compiles the server and builds the reference page into web/dist
 ```
 
@@ -692,7 +692,7 @@ npm run build # compiles the server and builds the reference page into web/dist
 Seeded simulation একটি নির্দিষ্ট seed সেট ব্যবহার করে। একটি seed আবার চালাতে `SIM_SEED=7 npx vitest run tests/simulation.test.ts` চালান।
 
 <details>
-<summary>টেস্ট ফাইল (২০টি ফাইল, ১০৭টি টেস্ট)</summary>
+<summary>টেস্ট ফাইল (২০টি ফাইল, ১৩৫টি টেস্ট)</summary>
 
 | ফাইল | যা covered |
 | --- | --- |
@@ -711,7 +711,7 @@ Seeded simulation একটি নির্দিষ্ট seed সেট ব্
 | `tests/reliability.test.ts` | Seat auto-pause, adaptive bucket, shared seat bucket, cooldown, queue সীমা, write queue, bot-check খরচ, eviction জুড়ে lock |
 | `tests/migrations.test.ts` | পুরোনো ডেটাবেসে স্ট্রাইক, pause, report, চ্যাট seat ও block backfill-এর আগে seat বসে |
 | `tests/lock.test.ts` | একক-মালিক ডেটাবেস lock, মালিক বদলেও স্থির lock ফাইল, ডেটাবেস নয় এমন lock প্রত্যাখ্যান |
-| `tests/simulation.test.ts` | Fake clock-এ seeded simulation: নিজের সাথে match নয়, blocked seat-এর সাথে match নয়, এক session দুই chat-এ নয়, retry-তে duplicate নয়, sequence gap নয়, একই seed হুবহু replay |
+| `tests/simulation.test.ts` | Fake clock-এ seeded simulation (নিজের সাথে match নয়, blocked seat-এর সাথে match নয়, এক session দুই chat-এ নয়, retry-তে duplicate নয়, sequence gap নয়, একই seed হুবহু replay) আর আসল WebSocket-এ seeded run: match, message, leave, drop ও resume |
 | `tests/log-redaction.test.ts` | লগে admin token, session বা seat token, backup code, message body বা report note থাকে না |
 | `tests/crash-safety.test.ts` | Server hard-kill, ডেটাবেস integrity, restart-এ খোলা chat বন্ধ হয়, saved session ও retry কাজ করে |
 | `tests/operability.test.ts` | Slow-consumer close, অ্যাডমিনে event-loop lag ও memory, সীমিত batch-এ cleanup |

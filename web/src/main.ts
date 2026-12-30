@@ -348,6 +348,41 @@ interface PendingSavedChatsClear {
   liveMessageIds: Set<string>;
 }
 let pendingSavedChatsClear: PendingSavedChatsClear | null = null;
+// Replayed messages a write omitted because a clear landed
+// ahead of it, by chat. The omission outlives that write: the
+// epoch transition drops the ended-replay buffer, so a later
+// chunk's snapshot no longer carries the omitted message, and
+// acknowledging that later chunk would release the server's
+// whole retained replay -- acknowledgements are cumulative --
+// including the message this page never stored. A write for
+// the chat therefore resolves false while any omitted id is
+// still missing from the stored archive, and only a write
+// that verifiably stores every omitted id (a fresh replay
+// after reconnect carries them again) clears the record. A
+// clear does not clear this map; that is the point of it.
+const omittedReplayByChat = new Map<string, Set<string>>();
+
+function recordOmittedReplayMessages(
+  chatId: string,
+  messageIds: Iterable<string>
+): void {
+  const ids = [...messageIds];
+  if (ids.length === 0) return;
+  const existing = omittedReplayByChat.get(chatId);
+  if (existing) {
+    for (const id of ids) existing.add(id);
+    return;
+  }
+  omittedReplayByChat.set(chatId, new Set(ids));
+  // Bound the record like the archive itself; the oldest
+  // chat's omission is the one whose retained replay is
+  // closest to expiring on the server anyway.
+  while (omittedReplayByChat.size > SAVED_CHAT_LIMIT) {
+    const oldest = omittedReplayByChat.keys().next().value;
+    if (oldest === undefined) break;
+    omittedReplayByChat.delete(oldest);
+  }
+}
 // The saved-chat archive is one localStorage value that every
 // tab reads, merges into, and rewrites whole, so each
 // read-merge-write must be atomic across tabs and take its turn
@@ -2379,7 +2414,14 @@ function messagesAfterClear(
  * what remains but resolves false: the chunk stays
  * unacknowledged and the server keeps its retained copy
  * recoverable until expiry, instead of releasing a message
- * that exists only on screen.
+ * that exists only on screen. The omitted ids are recorded
+ * per chat (see omittedReplayByChat), because the epoch
+ * transition drops the ended-replay buffer and a later
+ * chunk's snapshot no longer carries them: acknowledging
+ * that later chunk would release the whole retained replay
+ * cumulatively, omitted prefix included. Writes for the
+ * chat keep resolving false until one of them verifiably
+ * stores every omitted id.
  */
 function writeSavedChat(
   chatId: string,
@@ -2401,9 +2443,6 @@ function writeSavedChat(
       ? pendingSavedChatsClear
       : null;
   return runSavedChatsWrite((crossTabLocked) => {
-    // Set when the cleared-history filter below removes a
-    // replayed message from this snapshot; see the doc comment.
-    let omittedReplayMessages = false;
     // Saving may have been turned off while this write queued
     // behind another tab's; honour that instead of storing a
     // transcript the user just opted out of keeping.
@@ -2444,7 +2483,23 @@ function writeSavedChat(
         endedReplay = null;
       }
       savedChats = loadSavedChats();
-      if (!clearAtSubmit) return false;
+      if (!clearAtSubmit) {
+        // The whole snapshot is rejected, replayed messages
+        // included. Record them like a filter omission: a
+        // later chunk captured in the new epoch no longer
+        // carries them once the replay buffer above is
+        // dropped, and acknowledging it would release them.
+        recordOmittedReplayMessages(
+          chatId,
+          messages
+            .map((message) => message.id)
+            .filter(
+              (id): id is string =>
+                typeof id === "string" && replayedIds.has(id)
+            )
+        );
+        return false;
+      }
       // Submitted after the clear was requested in this tab:
       // keep only the messages that arrived after the click
       // and store those in the new epoch below. Resumed-history
@@ -2459,18 +2514,29 @@ function writeSavedChat(
       // cleared history only, and returning false keeps a
       // replay chunk unacknowledged and recoverable.
       if (clearAtSubmit.existingChatIds.has(chatId)) {
-        const beforeFilter = messages.length;
+        // A removed replayed message may have been sent after
+        // the click while disconnected rather than being
+        // cleared history; it is not stored below, so record
+        // it as omitted for this chat: this write must not
+        // let its chunk be acknowledged, and neither must a
+        // later chunk whose snapshot no longer carries it.
+        recordOmittedReplayMessages(
+          chatId,
+          messages
+            .map((message) => message.id)
+            .filter(
+              (id): id is string =>
+                typeof id === "string" &&
+                replayedIds.has(id) &&
+                !clearAtSubmit.liveMessageIds.has(id)
+            )
+        );
         messages = messages.filter(
           (message) =>
             !message.id ||
             !replayedIds.has(message.id) ||
             clearAtSubmit.liveMessageIds.has(message.id)
         );
-        // A removed replayed message may have been sent after
-        // the click while disconnected rather than being
-        // cleared history; it is not stored below, so this
-        // write must not let its chunk be acknowledged.
-        omittedReplayMessages = messages.length < beforeFilter;
       }
       messages = messagesAfterClear(messages, clearAtSubmit);
       if (messages.length === 0) return false;
@@ -2533,31 +2599,38 @@ function writeSavedChat(
     // Verify by reading back inside the lock: the entry that
     // would be acknowledged must be in the stored archive with
     // every message this write carried.
+    const readBack = stored
+      ? loadSavedChats().find((item) => item.chatId === chatId)
+      : undefined;
+    const storedIds = new Set(
+      (readBack?.messages ?? [])
+        .map((message) => message.id)
+        .filter((id): id is string => typeof id === "string")
+    );
     const verified =
       stored &&
-      (() => {
-        const readBack = loadSavedChats().find(
-          (item) => item.chatId === chatId
-        );
-        if (!readBack) return false;
-        const storedIds = new Set(
-          readBack.messages
-            .map((message) => message.id)
-            .filter((id): id is string => typeof id === "string")
-        );
-        return entry.messages.every(
-          (message) => message.id === undefined || storedIds.has(message.id)
-        );
-      })();
+      readBack !== undefined &&
+      entry.messages.every(
+        (message) => message.id === undefined || storedIds.has(message.id)
+      );
     if (verified && crossTabLocked) {
       // Entries that survived trimming are durable now; any the
       // trim dropped stay in memory for a later write.
       for (const item of savedChats) unsavedChats.delete(item.chatId);
-      // The remaining messages are stored, but replayed
-      // messages the cleared-history filter omitted are not:
-      // resolving false keeps the chunk unacknowledged so the
-      // server's retained copy stays recoverable.
-      return !omittedReplayMessages;
+      // An earlier write may have omitted replayed messages
+      // for this chat that a later chunk's snapshot no longer
+      // carries. The omission is only over once the stored
+      // archive verifiably holds every omitted id -- this
+      // write carried them again, or another tab stored them
+      // -- because acknowledging any chunk before that would
+      // release the server's retained replay cumulatively,
+      // omitted prefix included. Until then resolve false so
+      // no chunk of this chat is acknowledged.
+      const omitted = omittedReplayByChat.get(chatId);
+      if (omitted && [...omitted].every((id) => storedIds.has(id))) {
+        omittedReplayByChat.delete(chatId);
+      }
+      return !omittedReplayByChat.has(chatId);
     }
     // Not durable: storage rejected it, verification failed, or
     // another tab could still overwrite it with a stale copy.

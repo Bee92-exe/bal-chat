@@ -401,6 +401,26 @@ describe("Phase C safety decisions", () => {
     expect(moderateText("মে.রে ফেলবো")?.tier).toBe(3);
     expect(moderateText("ধর্.ষণকারী")).toBeNull();
 
+    // A mixed-script custom rule keeps its punctuation-split
+    // coverage across the bare script change inside the rule, in
+    // either direction and inside a phrase, while typed whitespace
+    // and a suffix after the split form stay unflagged.
+    const mixed = { severe: ["মাদারchod"], abuse: [] };
+    expect(moderateText("মাদারchod", mixed)?.tier).toBe(3);
+    expect(moderateText("মা.দারchod", mixed)?.tier).toBe(3);
+    expect(moderateText("মাদার.chod", mixed)?.tier).toBe(3);
+    expect(moderateText("মা.দার.chod", mixed)?.tier).toBe(3);
+    expect(moderateText("hey,মা.দারchod", mixed)?.tier).toBe(3);
+    expect(moderateText("মা দারchod", mixed)).toBeNull();
+    expect(moderateText("মা.দারchodx", mixed)).toBeNull();
+    expect(moderateText("মা.দারcho", mixed)).toBeNull();
+    const mixedReverse = { severe: ["chodমাদার"], abuse: [] };
+    expect(moderateText("chodমা.দার", mixedReverse)?.tier).toBe(3);
+    expect(moderateText("chod.মাদার", mixedReverse)?.tier).toBe(3);
+    const mixedPhrase = { severe: ["মাদারchod bolo"], abuse: [] };
+    expect(moderateText("মা.দারchod bolo", mixedPhrase)?.tier).toBe(3);
+    expect(moderateText("মা দারchod bolo", mixedPhrase)).toBeNull();
+
     // A repeated letter split by a separator still matches the rule,
     // in punctuation-joined and spelled-out forms alike.
     const repeated = { severe: ["harassment"], abuse: [] };

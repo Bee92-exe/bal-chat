@@ -372,7 +372,11 @@ export function mergeWordLists(...lists: ModerationWordLists[]): ModerationWordL
  *     ("ধর্.ষণকারী") is not matched, the same trade-off as Latin.
  *     A phrase word split by punctuation matches ("মে.রে ফেলব"),
  *     and the final phrase word may carry an unsplit suffix
- *     ("মে.রে ফেলবো").
+ *     ("মে.রে ফেলবো"). A mixed-script rule keeps the same coverage:
+ *     the candidate may cross the bare script change inside the
+ *     rule, so "মা.দারchod" matches a configured "মাদারchod" just
+ *     as the plain form does by substring, while typed whitespace
+ *     still never joins ("মা দারchod" does not match).
  *
  * Repeated letters are squeezed during normalisation, so a rule such as
  * "harassment" is stored as "harasment". The joined and spelled forms
@@ -567,9 +571,11 @@ function squeezeRepeats(value: string): string {
  * One maximal run of same-script letters/digits in the message, with
  * the separator that precedes it. Keeping the separator kind is what
  * lets punctuation inside a word join ("sui-cide") while typed
- * whitespace and bare script changes stay boundaries, and lets a
- * neighbouring word beside punctuation stay outside a candidate
- * ("hey,f-uck"). Leet and invisible-character handling match
+ * whitespace stays a boundary, and lets a neighbouring word beside
+ * punctuation stay outside a candidate ("hey,f-uck"). A bare script
+ * change may join inside a candidate or phrase token, because exact
+ * equality with a configured form is the guard there: the join only
+ * matches a rule that itself contains that script transition. Leet and invisible-character handling match
  * normalizeWords; repeated letters are left in place in `text` and
  * squeezed in `squeezed`, so a joined form that legitimately
  * contains a double letter (the compact form of "go out" is
@@ -702,10 +708,12 @@ interface MessageForms {
    */
   nextPieceChange: number[];
   /**
-   * Piece texts concatenated, with a sentinel where a space or script
+   * Piece texts concatenated, with a sentinel where a space
    * separator breaks the sequence, plus each piece's offsets in it.
    * A bounded candidate's exact form is a slice of this string, so
-   * accumulation tracks lengths instead of rebuilding strings.
+   * accumulation tracks lengths instead of rebuilding strings. A
+   * script separator gets no sentinel, so the slice can span the
+   * script transition inside a mixed-script rule.
    */
   exactJoined: string;
   pieceExactStart: number[];
@@ -772,7 +780,7 @@ function messageForms(input: string): MessageForms {
   const pieceExactStart: number[] = [];
   const pieceExactEnd: number[] = [];
   for (const piece of pieces) {
-    if (piece.separatorBefore === "space" || piece.separatorBefore === "script") {
+    if (piece.separatorBefore === "space") {
       exactJoined += "\0";
     }
     pieceExactStart.push(exactJoined.length);
@@ -795,10 +803,11 @@ function messageForms(input: string): MessageForms {
 
 /**
  * Phrase matching over pieces: each phrase token may be formed by
- * consecutive pieces joined across punctuation only ("go di-e",
- * "মে.রে ফেলব"), and token groups are separated by whitespace or
- * punctuation, never by a bare script change, so an intervening
- * Bangla word breaks the phrase. The final token may carry an
+ * consecutive pieces joined across punctuation, and across the bare
+ * script change inside a mixed-script token ("go di-e", "মে.রে ফেলব",
+ * "মা.দারchod bolo" against "মাদারchod bolo"), and token groups are
+ * separated by whitespace or punctuation, never by a bare script
+ * change, so an intervening Bangla word breaks the phrase. The final token may carry an
  * unsplit suffix when the rule token is non-Latin, matching the
  * substring semantics Bangla rules have on the words form; Latin
  * phrase ends stay exact. Group accumulation is bounded by the
@@ -828,7 +837,7 @@ function matchesPiecePhrases(
     let end = index;
     while (end < pieces.length) {
       const piece = pieces[end]!;
-      if (end > index && piece.separatorBefore !== "punct") break;
+      if (end > index && piece.separatorBefore === "space") break;
       if (end === index) {
         // Final token with an unsplit non-Latin suffix, e.g. the
         // last piece "ফেলবো" against the rule token "ফেলব".
@@ -925,12 +934,15 @@ function matchesPrepared(prepared: PreparedRules, forms: MessageForms): boolean 
   if (matchesPiecePhrases(prepared, forms)) return true;
 
   // Bounded candidates: consecutive pieces joined across punctuation
-  // only, checked exact and squeezed against the compact Latin forms
-  // and the single-token non-Latin rules. A neighbouring word beside
-  // punctuation stays outside the candidate ("hey,f-uck" matches),
-  // typed whitespace and bare script changes never join, and a
+  // and bare script changes, checked exact and squeezed against the
+  // compact Latin forms and the single-token non-Latin rules. A
+  // neighbouring word beside punctuation stays outside the candidate
+  // ("hey,f-uck" matches), typed whitespace never joins, and a
   // suffix after a separated form keeps the candidate from matching
-  // ("sui-cides", "ধর্.ষণকারী"). Accumulation is bounded by the
+  // ("sui-cides", "ধর্.ষণকারী"). Joining across a script change can
+  // only match a mixed-script rule, because the piece from the other
+  // script is part of the candidate ("মা.দারchod" against a
+  // configured "মাদারchod"). Accumulation is bounded by the
   // longest rule form, and the exact form is sliced from the joined
   // piece text only at lengths a rule actually has.
   if (prepared.candidateMaxLength > 0) {
@@ -943,7 +955,7 @@ function matchesPrepared(prepared: PreparedRules, forms: MessageForms): boolean 
       let end = start;
       while (end < forms.pieces.length) {
         const piece = forms.pieces[end]!;
-        if (end > start && piece.separatorBefore !== "punct") break;
+        if (end > start && piece.separatorBefore === "space") break;
         exactLength += piece.text.length;
         const previousSqueezed = squeezed;
         const repeatPiece =

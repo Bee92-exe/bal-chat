@@ -12,6 +12,8 @@ export interface Config {
   moderationEnabled: boolean;
   strikeLimit: number;
   strikeWindowHours: number;
+  moderationWordsFile: string;
+  reportSnapshotEnabled: boolean;
   adminToken: string;
   trustProxy: boolean;
   perIpMaxConnections: number;
@@ -77,6 +79,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     moderationEnabled: readBool(env, "MODERATION_ENABLED", true),
     strikeLimit: readInt(env, "STRIKE_LIMIT", 3, 1, 20),
     strikeWindowHours: readInt(env, "STRIKE_WINDOW_HOURS", 24, 1, 720),
+    moderationWordsFile: env.MODERATION_WORDS_FILE?.trim() || "",
+    reportSnapshotEnabled: readBool(env, "REPORT_SNAPSHOT_ENABLED", false),
     adminToken: env.ADMIN_TOKEN?.trim() || "",
     trustProxy: readBool(env, "TRUST_PROXY", false),
     perIpMaxConnections: readInt(env, "PER_IP_MAX_CONNECTIONS", 20, 1, 10_000),

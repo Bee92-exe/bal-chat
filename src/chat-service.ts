@@ -1,6 +1,13 @@
 import { createHash, randomBytes, randomInt } from "node:crypto";
 import { verifyBotCheck } from "./bot-check.js";
-import { moderateText, type ModerationSettings } from "./moderation.js";
+import {
+  isCollapsedWordRule,
+  mergeWordLists,
+  moderateText,
+  validateWordLists,
+  type ModerationSettings,
+  type ModerationWordLists
+} from "./moderation.js";
 import { AdaptiveLimiter, TokenBucket } from "./rate-limit.js";
 import {
   PROTOCOL_VERSION,
@@ -13,7 +20,7 @@ import {
   type MessageView,
   type ServerMessage
 } from "./protocol.js";
-import type { MessageRecord, Store } from "./store.js";
+import type { MessageRecord, ReportSnapshotEntry, Store } from "./store.js";
 
 export interface Connection {
   id: string;
@@ -109,6 +116,10 @@ export interface ChatServiceOptions {
   rateLimitWindowMs: number;
   rateLimitMax: number;
   moderation: ModerationSettings;
+  /** Extra rules from the startup file. Admin edits live in the settings table. */
+  moderationWords?: ModerationWordLists;
+  /** Attach chat messages to a report only when the reporter asks and this is on. */
+  reportSnapshotEnabled?: boolean;
   perIpSessionLimit: number;
   perIpSessionWindowMs: number;
   botCheckDifficulty: number;
@@ -259,6 +270,8 @@ function overflowBucket(key: string): number {
   return hash % OVERFLOW_BUCKETS;
 }
 
+const REPORT_SNAPSHOT_MESSAGES = 10;
+
 interface PendingWrite {
   chatId: string;
   sessionId: string;
@@ -330,6 +343,7 @@ export class ChatService {
   private lastPowPrune = 0;
   private lastCodeLockPrune = 0;
   private lastReportCooldownPrune = 0;
+  private wordListsCache: { key: string; lists: ModerationWordLists } | null = null;
   private queue: string[] = [];
   private readonly pendingWrites: PendingWrite[] = [];
   private readonly pendingWriteKeys = new Map<string, PendingWrite>();
@@ -1987,10 +2001,11 @@ export class ChatService {
 
   /** Returns true when the message was blocked (and reports the reason to the sender). */
   private checkContent(session: SessionState, text: string, clientMsgId: string): boolean {
-    const settings = this.moderationSettings();
+    const stored = this.store.getSettings();
+    const settings = this.moderationSettings(stored);
     if (!settings.enabled) return false;
 
-    const hit = moderateText(text);
+    const hit = moderateText(text, this.activeWordLists(stored.moderation_words));
     if (!hit) return false;
 
     const now = this.clock.now();
@@ -2068,9 +2083,65 @@ export class ChatService {
     };
   }
 
-  private moderationSettings(): ModerationSettings {
+  /** Custom rules saved from the admin page. Empty when the admin list is unset. */
+  getAdminWordLists(): ModerationWordLists {
+    return this.adminWordLists(this.store.getSettings().moderation_words);
+  }
+
+  private adminWordLists(stored: string | undefined): ModerationWordLists {
+    if (!stored) return { severe: [], abuse: [] };
+    try {
+      const value: unknown = JSON.parse(stored);
+      const parsed = validateWordLists(value);
+      if (parsed.ok) return parsed.lists;
+      // A list saved before collapsed single-character rules were
+      // rejected can hold one (for example "kkk"). Drop only those
+      // rules and keep the rest of the operator's list live, instead
+      // of discarding every saved rule over one bad entry. The admin
+      // overview shows the salvaged list, so the removal is visible.
+      if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+        const data = value as { severe?: unknown; abuse?: unknown };
+        const withoutCollapsed = (input: unknown): unknown =>
+          Array.isArray(input)
+            ? input.filter(
+                (item) => typeof item !== "string" || !isCollapsedWordRule(item)
+              )
+            : input;
+        const salvaged = validateWordLists({
+          severe: withoutCollapsed(data.severe),
+          abuse: withoutCollapsed(data.abuse)
+        });
+        if (salvaged.ok) return salvaged.lists;
+      }
+      return { severe: [], abuse: [] };
+    } catch {
+      return { severe: [], abuse: [] };
+    }
+  }
+
+  /** Rules from the startup file plus live admin edits. Cached until the admin list changes. */
+  private activeWordLists(storedAdminWords: string | undefined): ModerationWordLists {
+    const key = storedAdminWords ?? "";
+    if (this.wordListsCache?.key === key) return this.wordListsCache.lists;
+    const lists = mergeWordLists(
+      this.options.moderationWords ?? { severe: [], abuse: [] },
+      this.adminWordLists(storedAdminWords)
+    );
+    this.wordListsCache = { key, lists };
+    return lists;
+  }
+
+  /** Last few messages of a chat, labelled by side for the moderator. */
+  private buildReportSnapshot(chatId: string, reporterSessionId: string): ReportSnapshotEntry[] {
+    return this.store.getMessages(chatId, REPORT_SNAPSHOT_MESSAGES).map((message) => ({
+      seq: message.seq,
+      from: message.senderSession === reporterSessionId ? "reporter" : "reported",
+      text: message.body
+    }));
+  }
+
+  private moderationSettings(stored: Record<string, string> = this.store.getSettings()): ModerationSettings {
     const base = this.options.moderation;
-    const stored = this.store.getSettings();
 
     const enabledValue = stored.moderation_enabled;
     const enabled =
@@ -2254,6 +2325,10 @@ export class ChatService {
 
     // A message queued just before report must be written and delivered while the chat is still open.
     this.flushWrites();
+    const snapshot =
+      message.includeSnapshot && this.options.reportSnapshotEnabled
+        ? this.buildReportSnapshot(target.chatId, session.id)
+        : null;
     this.store.addReportWithBlock(
       {
         chatId: target.chatId,
@@ -2262,7 +2337,8 @@ export class ChatService {
         reporterSeat: session.seatId,
         reportedSeat: target.partnerSeatId,
         category: message.category,
-        note: message.note.replace(/\r\n/g, "\n").trim()
+        note: message.note.replace(/\r\n/g, "\n").trim(),
+        snapshot
       },
       session.id,
       target.partnerId
@@ -2455,6 +2531,34 @@ export class ChatService {
         this.codeLockOverflow.set(bucket, entry);
       }
       this.sendErrorToSession(session, "bad_code", "That backup code was not found. Check it and try again.");
+      return;
+    }
+
+    // Changing seat clears retained replays, which belong to the old
+    // seat. If the still-active chat's replay has chunks that have not
+    // been handed to this socket yet, clearing it would strand the
+    // partial transcript the client already replaced its history with,
+    // while the chat stays open and no replacement replay starts.
+    // Reject before touching credentials or the lock counters, so the
+    // user can retry once the history finishes loading. A replay whose
+    // chunks are all queued on the socket is fine: they arrive ahead of
+    // seat_restored. Ended replays keep the old behaviour, and so does
+    // recovering the seat this session is already on.
+    if (
+      session.seatId !== seat.id &&
+      session.chatId &&
+      session.pendingReplays.some(
+        (pending) =>
+          pending.chatId === session.chatId &&
+          !pending.ended &&
+          pending.nextIndex < pending.chunks.length
+      )
+    ) {
+      this.sendErrorToSession(
+        session,
+        "bad_code",
+        "Wait for this chat's history to finish loading, then try your backup code again."
+      );
       return;
     }
 

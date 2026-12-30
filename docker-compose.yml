@@ -15,6 +15,10 @@ services:
       RATE_LIMIT_WINDOW_MS: "${RATE_LIMIT_WINDOW_MS:-10000}"
       RATE_LIMIT_MAX: "${RATE_LIMIT_MAX:-20}"
       MODERATION_ENABLED: "${MODERATION_ENABLED:-true}"
+      # Extra word rules from a file: put words.txt in ./moderation-words
+      # and set MODERATION_WORDS_FILE=/app/moderation-words/words.txt.
+      MODERATION_WORDS_FILE: "${MODERATION_WORDS_FILE:-}"
+      REPORT_SNAPSHOT_ENABLED: "${REPORT_SNAPSHOT_ENABLED:-false}"
       STRIKE_LIMIT: "${STRIKE_LIMIT:-3}"
       STRIKE_WINDOW_HOURS: "${STRIKE_WINDOW_HOURS:-24}"
       AUTO_PAUSE_REPORTS: "${AUTO_PAUSE_REPORTS:-3}"
@@ -34,6 +38,9 @@ services:
       LOG_LEVEL: "${LOG_LEVEL:-info}"
     volumes:
       - bal-chat-data:/app/data
+      # Read-only, so a MODERATION_WORDS_FILE under /app/moderation-words
+      # is the operator's file from the host, never baked into the image.
+      - ./moderation-words:/app/moderation-words:ro
     restart: unless-stopped
 
 volumes:

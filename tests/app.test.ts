@@ -40,13 +40,15 @@ describe("HTTP app", () => {
       maxRawMessageLength: number;
       reconnectGraceMs: number;
       retentionHours: number;
+      reportSnapshotEnabled: boolean;
     };
     expect(body).toEqual({
       protocol: 1,
       maxMessageLength: 500,
       maxRawMessageLength: 16 * 1024,
       reconnectGraceMs: 1500,
-      retentionHours: 24
+      retentionHours: 24,
+      reportSnapshotEnabled: false
     });
   });
 

@@ -100,6 +100,11 @@ class Client {
   }
 }
 
+// A hostile or broken server must not be able to hang the synchronous
+// solver: a difficulty past the digest length can never be satisfied.
+// Same bounds as scripts/loadtest.ts.
+const MAX_BOT_CHECK_DIFFICULTY = 6;
+
 async function start(): Promise<Client> {
   const ws = new WebSocket(url, { handshakeTimeout: timeoutMs });
   await new Promise<void>((resolve, reject) => {
@@ -107,12 +112,35 @@ async function start(): Promise<Client> {
     ws.once("error", reject);
   });
   const client = new Client(ws);
-  client.send({ type: "hello" });
-  const first = await client.next(["ready", "challenge"]);
-  if (first.type === "challenge") {
-    const pow = solveBotCheck(first.challenge as string, first.difficulty as number);
-    client.send({ type: "hello", pow });
-    await client.next(["ready"]);
+  try {
+    client.send({ type: "hello" });
+    const first = await client.next(["ready", "challenge"]);
+    if (first.type === "challenge") {
+      const challenge = first.challenge;
+      const difficulty = first.difficulty;
+      if (
+        typeof challenge !== "string" ||
+        challenge.length === 0 ||
+        challenge.length > 128 ||
+        !Number.isInteger(difficulty) ||
+        (difficulty as number) < 0 ||
+        (difficulty as number) > MAX_BOT_CHECK_DIFFICULTY
+      ) {
+        throw new Error("Server sent an invalid bot-check challenge.");
+      }
+      const pow = solveBotCheck(challenge, difficulty as number);
+      client.send({ type: "hello", pow });
+      await client.next(["ready"]);
+    }
+  } catch (error) {
+    // Do not leak the socket (or its timers) when startup fails; the
+    // caller only receives a client on success.
+    try {
+      ws.terminate();
+    } catch {
+      // Already closed.
+    }
+    throw error;
   }
   return client;
 }

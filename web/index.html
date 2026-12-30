@@ -214,6 +214,13 @@
         </select>
         <label class="field-label" for="reportNote">Note for the moderator (optional)</label>
         <textarea id="reportNote" name="note" rows="3" maxlength="500" placeholder="One or two lines is enough."></textarea>
+        <label class="report-snapshot-label" id="reportSnapshotRow" hidden>
+          <input id="reportSnapshot" name="includeSnapshot" type="checkbox" />
+          Attach the last 10 messages to my report
+        </label>
+        <p class="report-copy" id="reportSnapshotHelp" hidden>
+          Only a moderator can read these messages. They are deleted after 7 days.
+        </p>
         <div class="report-actions">
           <button class="btn btn-secondary btn-small" id="reportCancel" type="button">Cancel</button>
           <button class="btn btn-primary btn-small" id="reportSubmit" type="submit">Send report</button>

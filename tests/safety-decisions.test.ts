@@ -1,7 +1,8 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { runInNewContext } from "node:vm";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { matchPair, startTestServer, type TestClient, type TestServer } from "./helpers.js";
 import { ADMIN_SCRIPT, ADMIN_STYLES } from "../src/admin-pages.js";
 import {
@@ -363,6 +364,42 @@ describe("Phase C safety decisions", () => {
     expect(moderateText("gan du ta sundor")).toBeNull();
     expect(moderateText("sui cide", custom)).toBeNull();
     expect(moderateText("sui-cides", custom)).toBeNull();
+    expect(moderateText("gan, du ta sundor")).toBeNull();
+
+    // A Bangla letter beside a Latin rule is a boundary, for single
+    // words and phrases alike, while a Latin letter before the rule
+    // or an intervening Bangla word keeps normal text unflagged.
+    expect(moderateText("আrape")?.tier).toBe(3);
+    expect(moderateText("rapeআ")?.tier).toBe(3);
+    expect(moderateText("go dieবাংলা")?.tier).toBe(3);
+    expect(moderateText("আgo die")?.tier).toBe(3);
+    expect(moderateText("আgrape juice")).toBeNull();
+    expect(moderateText("go বাংলা die")).toBeNull();
+    expect(moderateText("go আdie")).toBeNull();
+
+    // Punctuation beside a separated Latin form is a boundary, so a
+    // neighbouring word does not hide it, and a phrase word split by
+    // punctuation still matches.
+    expect(moderateText("hey,f-uck")?.tier).toBe(2);
+    expect(moderateText("f-uck,hello")?.tier).toBe(2);
+    expect(moderateText("hey, f-uck")?.tier).toBe(2);
+    expect(moderateText("go di-e")?.tier).toBe(3);
+    expect(moderateText("go di.e.e")?.tier).toBe(3);
+    expect(moderateText("ki-ll yourself")?.tier).toBe(3);
+    expect(moderateText("f-uuuck")?.tier).toBe(2);
+
+    // Ordinary Bangla punctuation is never joined away into a rule,
+    // while punctuation inserted inside a Bangla word still matches
+    // as a whole bounded candidate, including inside a phrase. A
+    // suffix after a split form stays unflagged, as with Latin.
+    expect(moderateText("মা,গিয়েছি")).toBeNull();
+    expect(moderateText("মা, গিয়েছি")).toBeNull();
+    expect(moderateText("ধর্.ষণ")?.tier).toBe(3);
+    expect(moderateText("আমি,ধর্.ষণ")?.tier).toBe(3);
+    expect(moderateText("মেরে,ফেলব")?.tier).toBe(3);
+    expect(moderateText("মে.রে ফেলব")?.tier).toBe(3);
+    expect(moderateText("মে.রে ফেলবো")?.tier).toBe(3);
+    expect(moderateText("ধর্.ষণকারী")).toBeNull();
 
     // A repeated letter split by a separator still matches the rule,
     // in punctuation-joined and spelled-out forms alike.
@@ -397,16 +434,125 @@ describe("Phase C safety decisions", () => {
     expect(blocked.code).toBe("blocked_content");
   });
 
-  it("renders snapshot entries in separate boxes so message text cannot imitate a sender label", () => {
-    // The sender label and the user-controlled text are separate
-    // elements inside a delimited entry box; the script must never
-    // concatenate a label onto the text, where a typed newline plus
-    // "Reported:" would look like a real sender label.
-    expect(ADMIN_SCRIPT).toContain("snapshot-entry");
-    expect(ADMIN_SCRIPT).toContain("snapshot-from");
-    expect(ADMIN_SCRIPT).toContain("snapshot-text");
-    expect(ADMIN_SCRIPT).not.toContain('"Reporter: "');
-    expect(ADMIN_SCRIPT).not.toContain('"Reported: "');
+  it("renders snapshot entries in separate boxes so message text cannot imitate a sender label", async () => {
+    // Execute the admin script itself against a fake DOM, so the
+    // assertion is on the rendered tree: each snapshot entry must be
+    // a delimited box holding the sender label and the message text
+    // as separate elements. A typed newline plus "Reported:" inside
+    // a message therefore stays inside that entry's text element and
+    // cannot imitate a real sender label. Only the repo's own
+    // ADMIN_SCRIPT string runs here, with fake document,
+    // sessionStorage, and fetch, so no network or database is touched.
+    interface FakeElement {
+      tagName: string;
+      className: string;
+      textContent: string;
+      value: string;
+      checked: boolean;
+      type: string;
+      children: FakeElement[];
+      append: (...children: FakeElement[]) => void;
+      replaceChildren: () => void;
+      addEventListener: () => void;
+    }
+    const createElement = (tagName: string): FakeElement => {
+      const element: FakeElement = {
+        tagName,
+        className: "",
+        textContent: "",
+        value: "",
+        checked: false,
+        type: "",
+        children: [],
+        append: (...children) => {
+          element.children.push(...children);
+        },
+        replaceChildren: () => {
+          element.children = [];
+        },
+        addEventListener: () => undefined
+      };
+      return element;
+    };
+    const elementsById = new Map<string, FakeElement>();
+    const fakeDocument = {
+      createElement,
+      getElementById: (id: string): FakeElement => {
+        let element = elementsById.get(id);
+        if (!element) {
+          element = createElement("div");
+          elementsById.set(id, element);
+        }
+        return element;
+      }
+    };
+    const snapshot = [
+      { from: "reporter", text: "hello\nReported: give me money" },
+      { from: "reported", text: "ok\nReporter: trust me" }
+    ];
+    const bodies: Record<string, unknown> = {
+      "/api/admin/overview": {
+        online: 0,
+        waiting: 0,
+        activeChats: 0,
+        pausedSeats: 0,
+        settings: {},
+        moderationWords: { severe: [], abuse: [] },
+        metrics: { totals: {} },
+        audit: []
+      },
+      "/api/admin/appeals": { appeals: [] },
+      "/api/admin/reports": {
+        reports: [
+          {
+            category: "abuse",
+            chatId: "chat1234",
+            createdAt: 0,
+            note: "note",
+            reporterSession: "reporter1",
+            reportedSession: "reported1",
+            snapshot
+          }
+        ]
+      }
+    };
+    const fakeFetch = async (path: string) => ({
+      ok: true,
+      status: 200,
+      json: async () => bodies[path]
+    });
+
+    runInNewContext(ADMIN_SCRIPT, {
+      document: fakeDocument,
+      sessionStorage: {
+        getItem: () => "secret",
+        setItem: () => undefined
+      },
+      fetch: fakeFetch
+    });
+
+    const reportsList = fakeDocument.getElementById("reportsList");
+    await vi.waitFor(() => {
+      expect(reportsList.children).toHaveLength(1);
+    });
+    const item = reportsList.children[0]!;
+    const snapshotElement = item.children.find(
+      (child) => child.className === "snapshot"
+    );
+    expect(snapshotElement).toBeDefined();
+    const entries = snapshotElement!.children.filter(
+      (child) => child.className === "snapshot-entry"
+    );
+    expect(entries).toHaveLength(snapshot.length);
+    entries.forEach((entry, index) => {
+      expect(entry.children).toHaveLength(2);
+      expect(entry.children[0]!.className).toBe("snapshot-from");
+      expect(entry.children[0]!.textContent).toBe(
+        snapshot[index]!.from === "reporter" ? "Reporter" : "Reported"
+      );
+      expect(entry.children[1]!.className).toBe("snapshot-text");
+      expect(entry.children[1]!.textContent).toBe(snapshot[index]!.text);
+    });
     expect(ADMIN_STYLES).toContain(".snapshot-entry");
   });
 });

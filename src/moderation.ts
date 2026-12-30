@@ -338,23 +338,41 @@ export function mergeWordLists(...lists: ModerationWordLists[]): ModerationWordL
  * RegExp is ever built from rule text.
  *
  * Rule semantics, by shape of the normalised rule:
- *   - single Latin word: a message token starting with the rule matches
- *     (suffixes allowed, so "fucking" matches "fuck");
- *   - Latin phrase: the exact token sequence matches, with real word
- *     boundaries on both sides;
+ *   - single Latin word: a Latin run starting with the rule matches
+ *     (suffixes allowed, so "fucking" matches "fuck"). The run is a
+ *     maximal [a-z0-9]+ stretch, so a Bangla letter beside the rule
+ *     is a boundary ("আrape" matches) while a Latin letter before it
+ *     is not ("আgrape" does not, because the run is "grape");
+ *   - Latin phrase: the exact token sequence matches, with the same
+ *     [a-z0-9] boundaries at both ends ("আgo die" and "go dieবাংলা"
+ *     match, but an intervening Bangla word breaks the phrase, so
+ *     "go বাংলা die" and "go আdie" do not). A phrase word split by
+ *     punctuation still matches ("go di-e");
  *   - joined/spelled Latin forms: a rule whose letters total at least
  *     four also matches when typed as one joined token ("killyourself"),
  *     with punctuation inserted between its letters ("sui-cide",
  *     "sui.cide"), or spelled out letter by letter ("s u i c i d e").
- *     Typed whitespace between multi-letter chunks is an ordinary word
- *     boundary and never joins them, so normal Banglish such as
- *     "ami rap e valo" or "gan du ta sundor" is not flagged. Shorter
- *     separated forms ("k y s") stay unflagged, and a suffix after a
- *     separated form ("sui-cides") is deliberately not matched, both
- *     to avoid flagging normal text;
- *   - non-Latin (Bangla) rules: substring match, as before, including
- *     on the punctuation-joined form so punctuation inserted inside a
- *     Bangla word does not bypass it.
+ *     Punctuation beside a separated form is a boundary, so a
+ *     neighbouring word does not hide it ("hey,f-uck" and
+ *     "f-uck,hello" match). Typed whitespace between multi-letter
+ *     chunks is an ordinary word boundary and never joins them, so
+ *     normal Banglish such as "ami rap e valo" or "gan du ta sundor"
+ *     is not flagged. Shorter separated forms ("k y s") stay
+ *     unflagged, and a suffix after a separated form ("sui-cides")
+ *     is deliberately not matched, both to avoid flagging normal text;
+ *   - non-Latin (Bangla) rules: substring match on the spaced words
+ *     form, so inflections and suffixes match and a rule space may
+ *     correspond to punctuation ("মেরে,ফেলব"). Ordinary punctuation
+ *     between Bangla words is never joined away before substring
+ *     matching, so "মা,গিয়েছি" does not become the abuse rule "মাগি".
+ *     Punctuation inserted inside a Bangla word is covered instead
+ *     by a bounded exact candidate: the split form must be the whole
+ *     candidate between punctuation boundaries ("ধর্.ষণ" and
+ *     "আমি,ধর্.ষণ" match), and a suffix after a split form
+ *     ("ধর্.ষণকারী") is not matched, the same trade-off as Latin.
+ *     A phrase word split by punctuation matches ("মে.রে ফেলব"),
+ *     and the final phrase word may carry an unsplit suffix
+ *     ("মে.রে ফেলবো").
  *
  * Repeated letters are squeezed during normalisation, so a rule such as
  * "harassment" is stored as "harasment". The joined and spelled forms
@@ -365,10 +383,36 @@ export function mergeWordLists(...lists: ModerationWordLists[]): ModerationWordL
 interface TokenTrieNode {
   children: Map<string, TokenTrieNode>;
   phraseEnd: boolean;
+  /** Longest child token length; bounds piece-group accumulation. */
+  maxChildLength: number;
+  /** Distinct lengths of child tokens that end a phrase. */
+  phraseEndChildLengths: number[];
 }
 
 function newTokenTrieNode(): TokenTrieNode {
-  return { children: new Map(), phraseEnd: false };
+  return {
+    children: new Map(),
+    phraseEnd: false,
+    maxChildLength: 0,
+    phraseEndChildLengths: []
+  };
+}
+
+/** Fill in the child-length bounds once every phrase is inserted. */
+function finalizeTokenTrie(root: TokenTrieNode): void {
+  const stack = [root];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    const endLengths = new Set<number>();
+    for (const [token, child] of node.children) {
+      if (token.length > node.maxChildLength) {
+        node.maxChildLength = token.length;
+      }
+      if (child.phraseEnd) endLengths.add(token.length);
+      stack.push(child);
+    }
+    node.phraseEndChildLengths = [...endLengths].sort((a, b) => a - b);
+  }
 }
 
 /** Aho-Corasick automaton over the non-Latin substring rules. */
@@ -434,15 +478,22 @@ function matchesSubstring(matcher: SubstringMatcher, text: string): boolean {
 }
 
 interface PreparedRules {
-  /** Single-word Latin rules, matched as a token prefix. */
+  /** Single-word Latin rules, matched as a Latin-run prefix. */
   singleWords: Set<string>;
   /** Distinct lengths in singleWords, ascending. */
   singleLengths: number[];
+  /** Every phrase rule, Latin and non-Latin, by normalised token. */
   phrases: TokenTrieNode;
   /** Joined Latin rule forms of at least four letters/digits. */
   compact: Set<string>;
-  /** Distinct lengths in compact, ascending. */
-  compactLengths: number[];
+  /** Single-token non-Latin rules, matched as a bounded candidate. */
+  nonLatinExact: Set<string>;
+  /** Longest compact or non-Latin exact form; bounds candidates. */
+  candidateMaxLength: number;
+  /** Distinct candidate form lengths, for exact-length checks. */
+  candidateLengths: Set<number>;
+  /** Compact forms as substrings, for spelled-out runs. */
+  compactSubstrings: SubstringMatcher | null;
   substrings: SubstringMatcher | null;
 }
 
@@ -456,18 +507,24 @@ function prepareRules(normalisedRules: string[]): PreparedRules {
   const singleWords = new Set<string>();
   const phrases = newTokenTrieNode();
   const compact = new Set<string>();
+  const nonLatinExact = new Set<string>();
   const substringPatterns: string[] = [];
 
   for (const rule of normalisedRules) {
     if (!rule) continue;
-    if (!/^[a-z0-9 ]+$/.test(rule)) {
-      substringPatterns.push(rule);
-      continue;
-    }
     const tokens = rule.split(" ");
-    if (tokens.length === 1) {
-      singleWords.add(rule);
+    if (!/^[a-z0-9 ]+$/.test(rule)) {
+      // Non-Latin rules keep substring matching on the spaced words
+      // form, and also join the bounded-candidate and phrase checks
+      // so punctuation inserted inside a word does not bypass them.
+      substringPatterns.push(rule);
+      if (tokens.length === 1) nonLatinExact.add(rule);
     } else {
+      if (tokens.length === 1) singleWords.add(rule);
+      const joined = tokens.join("");
+      if (joined.length >= 4) compact.add(joined);
+    }
+    if (tokens.length > 1) {
       let node = phrases;
       for (const token of tokens) {
         let child = node.children.get(token);
@@ -479,8 +536,14 @@ function prepareRules(normalisedRules: string[]): PreparedRules {
       }
       node.phraseEnd = true;
     }
-    const joined = tokens.join("");
-    if (joined.length >= 4) compact.add(joined);
+  }
+  finalizeTokenTrie(phrases);
+
+  let candidateMaxLength = 0;
+  const candidateLengths = new Set<number>();
+  for (const form of [...compact, ...nonLatinExact]) {
+    candidateLengths.add(form.length);
+    if (form.length > candidateMaxLength) candidateMaxLength = form.length;
   }
 
   return {
@@ -488,7 +551,10 @@ function prepareRules(normalisedRules: string[]): PreparedRules {
     singleLengths: sortedLengths(singleWords),
     phrases,
     compact,
-    compactLengths: sortedLengths(compact),
+    nonLatinExact,
+    candidateMaxLength,
+    candidateLengths,
+    compactSubstrings: buildSubstringMatcher([...compact]),
     substrings: buildSubstringMatcher(substringPatterns)
   };
 }
@@ -498,28 +564,152 @@ function squeezeRepeats(value: string): string {
 }
 
 /**
- * The message with punctuation removed instead of spaced: a separator
- * run with no whitespace joins its sides ("sui-cide" -> "suicide"),
- * while any run containing whitespace stays a word boundary. Leet and
- * invisible-character handling match normalizeWords; repeated letters
- * are left in place here and squeezed per token when checking, so a
- * joined form that legitimately contains a double letter (the compact
- * form of "go out" is "goout") can still match exactly.
+ * One maximal run of same-script letters/digits in the message, with
+ * the separator that precedes it. Keeping the separator kind is what
+ * lets punctuation inside a word join ("sui-cide") while typed
+ * whitespace and bare script changes stay boundaries, and lets a
+ * neighbouring word beside punctuation stay outside a candidate
+ * ("hey,f-uck"). Leet and invisible-character handling match
+ * normalizeWords; repeated letters are left in place in `text` and
+ * squeezed in `squeezed`, so a joined form that legitimately
+ * contains a double letter (the compact form of "go out" is
+ * "goout") can still match exactly.
  */
-function normalizeJoined(input: string): string {
+interface Piece {
+  text: string;
+  squeezed: string;
+  squeezedFirst: string;
+  squeezedLast: string;
+  separatorBefore: "start" | "space" | "punct" | "script";
+}
+
+function messagePieces(input: string): Piece[] {
   let text = stripInvisible(input);
   text = text.replace(/[013457@$]/g, (char) => LEET[char] ?? char);
-  text = text.replace(/[^\p{L}\p{N}\p{M}]+/gu, (run) =>
-    /\s/.test(run) ? " " : ""
-  );
-  return text.trim();
+
+  const pieces: Piece[] = [];
+  let current: {
+    text: string;
+    latin: boolean;
+    separatorBefore: Piece["separatorBefore"];
+  } | null = null;
+  let pending: "space" | "punct" | null = null;
+
+  const finishCurrent = (): void => {
+    if (!current) return;
+    const squeezed = squeezeRepeats(current.text);
+    const chars = [...squeezed];
+    pieces.push({
+      text: current.text,
+      squeezed,
+      squeezedFirst: chars[0] ?? "",
+      squeezedLast: chars[chars.length - 1] ?? "",
+      separatorBefore: current.separatorBefore
+    });
+    current = null;
+  };
+  const startPiece = (char: string, latin: boolean): void => {
+    const separatorBefore =
+      pieces.length === 0 && current === null
+        ? "start"
+        : (pending ?? "script");
+    finishCurrent();
+    current = { text: char, latin, separatorBefore };
+    pending = null;
+  };
+  const appendToCurrent = (char: string, latin: boolean | null): boolean => {
+    if (
+      current &&
+      pending === null &&
+      (latin === null || current.latin === latin)
+    ) {
+      current.text += char;
+      return true;
+    }
+    return false;
+  };
+
+  for (const char of text) {
+    const code = char.codePointAt(0)!;
+    if (code < 128) {
+      // The text is already lowercased, so ASCII letters and digits
+      // are exactly the Latin piece characters; the rest separates.
+      if ((code >= 97 && code <= 122) || (code >= 48 && code <= 57)) {
+        if (!appendToCurrent(char, true)) startPiece(char, true);
+      } else {
+        pending =
+          code === 32 || (code >= 9 && code <= 13) || pending === "space"
+            ? "space"
+            : "punct";
+      }
+    } else if (/[\p{L}\p{N}]/u.test(char)) {
+      if (!appendToCurrent(char, false)) startPiece(char, false);
+    } else if (/\p{M}/u.test(char)) {
+      // A combining mark belongs to the piece before it, whichever
+      // script that piece is; after a separator it starts a piece.
+      if (!appendToCurrent(char, null)) startPiece(char, false);
+    } else {
+      // Any separator run containing whitespace is a word boundary;
+      // a run without whitespace is punctuation that may join.
+      pending =
+        /\s/.test(char) || pending === "space" ? "space" : "punct";
+    }
+  }
+  finishCurrent();
+  return pieces;
+}
+
+/**
+ * Append a piece to a squeezed accumulation, merging a repeated
+ * character across the piece boundary ("haras" + "sment" squeezes
+ * to "harasment"). Returns null when the result would exceed the
+ * length bound, since no rule form that long can match and longer
+ * accumulations only grow.
+ */
+function appendSqueezed(
+  accumulated: string,
+  lastChar: string,
+  piece: Piece,
+  maxLength: number
+): string | null {
+  if (!accumulated) {
+    return piece.squeezed.length <= maxLength ? piece.squeezed : null;
+  }
+  const drop =
+    piece.squeezedFirst === lastChar ? piece.squeezedFirst.length : 0;
+  if (accumulated.length + piece.squeezed.length - drop > maxLength) {
+    return null;
+  }
+  return accumulated + piece.squeezed.slice(drop);
 }
 
 interface MessageForms {
   words: string;
-  tokens: string[];
-  joined: string;
-  joinedTokens: string[];
+  /** Maximal [a-z0-9]+ runs inside the words-form tokens. */
+  latinRuns: string[];
+  /**
+   * Latin runs in order, with null barriers where a non-Latin stretch
+   * intervenes, so a phrase cannot form across a Bangla word.
+   */
+  phraseSequence: Array<string | null>;
+  pieces: Piece[];
+  /**
+   * For each piece, the next piece in its punctuation-joined sequence
+   * that adds a character to the squeezed form, or the index where
+   * that sequence ends. Accumulations jump over repeat pieces that
+   * leave the squeezed form unchanged ("a.a.a.…"), so their work
+   * stays bounded by rule length rather than piece count squared.
+   */
+  nextPieceChange: number[];
+  /**
+   * Piece texts concatenated, with a sentinel where a space or script
+   * separator breaks the sequence, plus each piece's offsets in it.
+   * A bounded candidate's exact form is a slice of this string, so
+   * accumulation tracks lengths instead of rebuilding strings.
+   */
+  exactJoined: string;
+  pieceExactStart: number[];
+  pieceExactEnd: number[];
   /** Maximal runs of single-character Latin/digit tokens, concatenated. */
   spelledRuns: string[];
 }
@@ -527,8 +717,26 @@ interface MessageForms {
 function messageForms(input: string): MessageForms {
   const words = normalizeWords(input);
   const tokens = words ? words.split(" ") : [];
-  const joined = normalizeJoined(input);
-  const joinedTokens = joined ? joined.split(" ") : [];
+
+  const latinRuns: string[] = [];
+  const phraseSequence: Array<string | null> = [];
+  for (const token of tokens) {
+    const runs = [...token.matchAll(/[a-z0-9]+/g)];
+    if (runs.length === 0) {
+      phraseSequence.push(null);
+      continue;
+    }
+    runs.forEach((match, index) => {
+      const start = match.index ?? 0;
+      if (index === 0 && start > 0) phraseSequence.push(null);
+      if (index > 0) phraseSequence.push(null);
+      latinRuns.push(match[0]);
+      phraseSequence.push(match[0]);
+      if (index === runs.length - 1 && start + match[0].length < token.length) {
+        phraseSequence.push(null);
+      }
+    });
+  }
 
   const spelledRuns: string[] = [];
   let run = "";
@@ -542,61 +750,269 @@ function messageForms(input: string): MessageForms {
   }
   if (run.length >= 4) spelledRuns.push(run);
 
-  return { words, tokens, joined, joinedTokens, spelledRuns };
+  const pieces = messagePieces(input);
+  const nextPieceChange = new Array<number>(pieces.length);
+  for (let index = pieces.length - 1; index >= 0; index -= 1) {
+    const next = index + 1;
+    if (next >= pieces.length || pieces[next]!.separatorBefore !== "punct") {
+      nextPieceChange[index] = next;
+    } else {
+      const piece = pieces[next]!;
+      const addsSqueezed = !(
+        piece.squeezedFirst.length === piece.squeezed.length &&
+        piece.squeezedFirst === pieces[next - 1]!.squeezedLast
+      );
+      nextPieceChange[index] = addsSqueezed
+        ? next
+        : nextPieceChange[next]!;
+    }
+  }
+
+  let exactJoined = "";
+  const pieceExactStart: number[] = [];
+  const pieceExactEnd: number[] = [];
+  for (const piece of pieces) {
+    if (piece.separatorBefore === "space" || piece.separatorBefore === "script") {
+      exactJoined += "\0";
+    }
+    pieceExactStart.push(exactJoined.length);
+    exactJoined += piece.text;
+    pieceExactEnd.push(exactJoined.length);
+  }
+
+  return {
+    words,
+    latinRuns,
+    phraseSequence,
+    pieces,
+    nextPieceChange,
+    exactJoined,
+    pieceExactStart,
+    pieceExactEnd,
+    spelledRuns
+  };
+}
+
+/**
+ * Phrase matching over pieces: each phrase token may be formed by
+ * consecutive pieces joined across punctuation only ("go di-e",
+ * "মে.রে ফেলব"), and token groups are separated by whitespace or
+ * punctuation, never by a bare script change, so an intervening
+ * Bangla word breaks the phrase. The final token may carry an
+ * unsplit suffix when the rule token is non-Latin, matching the
+ * substring semantics Bangla rules have on the words form; Latin
+ * phrase ends stay exact. Group accumulation is bounded by the
+ * longest child token at each trie node, and visited states are
+ * memoised, so work depends on the message, not the rule count.
+ */
+function matchesPiecePhrases(
+  prepared: PreparedRules,
+  forms: MessageForms
+): boolean {
+  const root = prepared.phrases;
+  if (root.children.size === 0) return false;
+  const pieces = forms.pieces;
+  const visited = new Map<TokenTrieNode, Set<number>>();
+
+  const visit = (index: number, node: TokenTrieNode): boolean => {
+    let seen = visited.get(node);
+    if (!seen) {
+      seen = new Set();
+      visited.set(node, seen);
+    }
+    if (seen.has(index)) return false;
+    seen.add(index);
+
+    let squeezed = "";
+    let lastChar = "";
+    let end = index;
+    while (end < pieces.length) {
+      const piece = pieces[end]!;
+      if (end > index && piece.separatorBefore !== "punct") break;
+      if (end === index) {
+        // Final token with an unsplit non-Latin suffix, e.g. the
+        // last piece "ফেলবো" against the rule token "ফেলব".
+        for (const length of node.phraseEndChildLengths) {
+          if (length >= piece.squeezed.length) break;
+          const prefix = piece.squeezed.slice(0, length);
+          const child = node.children.get(prefix);
+          if (child?.phraseEnd && /[^a-z0-9]/.test(prefix)) return true;
+        }
+      }
+      const previousSqueezed = squeezed;
+      const repeatPiece =
+        end > index &&
+        piece.squeezedFirst === lastChar &&
+        piece.squeezedFirst.length === piece.squeezed.length;
+      if (!repeatPiece) {
+        const next = appendSqueezed(
+          squeezed,
+          lastChar,
+          piece,
+          node.maxChildLength
+        );
+        if (next === null) break;
+        squeezed = next;
+      }
+      lastChar = piece.squeezedLast;
+      const child = node.children.get(squeezed);
+      if (child) {
+        if (child.phraseEnd) return true;
+        const nextIndex = end + 1;
+        if (
+          nextIndex < pieces.length &&
+          (pieces[nextIndex]!.separatorBefore === "space" ||
+            pieces[nextIndex]!.separatorBefore === "punct")
+        ) {
+          if (visit(nextIndex, child)) return true;
+        }
+      }
+      if (end > index && squeezed === previousSqueezed) {
+        // Repeat pieces leave the squeezed group unchanged. The
+        // earliest group end above already leaves the most pieces
+        // for the remaining tokens; jump to the last repeat piece
+        // so a group that must absorb the repeats before the next
+        // token ("di.e.e now") is still tried, without visiting
+        // every intermediate end.
+        const lastRepeat = forms.nextPieceChange[end]! - 1;
+        if (lastRepeat > end) {
+          end = lastRepeat;
+          continue;
+        }
+      }
+      end += 1;
+    }
+    return false;
+  };
+
+  for (let start = 0; start < pieces.length; start += 1) {
+    if (visit(start, root)) return true;
+  }
+  return false;
 }
 
 function matchesPrepared(prepared: PreparedRules, forms: MessageForms): boolean {
-  // Single-word prefix rules and joined exact forms, per token. Only
-  // prefix lengths that a rule actually has are sliced and looked up.
-  for (const token of forms.tokens) {
+  // Single-word prefix rules and joined exact forms, per Latin run,
+  // so a Bangla letter beside the rule is a boundary ("আrape")
+  // while a Latin letter before it is not ("আgrape"). Only prefix
+  // lengths that a rule actually has are sliced and looked up.
+  for (const run of forms.latinRuns) {
     for (const length of prepared.singleLengths) {
-      if (length > token.length) break;
-      if (prepared.singleWords.has(token.slice(0, length))) return true;
+      if (length > run.length) break;
+      if (prepared.singleWords.has(run.slice(0, length))) return true;
     }
-    if (prepared.compact.has(token)) return true;
+    if (prepared.compact.has(run)) return true;
   }
 
-  // Latin phrases: exact token sequences.
-  for (let start = 0; start < forms.tokens.length; start += 1) {
-    let node = prepared.phrases;
-    for (let index = start; index < forms.tokens.length; index += 1) {
-      const child = node.children.get(forms.tokens[index]!);
-      if (!child) break;
-      node = child;
-      if (node.phraseEnd) return true;
-    }
-  }
-
-  // Punctuation-joined tokens: exact compact form, or squeezed so a
-  // repeated letter split by the separator still matches.
-  for (const token of forms.joinedTokens) {
-    if (prepared.compact.has(token)) return true;
-    if (prepared.compact.has(squeezeRepeats(token))) return true;
-  }
-
-  // Spelled-out runs: any contiguous part may be the rule, as typed or
-  // squeezed. Only lengths that a compact rule actually has are tried.
-  for (const run of forms.spelledRuns) {
-    for (const candidate of [run, squeezeRepeats(run)]) {
-      for (let start = 0; start < candidate.length; start += 1) {
-        const remaining = candidate.length - start;
-        for (const length of prepared.compactLengths) {
-          if (length > remaining) break;
-          if (prepared.compact.has(candidate.slice(start, start + length))) {
-            return true;
-          }
-        }
+  // Latin phrases: exact run sequences, with null barriers where a
+  // non-Latin stretch intervenes ("go dieবাংলা" matches, "go আdie"
+  // and "go বাংলা die" do not).
+  if (prepared.phrases.children.size > 0) {
+    for (let start = 0; start < forms.phraseSequence.length; start += 1) {
+      let node = prepared.phrases;
+      for (let index = start; index < forms.phraseSequence.length; index += 1) {
+        const token = forms.phraseSequence[index]!;
+        if (token === null) break;
+        const child = node.children.get(token);
+        if (!child) break;
+        node = child;
+        if (node.phraseEnd) return true;
       }
     }
   }
 
-  // Non-Latin substring rules on each form of the message.
+  // Phrases whose words are split by punctuation, in either script.
+  if (matchesPiecePhrases(prepared, forms)) return true;
+
+  // Bounded candidates: consecutive pieces joined across punctuation
+  // only, checked exact and squeezed against the compact Latin forms
+  // and the single-token non-Latin rules. A neighbouring word beside
+  // punctuation stays outside the candidate ("hey,f-uck" matches),
+  // typed whitespace and bare script changes never join, and a
+  // suffix after a separated form keeps the candidate from matching
+  // ("sui-cides", "ধর্.ষণকারী"). Accumulation is bounded by the
+  // longest rule form, and the exact form is sliced from the joined
+  // piece text only at lengths a rule actually has.
+  if (prepared.candidateMaxLength > 0) {
+    const maxLength = prepared.candidateMaxLength;
+    for (let start = 0; start < forms.pieces.length; start += 1) {
+      if (forms.pieces[start]!.squeezed.length > maxLength) continue;
+      let exactLength = 0;
+      let squeezed = "";
+      let lastChar = "";
+      let end = start;
+      while (end < forms.pieces.length) {
+        const piece = forms.pieces[end]!;
+        if (end > start && piece.separatorBefore !== "punct") break;
+        exactLength += piece.text.length;
+        const previousSqueezed = squeezed;
+        const repeatPiece =
+          end > start &&
+          piece.squeezedFirst === lastChar &&
+          piece.squeezedFirst.length === piece.squeezed.length;
+        if (!repeatPiece) {
+          const next = appendSqueezed(squeezed, lastChar, piece, maxLength);
+          if (next === null) break;
+          squeezed = next;
+        }
+        lastChar = piece.squeezedLast;
+        if (
+          exactLength <= maxLength &&
+          prepared.candidateLengths.has(exactLength)
+        ) {
+          const exact = forms.exactJoined.slice(
+            forms.pieceExactStart[start],
+            forms.pieceExactEnd[end]
+          );
+          if (
+            prepared.compact.has(exact) ||
+            prepared.nonLatinExact.has(exact)
+          ) {
+            return true;
+          }
+        }
+        if (
+          squeezed !== previousSqueezed &&
+          (prepared.compact.has(squeezed) ||
+            prepared.nonLatinExact.has(squeezed))
+        ) {
+          return true;
+        }
+        if (exactLength > maxLength) {
+          // The exact form can no longer match, and repeat pieces
+          // leave the squeezed form unchanged, so jump straight to
+          // the next piece that changes it.
+          const jump = forms.nextPieceChange[end]!;
+          if (jump > end + 1) {
+            end = jump;
+            continue;
+          }
+        }
+        end += 1;
+      }
+    }
+  }
+
+  // Spelled-out runs: any contiguous part may be the rule, as typed
+  // or squeezed, so the compact forms are matched as substrings.
+  if (prepared.compactSubstrings) {
+    for (const run of forms.spelledRuns) {
+      if (matchesSubstring(prepared.compactSubstrings, run)) return true;
+      const squeezedRun = squeezeRepeats(run);
+      if (
+        squeezedRun !== run &&
+        matchesSubstring(prepared.compactSubstrings, squeezedRun)
+      ) {
+        return true;
+      }
+    }
+  }
+
+  // Non-Latin substring rules on the spaced words form only, so
+  // ordinary punctuation between Bangla words is never joined away
+  // into a rule ("মা,গিয়েছি" does not become "মাগি").
   if (prepared.substrings) {
     if (matchesSubstring(prepared.substrings, forms.words)) return true;
-    if (matchesSubstring(prepared.substrings, forms.joined)) return true;
-    if (matchesSubstring(prepared.substrings, squeezeRepeats(forms.joined))) {
-      return true;
-    }
   }
 
   return false;
@@ -610,6 +1026,9 @@ const ABUSE_PREPARED = prepareRules(ABUSE_NORMALIZED);
 // Preparing the complete matchers once per list object therefore rebuilds
 // them exactly when the rules change. List objects are treated as
 // immutable, as they were for the previous normalised-string cache.
+// The cached matchers combine the built-in rules with the custom
+// list, so each message is checked against one matcher per tier
+// instead of checking built-in and custom rules separately.
 const PREPARED_CUSTOM = new WeakMap<
   ModerationWordLists,
   { severe: PreparedRules; abuse: PreparedRules }
@@ -621,13 +1040,20 @@ function preparedCustom(custom: ModerationWordLists): {
 } {
   let cached = PREPARED_CUSTOM.get(custom);
   if (!cached) {
-    const prepare = (rules: string[]): PreparedRules =>
-      prepareRules(
-        rules
+    const prepare = (
+      builtIn: string[],
+      rules: string[]
+    ): PreparedRules =>
+      prepareRules([
+        ...builtIn,
+        ...rules
           .map(normalizeWords)
           .filter((key) => key && !isCollapsedRuleKey(key))
-      );
-    cached = { severe: prepare(custom.severe), abuse: prepare(custom.abuse) };
+      ]);
+    cached = {
+      severe: prepare(SEVERE_NORMALIZED, custom.severe),
+      abuse: prepare(ABUSE_NORMALIZED, custom.abuse)
+    };
     PREPARED_CUSTOM.set(custom, cached);
   }
   return cached;
@@ -644,18 +1070,14 @@ function looksLikeContact(rawLower: string): boolean {
 
 export function moderateText(input: string, custom?: ModerationWordLists): ModerationHit | null {
   const forms = messageForms(input);
-  const extra = custom ? preparedCustom(custom) : null;
+  const prepared = custom
+    ? preparedCustom(custom)
+    : { severe: SEVERE_PREPARED, abuse: ABUSE_PREPARED };
 
-  if (
-    matchesPrepared(SEVERE_PREPARED, forms) ||
-    (extra !== null && matchesPrepared(extra.severe, forms))
-  ) {
+  if (matchesPrepared(prepared.severe, forms)) {
     return { tier: 3, category: "severe" };
   }
-  if (
-    matchesPrepared(ABUSE_PREPARED, forms) ||
-    (extra !== null && matchesPrepared(extra.abuse, forms))
-  ) {
+  if (matchesPrepared(prepared.abuse, forms)) {
     return { tier: 2, category: "abuse" };
   }
   if (looksLikeContact(stripInvisible(input))) {

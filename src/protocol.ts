@@ -20,7 +20,16 @@ export interface FriendRequestView {
 }
 
 export type ClientMessage =
-  | { type: "hello"; token?: string; seatToken?: string; pow?: string }
+  | {
+      type: "hello";
+      token?: string;
+      seatToken?: string;
+      pow?: string;
+      // True when the client merges chunked resumed history (see
+      // moreHistory/continuation below). Clients that do not declare
+      // it keep the original single-frame replay contract.
+      historyChunks?: boolean;
+    }
   | { type: "find" }
   | { type: "cancel_find" }
   | { type: "send"; clientMsgId: string; text: string }
@@ -38,6 +47,12 @@ export type ClientMessage =
   | { type: "friend_invite"; seatId: string }
   | { type: "friend_invite_respond"; seatId: string; accept: boolean }
   | { type: "seat_logout_others" }
+  // Confirms one chunked resumed-history chunk was received and
+  // merged. Queueing a chunk on a socket does not prove the client
+  // got it, so the server retains an ended chat's replay until the
+  // final chunk is acknowledged (or it expires) and resumes an
+  // unacknowledged replay from the last acknowledged chunk.
+  | { type: "history_ack"; chatId: string; chunk: number }
   | { type: "ping"; t: number };
 
 export interface MessageView {
@@ -82,8 +97,42 @@ export type ServerMessage =
     }
   | { type: "challenge"; challenge: string; difficulty: number }
   | { type: "online"; count: number }
-  | { type: "resumed"; chatId: string; partnerPresent: boolean; messages: MessageView[] }
-  | { type: "searching" }
+  | {
+      type: "resumed";
+      chatId: string;
+      partnerPresent: boolean;
+      messages: MessageView[];
+      // True when more history chunks follow in further resumed
+      // frames for the same chat, oldest first. A client merges
+      // chunks instead of replacing the history with each one.
+      // Only sent chunked to clients that declared historyChunks
+      // in hello; other clients get one frame with the full window.
+      moreHistory: boolean;
+      // Zero-based index of this chunk in the replay. A
+      // historyChunks client answers each chunk with history_ack
+      // carrying this index once it has merged the chunk.
+      chunk: number;
+      // True for every chunk after the first. A continuation only
+      // completes the replay the first chunk started: it must not
+      // reopen a chat the client has already left or replaced, and
+      // it can still arrive after partner_left for the same chat.
+      continuation: boolean;
+      // True when the chat has already ended (partner left, or the
+      // recipient left, blocked, or reported during the replay).
+      // The chunks only complete the transcript for the client's
+      // archive; they never reopen the chat or mark the partner
+      // present. Absent on a replay of a still-active chat.
+      ended?: boolean;
+    }
+  | {
+      type: "searching";
+      // Set when searching is restored after a matched frame could
+      // not be delivered and that chat was rolled back. The client
+      // clears exactly this chat before showing the searching view,
+      // instead of ignoring searching while it still shows the
+      // rolled-back chat as ended.
+      recoveredChatId?: string;
+    }
   | { type: "idle" }
   | { type: "matched"; chatId: string; role: "a" | "b"; partner: { label: string } }
   | { type: "message"; message: MessageView }
@@ -97,7 +146,15 @@ export type ServerMessage =
       delivered: boolean;
     }
   | { type: "typing"; on: boolean }
-  | { type: "partner_away"; graceMs: number }
+  | {
+      type: "partner_away";
+      graceMs: number;
+      // False for the early presence notice sent when the partner
+      // socket turns terminal but has not detached yet; true when
+      // the grace timer actually starts at detach. Only the second
+      // notice starts a graceMs countdown.
+      graceStarted: boolean;
+    }
   | { type: "partner_back" }
   | { type: "partner_left"; reason: PartnerLeftReason }
   | { type: "left"; reason: LeftReason }
@@ -166,13 +223,17 @@ export function parseClientMessage(raw: string): ParseResult {
       if (data.pow !== undefined && (typeof data.pow !== "string" || data.pow.length > 128)) {
         return fail("bad_message", "hello.pow must be a short string.");
       }
+      if (data.historyChunks !== undefined && typeof data.historyChunks !== "boolean") {
+        return fail("bad_message", "hello.historyChunks must be true or false.");
+      }
       return {
         ok: true,
         message: {
           type: "hello",
           ...(data.token ? { token: data.token } : {}),
           ...(data.seatToken ? { seatToken: data.seatToken } : {}),
-          ...(data.pow ? { pow: data.pow } : {})
+          ...(data.pow ? { pow: data.pow } : {}),
+          ...(data.historyChunks ? { historyChunks: true } : {})
         }
       };
     }
@@ -284,6 +345,23 @@ export function parseClientMessage(raw: string): ParseResult {
     }
     case "seat_logout_others":
       return { ok: true, message: { type: "seat_logout_others" } };
+    case "history_ack": {
+      if (typeof data.chatId !== "string" || data.chatId.length === 0 || data.chatId.length > 64) {
+        return fail("bad_message", "history_ack.chatId must be a short string.");
+      }
+      if (
+        typeof data.chunk !== "number" ||
+        !Number.isInteger(data.chunk) ||
+        data.chunk < 0 ||
+        data.chunk > 10_000
+      ) {
+        return fail("bad_message", "history_ack.chunk must be a non-negative integer.");
+      }
+      return {
+        ok: true,
+        message: { type: "history_ack", chatId: data.chatId, chunk: data.chunk }
+      };
+    }
     case "ping": {
       if (typeof data.t !== "number" || !Number.isFinite(data.t)) {
         return fail("bad_message", "ping.t must be a number.");

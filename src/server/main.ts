@@ -15,22 +15,33 @@ const built = await buildApp({ config, logger: { level: config.logLevel } });
 await built.app.listen({ host: config.host, port: config.port });
 built.app.log.info({ version: APP_VERSION }, `${APP_NAME} is listening on http://${config.host}:${config.port}`);
 
-function cleanup(): void {
+let cleaning = false;
+
+async function cleanup(): Promise<void> {
+  if (cleaning) return;
+  cleaning = true;
   try {
-    const removed = built.store.cleanup(
-      Date.now() - config.retentionHours * 60 * 60 * 1000,
-      built.service.getConnectedSessionIds()
-    );
+    const cutoff = Date.now() - config.retentionHours * 60 * 60 * 1000;
+    let removed = 0;
+    for (;;) {
+      const step = built.store.cleanupStep(cutoff, built.service.getConnectedSessionIds());
+      removed += step.removed;
+      if (step.done) break;
+      // Give live sockets a turn between delete batches.
+      await new Promise<void>((resolveTurn) => setImmediate(resolveTurn));
+    }
     if (removed > 0) {
       built.app.log.info({ removed }, "Removed chats past the retention window");
     }
   } catch (error) {
     built.app.log.error({ err: error }, "Retention cleanup failed");
+  } finally {
+    cleaning = false;
   }
 }
 
-cleanup();
-const cleanupTimer = setInterval(cleanup, 60 * 60 * 1000);
+void cleanup();
+const cleanupTimer = setInterval(() => void cleanup(), 60 * 60 * 1000);
 cleanupTimer.unref();
 
 let shuttingDown = false;

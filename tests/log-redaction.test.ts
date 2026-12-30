@@ -1,8 +1,68 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
+import { buildApp } from "../src/app.js";
+import { loadConfig } from "../src/config.js";
 import { TestClient } from "./helpers.js";
 import { startChildServer, type ChildServer } from "./server-process.js";
 
 describe("log redaction", () => {
+  it("redacts header-bearing objects through the configured logger", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bal-chat-log-"));
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk, _encoding, callback) {
+        chunks.push(chunk.toString());
+        callback();
+      }
+    });
+    const built = await buildApp({
+      config: loadConfig({
+        DB_PATH: join(dir, "test.sqlite"),
+        PUBLIC_DIR: join(dir, "no-public"),
+        LOG_LEVEL: "info"
+      }),
+      logger: { level: "info", stream }
+    });
+    try {
+      // Pass the exact shapes the redact paths name. The absence checks
+      // below prove none of these secrets reach the stream; they do not
+      // prove each req/res path ran, since the aggregate [redacted]
+      // assertion could be satisfied by the top-level headers object and
+      // a serializer omitting req/res headers would also pass. The
+      // defensive req/res redact paths in src/app.ts stay regardless.
+      built.app.log.info(
+        {
+          req: {
+            headers: {
+              authorization: "Bearer req-secret-111",
+              cookie: "session=req-cookie-222"
+            }
+          },
+          res: { headers: { "set-cookie": "session=res-cookie-333" } },
+          headers: { authorization: "Bearer plain-secret-444", cookie: "plain-cookie-555" }
+        },
+        "redaction probe"
+      );
+    } finally {
+      await built.app.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const logs = chunks.join("");
+    expect(logs).toContain("[redacted]");
+    for (const secret of [
+      "req-secret-111",
+      "req-cookie-222",
+      "res-cookie-333",
+      "plain-secret-444",
+      "plain-cookie-555"
+    ]) {
+      expect(logs).not.toContain(secret);
+    }
+  });
+
   let server: ChildServer | undefined;
 
   afterEach(async () => {

@@ -13,7 +13,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Node](https://img.shields.io/badge/node-%3E%3D22-5FA04E)
 ![TypeScript](https://img.shields.io/badge/TypeScript-7-3178C6)
-![Tests](https://img.shields.io/badge/tests-138%20integration-brightgreen)
+![Tests](https://img.shields.io/badge/tests-139%20integration-brightgreen)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-orange.svg)](CONTRIBUTING.md)
 
 [দ্রুত শুরু](#quick-start) ·
@@ -549,7 +549,7 @@ npm run soak -- ws://127.0.0.1:3000/ws # নির্দিষ্ট সময�
 | `MODERATION_ENABLED` | `true` | সেফটি নিয়ম চালু বা বন্ধ করে। |
 | `STRIKE_LIMIT` | `3` | Window-এর মধ্যে যত গালিগালাজ-স্ট্রাইকে seat pause হয় (1–20)। |
 | `STRIKE_WINDOW_HOURS` | `24` | স্ট্রাইক গণনার window (1–720)। |
-| `MODERATION_WORDS_FILE` | খালি | বাড়তি নিয়মের টেক্সট ফাইলের ঐচ্ছিক path: প্রতি লাইনে একটি, `severe: phrase` বা `abuse: phrase` (সাধারণ লাইন = abuse; `#` = মন্তব্য)। স্টার্টআপে একবার পড়া হয়। Compose-এ `/app/moderation-words`-এর নিচে container path ব্যবহার করুন (উপরে Docker অংশ দেখুন)। |
+| `MODERATION_WORDS_FILE` | খালি | বাড়তি নিয়মের টেক্সট ফাইলের ঐচ্ছিক path: প্রতি লাইনে একটি, `severe: phrase` বা `abuse: phrase` (সাধারণ লাইন = abuse; `#` শুধু নিজের লাইনে থাকলেই মন্তব্য, trim করার পর লাইনের প্রথম অক্ষর হিসেবে — লাইনের মাঝখানের `#` নিয়মেরই অংশ)। স্টার্টআপে একবার পড়া হয়। Compose-এ `/app/moderation-words`-এর নিচে container path ব্যবহার করুন (উপরে Docker অংশ দেখুন)। |
 | `REPORT_SNAPSHOT_ENABLED` | `false` | রিপোর্টার চাইলে টিক দিয়ে শেষ ১০টি মেসেজ রিপোর্টে যুক্ত করতে পারে। Snapshot-এর লেখা ৭ দিন পর মুছে যায়। |
 | `AUTO_PAUSE_REPORTS` | `3` | যত ভিন্ন seat-এর রিপোর্টে একটি seat pause হয় (0–20; 0 = বন্ধ)। |
 | `AUTO_PAUSE_WINDOW_HOURS` | `24` | Auto-pause নিয়মের window (1–168)। |
@@ -683,7 +683,7 @@ ws.onmessage = (event) => {
 
 ```bash
 npm run typecheck # server, tests, and web type check
-npm test # 138 integration tests against a real HTTP + WebSocket server and temp SQLite
+npm test # 139 integration tests against a real HTTP + WebSocket server and temp SQLite
 npm run build # compiles the server and builds the reference page into web/dist
 ```
 

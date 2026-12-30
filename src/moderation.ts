@@ -326,34 +326,311 @@ export function mergeWordLists(...lists: ModerationWordLists[]): ModerationWordL
   };
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/**
+ * Prepared matchers.
+ *
+ * Matching used to build a RegExp per rule per message, which cost about
+ * 90 ms for an unblocked message at the maximum custom list sizes (two
+ * sources of 500 severe + 500 abuse rules). Rules are now prepared once
+ * into length-indexed sets, a phrase trie, and an Aho-Corasick
+ * automaton, so per-message work depends on the message length, not
+ * on how many rules are configured, and no
+ * RegExp is ever built from rule text.
+ *
+ * Rule semantics, by shape of the normalised rule:
+ *   - single Latin word: a message token starting with the rule matches
+ *     (suffixes allowed, so "fucking" matches "fuck");
+ *   - Latin phrase: the exact token sequence matches, with real word
+ *     boundaries on both sides;
+ *   - joined/spelled Latin forms: a rule whose letters total at least
+ *     four also matches when typed as one joined token ("killyourself"),
+ *     with punctuation inserted between its letters ("sui-cide",
+ *     "sui.cide"), or spelled out letter by letter ("s u i c i d e").
+ *     Typed whitespace between multi-letter chunks is an ordinary word
+ *     boundary and never joins them, so normal Banglish such as
+ *     "ami rap e valo" or "gan du ta sundor" is not flagged. Shorter
+ *     separated forms ("k y s") stay unflagged, and a suffix after a
+ *     separated form ("sui-cides") is deliberately not matched, both
+ *     to avoid flagging normal text;
+ *   - non-Latin (Bangla) rules: substring match, as before, including
+ *     on the punctuation-joined form so punctuation inserted inside a
+ *     Bangla word does not bypass it.
+ *
+ * Repeated letters are squeezed during normalisation, so a rule such as
+ * "harassment" is stored as "harasment". The joined and spelled forms
+ * are also checked squeezed, which keeps a repeated letter split by a
+ * separator ("haras.sment", "h a r a s s m e n t") matching.
+ */
+
+interface TokenTrieNode {
+  children: Map<string, TokenTrieNode>;
+  phraseEnd: boolean;
 }
 
-function matchesWord(haystack: string, needle: string): boolean {
-  if (!needle) return false;
-  if (/^[a-z0-9 ]+$/.test(needle)) {
-    const base = escapeRegExp(needle);
-    const plain = needle.includes(" ")
-      ? new RegExp(`(?<![a-z0-9])${base}(?![a-z0-9])`).test(haystack)
-      : new RegExp(`(?<![a-z0-9])${base}[a-z0-9]*`).test(haystack);
-    if (plain) return true;
-    // Inserted punctuation ("sui-cide", "sui.cide") normalises to a
-    // space inside the word, which would otherwise bypass the rule.
-    // Allow single spaces between the rule's characters, but keep
-    // both word boundaries: the match must start at a word start and
-    // end at a word end, so normal text that merely contains the
-    // letters across real words ("sui cider") is not flagged. Only
-    // rules of at least four letters/digits get this treatment;
-    // shorter separated forms ("k y s") are plausible normal text.
-    // A suffix after a separated form ("sui cides") is deliberately
-    // not matched, for the same false-positive reason.
-    const compact = needle.replace(/ /g, "");
-    if (compact.length < 4) return false;
-    const separated = [...compact].map(escapeRegExp).join(" ?");
-    return new RegExp(`(?<![a-z0-9])${separated}(?![a-z0-9])`).test(haystack);
+function newTokenTrieNode(): TokenTrieNode {
+  return { children: new Map(), phraseEnd: false };
+}
+
+/** Aho-Corasick automaton over the non-Latin substring rules. */
+interface SubstringMatcher {
+  nodes: Array<{
+    children: Map<string, number>;
+    fail: number;
+    output: boolean;
+  }>;
+}
+
+function buildSubstringMatcher(patterns: string[]): SubstringMatcher | null {
+  if (patterns.length === 0) return null;
+  const nodes: SubstringMatcher["nodes"] = [
+    { children: new Map(), fail: 0, output: false }
+  ];
+  for (const pattern of patterns) {
+    let state = 0;
+    for (const char of pattern) {
+      let next = nodes[state]!.children.get(char);
+      if (next === undefined) {
+        next = nodes.length;
+        nodes[state]!.children.set(char, next);
+        nodes.push({ children: new Map(), fail: 0, output: false });
+      }
+      state = next;
+    }
+    nodes[state]!.output = true;
   }
-  return haystack.includes(needle);
+  // Failure links, breadth-first so each link target is final before use.
+  const queue: number[] = [];
+  for (const child of nodes[0]!.children.values()) {
+    nodes[child]!.fail = 0;
+    queue.push(child);
+  }
+  for (let head = 0; head < queue.length; head += 1) {
+    const state = queue[head]!;
+    for (const [char, child] of nodes[state]!.children) {
+      let fail = nodes[state]!.fail;
+      while (fail !== 0 && !nodes[fail]!.children.has(char)) {
+        fail = nodes[fail]!.fail;
+      }
+      const target = nodes[fail]!.children.get(char);
+      nodes[child]!.fail = target === undefined || target === child ? 0 : target;
+      nodes[child]!.output =
+        nodes[child]!.output || nodes[nodes[child]!.fail]!.output;
+      queue.push(child);
+    }
+  }
+  return { nodes };
+}
+
+function matchesSubstring(matcher: SubstringMatcher, text: string): boolean {
+  let state = 0;
+  for (const char of text) {
+    while (state !== 0 && !matcher.nodes[state]!.children.has(char)) {
+      state = matcher.nodes[state]!.fail;
+    }
+    state = matcher.nodes[state]!.children.get(char) ?? 0;
+    if (matcher.nodes[state]!.output) return true;
+  }
+  return false;
+}
+
+interface PreparedRules {
+  /** Single-word Latin rules, matched as a token prefix. */
+  singleWords: Set<string>;
+  /** Distinct lengths in singleWords, ascending. */
+  singleLengths: number[];
+  phrases: TokenTrieNode;
+  /** Joined Latin rule forms of at least four letters/digits. */
+  compact: Set<string>;
+  /** Distinct lengths in compact, ascending. */
+  compactLengths: number[];
+  substrings: SubstringMatcher | null;
+}
+
+function sortedLengths(values: Set<string>): number[] {
+  return [...new Set([...values].map((value) => value.length))].sort(
+    (a, b) => a - b
+  );
+}
+
+function prepareRules(normalisedRules: string[]): PreparedRules {
+  const singleWords = new Set<string>();
+  const phrases = newTokenTrieNode();
+  const compact = new Set<string>();
+  const substringPatterns: string[] = [];
+
+  for (const rule of normalisedRules) {
+    if (!rule) continue;
+    if (!/^[a-z0-9 ]+$/.test(rule)) {
+      substringPatterns.push(rule);
+      continue;
+    }
+    const tokens = rule.split(" ");
+    if (tokens.length === 1) {
+      singleWords.add(rule);
+    } else {
+      let node = phrases;
+      for (const token of tokens) {
+        let child = node.children.get(token);
+        if (!child) {
+          child = newTokenTrieNode();
+          node.children.set(token, child);
+        }
+        node = child;
+      }
+      node.phraseEnd = true;
+    }
+    const joined = tokens.join("");
+    if (joined.length >= 4) compact.add(joined);
+  }
+
+  return {
+    singleWords,
+    singleLengths: sortedLengths(singleWords),
+    phrases,
+    compact,
+    compactLengths: sortedLengths(compact),
+    substrings: buildSubstringMatcher(substringPatterns)
+  };
+}
+
+function squeezeRepeats(value: string): string {
+  return value.replace(/(.)\1+/gu, "$1");
+}
+
+/**
+ * The message with punctuation removed instead of spaced: a separator
+ * run with no whitespace joins its sides ("sui-cide" -> "suicide"),
+ * while any run containing whitespace stays a word boundary. Leet and
+ * invisible-character handling match normalizeWords; repeated letters
+ * are left in place here and squeezed per token when checking, so a
+ * joined form that legitimately contains a double letter (the compact
+ * form of "go out" is "goout") can still match exactly.
+ */
+function normalizeJoined(input: string): string {
+  let text = stripInvisible(input);
+  text = text.replace(/[013457@$]/g, (char) => LEET[char] ?? char);
+  text = text.replace(/[^\p{L}\p{N}\p{M}]+/gu, (run) =>
+    /\s/.test(run) ? " " : ""
+  );
+  return text.trim();
+}
+
+interface MessageForms {
+  words: string;
+  tokens: string[];
+  joined: string;
+  joinedTokens: string[];
+  /** Maximal runs of single-character Latin/digit tokens, concatenated. */
+  spelledRuns: string[];
+}
+
+function messageForms(input: string): MessageForms {
+  const words = normalizeWords(input);
+  const tokens = words ? words.split(" ") : [];
+  const joined = normalizeJoined(input);
+  const joinedTokens = joined ? joined.split(" ") : [];
+
+  const spelledRuns: string[] = [];
+  let run = "";
+  for (const token of tokens) {
+    if (/^[a-z0-9]$/.test(token)) {
+      run += token;
+    } else {
+      if (run.length >= 4) spelledRuns.push(run);
+      run = "";
+    }
+  }
+  if (run.length >= 4) spelledRuns.push(run);
+
+  return { words, tokens, joined, joinedTokens, spelledRuns };
+}
+
+function matchesPrepared(prepared: PreparedRules, forms: MessageForms): boolean {
+  // Single-word prefix rules and joined exact forms, per token. Only
+  // prefix lengths that a rule actually has are sliced and looked up.
+  for (const token of forms.tokens) {
+    for (const length of prepared.singleLengths) {
+      if (length > token.length) break;
+      if (prepared.singleWords.has(token.slice(0, length))) return true;
+    }
+    if (prepared.compact.has(token)) return true;
+  }
+
+  // Latin phrases: exact token sequences.
+  for (let start = 0; start < forms.tokens.length; start += 1) {
+    let node = prepared.phrases;
+    for (let index = start; index < forms.tokens.length; index += 1) {
+      const child = node.children.get(forms.tokens[index]!);
+      if (!child) break;
+      node = child;
+      if (node.phraseEnd) return true;
+    }
+  }
+
+  // Punctuation-joined tokens: exact compact form, or squeezed so a
+  // repeated letter split by the separator still matches.
+  for (const token of forms.joinedTokens) {
+    if (prepared.compact.has(token)) return true;
+    if (prepared.compact.has(squeezeRepeats(token))) return true;
+  }
+
+  // Spelled-out runs: any contiguous part may be the rule, as typed or
+  // squeezed. Only lengths that a compact rule actually has are tried.
+  for (const run of forms.spelledRuns) {
+    for (const candidate of [run, squeezeRepeats(run)]) {
+      for (let start = 0; start < candidate.length; start += 1) {
+        const remaining = candidate.length - start;
+        for (const length of prepared.compactLengths) {
+          if (length > remaining) break;
+          if (prepared.compact.has(candidate.slice(start, start + length))) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  // Non-Latin substring rules on each form of the message.
+  if (prepared.substrings) {
+    if (matchesSubstring(prepared.substrings, forms.words)) return true;
+    if (matchesSubstring(prepared.substrings, forms.joined)) return true;
+    if (matchesSubstring(prepared.substrings, squeezeRepeats(forms.joined))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+const SEVERE_PREPARED = prepareRules(SEVERE_NORMALIZED);
+const ABUSE_PREPARED = prepareRules(ABUSE_NORMALIZED);
+
+// Custom lists are cached by identity in the chat service: it reuses one
+// merged list object until the admin list changes, then replaces it.
+// Preparing the complete matchers once per list object therefore rebuilds
+// them exactly when the rules change. List objects are treated as
+// immutable, as they were for the previous normalised-string cache.
+const PREPARED_CUSTOM = new WeakMap<
+  ModerationWordLists,
+  { severe: PreparedRules; abuse: PreparedRules }
+>();
+
+function preparedCustom(custom: ModerationWordLists): {
+  severe: PreparedRules;
+  abuse: PreparedRules;
+} {
+  let cached = PREPARED_CUSTOM.get(custom);
+  if (!cached) {
+    const prepare = (rules: string[]): PreparedRules =>
+      prepareRules(
+        rules
+          .map(normalizeWords)
+          .filter((key) => key && !isCollapsedRuleKey(key))
+      );
+    cached = { severe: prepare(custom.severe), abuse: prepare(custom.abuse) };
+    PREPARED_CUSTOM.set(custom, cached);
+  }
+  return cached;
 }
 
 function looksLikeContact(rawLower: string): boolean {
@@ -365,46 +642,23 @@ function looksLikeContact(rawLower: string): boolean {
   return LOCAL_PHONE_PATTERN.test(compactDigits) || LONG_DIGITS_PATTERN.test(compactDigits);
 }
 
-// Custom lists are cached by identity in the chat service, so normalising
-// them once per list object keeps per-message work to matching only.
-const NORMALIZED_CUSTOM = new WeakMap<
-  ModerationWordLists,
-  { severe: string[]; abuse: string[] }
->();
-
-function normalizedCustom(custom: ModerationWordLists): { severe: string[]; abuse: string[] } {
-  let cached = NORMALIZED_CUSTOM.get(custom);
-  if (!cached) {
-    cached = {
-      severe: custom.severe
-        .map(normalizeWords)
-        .filter((key) => key && !isCollapsedRuleKey(key)),
-      abuse: custom.abuse
-        .map(normalizeWords)
-        .filter((key) => key && !isCollapsedRuleKey(key))
-    };
-    NORMALIZED_CUSTOM.set(custom, cached);
-  }
-  return cached;
-}
-
 export function moderateText(input: string, custom?: ModerationWordLists): ModerationHit | null {
-  const rawLower = stripInvisible(input);
-  const words = normalizeWords(input);
+  const forms = messageForms(input);
+  const extra = custom ? preparedCustom(custom) : null;
 
-  const extra = custom ? normalizedCustom(custom) : null;
-  const severeRules =
-    extra && extra.severe.length > 0 ? [...SEVERE_NORMALIZED, ...extra.severe] : SEVERE_NORMALIZED;
-  const abuseRules =
-    extra && extra.abuse.length > 0 ? [...ABUSE_NORMALIZED, ...extra.abuse] : ABUSE_NORMALIZED;
-
-  if (severeRules.some((rule) => matchesWord(words, rule))) {
+  if (
+    matchesPrepared(SEVERE_PREPARED, forms) ||
+    (extra !== null && matchesPrepared(extra.severe, forms))
+  ) {
     return { tier: 3, category: "severe" };
   }
-  if (abuseRules.some((rule) => matchesWord(words, rule))) {
+  if (
+    matchesPrepared(ABUSE_PREPARED, forms) ||
+    (extra !== null && matchesPrepared(extra.abuse, forms))
+  ) {
     return { tier: 2, category: "abuse" };
   }
-  if (looksLikeContact(rawLower)) {
+  if (looksLikeContact(stripInvisible(input))) {
     return { tier: 1, category: "contact" };
   }
   return null;

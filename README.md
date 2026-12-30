@@ -13,7 +13,7 @@ grab it, customise it, and run your own.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Node](https://img.shields.io/badge/node-%3E%3D22-5FA04E)
 ![TypeScript](https://img.shields.io/badge/TypeScript-7-3178C6)
-![Tests](https://img.shields.io/badge/tests-138%20integration-brightgreen)
+![Tests](https://img.shields.io/badge/tests-139%20integration-brightgreen)
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-orange.svg)](CONTRIBUTING.md)
 
 [Quick start](#quick-start) ·
@@ -78,7 +78,7 @@ The bundled reference client (optional — the server works with any WebSocket c
 | Real-time | **`ws` 8** (raw WebSocket) | Small JSON protocol on `/ws`; no framework lock-in for clients |
 | Database | **SQLite (WAL)** via `better-sqlite3` | One file, in-place migrations, online backup; no external services |
 | Reference client | **Plain TypeScript + Vite 8**, no framework | Optional UI you can delete or replace; self-hosted fonts |
-| Tests | **Vitest 5** — 138 integration tests | Real HTTP + WebSocket sockets against a temporary SQLite DB |
+| Tests | **Vitest 5** — 139 integration tests | Real HTTP + WebSocket sockets against a temporary SQLite DB |
 | Ops | **Docker / Compose**, backup · restore · load-test scripts | Single container, loopback bind by default, non-root |
 | Tooling | `tsx` for dev/scripts, GitHub Actions CI, Dependabot, CodeQL | Typecheck + tests + build on every PR |
 
@@ -544,7 +544,7 @@ All settings come from environment variables; invalid values stop the server at 
 | `MODERATION_ENABLED` | `true` | Turn the safety rules on or off. |
 | `STRIKE_LIMIT` | `3` | Abuse strikes inside the window that pause a seat (1–20). |
 | `STRIKE_WINDOW_HOURS` | `24` | Window for counting strikes (1–720). |
-| `MODERATION_WORDS_FILE` | empty | Optional path to a text file with extra rules: one per line, `severe: phrase` or `abuse: phrase` (plain line = abuse; `#` starts a comment). Read once at startup. With Compose, use a container path under `/app/moderation-words` (see Docker above). |
+| `MODERATION_WORDS_FILE` | empty | Optional path to a text file with extra rules: one per line, `severe: phrase` or `abuse: phrase` (plain line = abuse; `#` starts a comment only on its own line, as the first character after trimming — an inline `#` is part of the rule). Read once at startup. With Compose, use a container path under `/app/moderation-words` (see Docker above). |
 | `REPORT_SNAPSHOT_ENABLED` | `false` | Let a reporter tick a box to attach the last 10 chat messages to a report. Snapshot text is cleared after 7 days. |
 | `AUTO_PAUSE_REPORTS` | `3` | Reports from different seats that pause a seat (0–20; 0 = off). |
 | `AUTO_PAUSE_WINDOW_HOURS` | `24` | Window for the auto-pause rule (1–168). |
@@ -675,7 +675,7 @@ Keep the MIT notice in [LICENSE](LICENSE) for inherited code and add your own li
 
 ```bash
 npm run typecheck   # server, tests, and web type check
-npm test            # 138 integration tests against a real HTTP + WebSocket server and temp SQLite
+npm test            # 139 integration tests against a real HTTP + WebSocket server and temp SQLite
 npm run build       # compiles the server and builds the reference page into web/dist
 ```
 
@@ -684,7 +684,7 @@ The tests use real sockets and a temporary database; they do not mock the chat s
 The seeded simulation uses a fixed seed set. To replay one seed, run `SIM_SEED=7 npx vitest run tests/simulation.test.ts`.
 
 <details>
-<summary>Test files (20 files, 138 tests)</summary>
+<summary>Test files (20 files, 139 tests)</summary>
 
 | File | Covers |
 | --- | --- |

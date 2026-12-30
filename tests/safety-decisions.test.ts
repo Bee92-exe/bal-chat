@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { matchPair, startTestServer, type TestClient, type TestServer } from "./helpers.js";
+import { ADMIN_SCRIPT, ADMIN_STYLES } from "../src/admin-pages.js";
 import {
   moderateText,
   parseModerationWordFile,
@@ -355,6 +356,23 @@ describe("Phase C safety decisions", () => {
     expect(moderateText("k y s")).toBeNull();
     expect(moderateText("grape juice")).toBeNull();
 
+    // Typed whitespace is an ordinary word boundary: normal Banglish
+    // whose words happen to spell a rule when joined stays unflagged,
+    // while punctuation-inserted and spelled-out forms still match.
+    expect(moderateText("ami rap e valo")).toBeNull();
+    expect(moderateText("gan du ta sundor")).toBeNull();
+    expect(moderateText("sui cide", custom)).toBeNull();
+    expect(moderateText("sui-cides", custom)).toBeNull();
+
+    // A repeated letter split by a separator still matches the rule,
+    // in punctuation-joined and spelled-out forms alike.
+    const repeated = { severe: ["harassment"], abuse: [] };
+    expect(moderateText("harassment", repeated)?.tier).toBe(3);
+    expect(moderateText("haras.sment", repeated)?.tier).toBe(3);
+    expect(moderateText("haras-sment", repeated)?.tier).toBe(3);
+    expect(moderateText("h a r a s s m e n t", repeated)?.tier).toBe(3);
+    expect(moderateText("haras sment", repeated)).toBeNull();
+
     // A list saved before collapsed rules were rejected keeps its
     // valid rules live; only the collapsed entry is dropped, and the
     // admin overview shows the salvaged list.
@@ -379,4 +397,16 @@ describe("Phase C safety decisions", () => {
     expect(blocked.code).toBe("blocked_content");
   });
 
+  it("renders snapshot entries in separate boxes so message text cannot imitate a sender label", () => {
+    // The sender label and the user-controlled text are separate
+    // elements inside a delimited entry box; the script must never
+    // concatenate a label onto the text, where a typed newline plus
+    // "Reported:" would look like a real sender label.
+    expect(ADMIN_SCRIPT).toContain("snapshot-entry");
+    expect(ADMIN_SCRIPT).toContain("snapshot-from");
+    expect(ADMIN_SCRIPT).toContain("snapshot-text");
+    expect(ADMIN_SCRIPT).not.toContain('"Reporter: "');
+    expect(ADMIN_SCRIPT).not.toContain('"Reported: "');
+    expect(ADMIN_STYLES).toContain(".snapshot-entry");
+  });
 });

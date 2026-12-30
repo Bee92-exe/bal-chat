@@ -99,6 +99,21 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 }
 .item-head { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; font-size: 0.8125rem; color: var(--ink-muted); }
 .item-body { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.snapshot { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; }
+.snapshot-entry {
+  border-left: 3px solid var(--line-strong);
+  border-radius: 0 8px 8px 0;
+  padding: 4px 10px;
+  background: var(--surface);
+}
+.snapshot-from {
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+.snapshot-text { margin: 2px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .item-actions { display: flex; gap: 8px; margin-top: 10px; }
 .item-actions:empty { display: none; }
 .empty { color: var(--ink-muted); font-size: 0.875rem; }
@@ -357,10 +372,21 @@ export const ADMIN_SCRIPT = `(function () {
       item.append(head);
       item.append(el("p", "item-body", report.note ? report.note : "(no note)"));
       if (report.snapshot && report.snapshot.length > 0) {
-        var lines = report.snapshot.map(function (entry) {
-          return (entry.from === "reporter" ? "Reporter: " : "Reported: ") + entry.text;
-        }).join("\\n");
-        item.append(el("p", "item-body", "Attached messages:\\n" + lines));
+        // Each entry gets its own delimited box, with the sender label
+        // in a separate element outside the message text. A newline
+        // plus "Reported:" typed inside a message therefore stays
+        // visibly inside that entry's box and cannot imitate a label.
+        var snapshot = el("div", "snapshot");
+        snapshot.append(el("p", "item-body", "Attached messages:"));
+        report.snapshot.forEach(function (entry) {
+          var box = el("div", "snapshot-entry");
+          box.append(
+            el("div", "snapshot-from", entry.from === "reporter" ? "Reporter" : "Reported"),
+            el("p", "snapshot-text", entry.text)
+          );
+          snapshot.append(box);
+        });
+        item.append(snapshot);
       }
       item.append(el("div", "item-head", "reporter " + report.reporterSession.slice(0, 8) + " · reported " + report.reportedSession.slice(0, 8)));
       reportsList.append(item);

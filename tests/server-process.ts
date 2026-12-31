@@ -48,6 +48,8 @@ const FIXED_APP_ENV: Record<string, string> = {
   RATE_LIMIT_MAX: "20",
   LOG_LEVEL: "silent",
   MODERATION_ENABLED: "true",
+  MODERATION_WORDS_FILE: "",
+  REPORT_SNAPSHOT_ENABLED: "false",
   STRIKE_LIMIT: "3",
   STRIKE_WINDOW_HOURS: "24",
   ADMIN_TOKEN: "",

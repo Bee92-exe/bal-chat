@@ -62,6 +62,16 @@ input[type="password"], input[type="text"], input[type="number"] {
   font: inherit;
   font-size: 0.9375rem;
 }
+textarea {
+  padding: 8px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--paper-light);
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.9375rem;
+  resize: vertical;
+}
 button {
   padding: 8px 14px;
   border: 1px solid var(--line-strong);
@@ -89,6 +99,21 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 }
 .item-head { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; font-size: 0.8125rem; color: var(--ink-muted); }
 .item-body { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.snapshot { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; }
+.snapshot-entry {
+  border-left: 3px solid var(--line-strong);
+  border-radius: 0 8px 8px 0;
+  padding: 4px 10px;
+  background: var(--surface);
+}
+.snapshot-from {
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+}
+.snapshot-text { margin: 2px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .item-actions { display: flex; gap: 8px; margin-top: 10px; }
 .item-actions:empty { display: none; }
 .empty { color: var(--ink-muted); font-size: 0.875rem; }
@@ -171,6 +196,25 @@ export const ADMIN_HTML = `<!doctype html>
             <input id="rateLimitWindowSec" type="number" min="1" max="600" step="any" />
           </label>
           <button class="primary" id="saveSettingsBtn" type="button">Save settings</button>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="wordsTitle">
+        <h2 id="wordsTitle">Custom moderation word lists</h2>
+        <p class="lede">
+          Words saved here block new messages right away. Built-in rules and words from the server file
+          stay active too. One rule per line.
+        </p>
+        <label class="field" for="severeWords">
+          Severe words (one strike and a pause)
+          <textarea id="severeWords" rows="3"></textarea>
+        </label>
+        <label class="field" for="abuseWords">
+          Abuse words (one strike and a warning)
+          <textarea id="abuseWords" rows="4"></textarea>
+        </label>
+        <div class="row">
+          <button class="primary" id="saveWordsBtn" type="button">Save word lists</button>
         </div>
       </section>
 
@@ -327,6 +371,23 @@ export const ADMIN_SCRIPT = `(function () {
       );
       item.append(head);
       item.append(el("p", "item-body", report.note ? report.note : "(no note)"));
+      if (report.snapshot && report.snapshot.length > 0) {
+        // Each entry gets its own delimited box, with the sender label
+        // in a separate element outside the message text. A newline
+        // plus "Reported:" typed inside a message therefore stays
+        // visibly inside that entry's box and cannot imitate a label.
+        var snapshot = el("div", "snapshot");
+        snapshot.append(el("p", "item-body", "Attached messages:"));
+        report.snapshot.forEach(function (entry) {
+          var box = el("div", "snapshot-entry");
+          box.append(
+            el("div", "snapshot-from", entry.from === "reporter" ? "Reporter" : "Reported"),
+            el("p", "snapshot-text", entry.text)
+          );
+          snapshot.append(box);
+        });
+        item.append(snapshot);
+      }
       item.append(el("div", "item-head", "reporter " + report.reporterSession.slice(0, 8) + " · reported " + report.reportedSession.slice(0, 8)));
       reportsList.append(item);
     });
@@ -372,6 +433,9 @@ export const ADMIN_SCRIPT = `(function () {
       document.getElementById("rateLimitMax").value = String(overview.settings.rateLimitMax);
       document.getElementById("rateLimitWindowSec").value = String(overview.settings.rateLimitWindowMs / 1000);
       loadedSettings = overview.settings;
+      var words = overview.moderationWords || { severe: [], abuse: [] };
+      document.getElementById("severeWords").value = (words.severe || []).join("\\n");
+      document.getElementById("abuseWords").value = (words.abuse || []).join("\\n");
 
       renderAppeals(appeals.appeals);
       renderReports(reports.reports);
@@ -416,7 +480,28 @@ export const ADMIN_SCRIPT = `(function () {
     }
   }
 
+  async function saveWords() {
+    var readLines = function (id) {
+      return document.getElementById(id).value.split(/\\r?\\n/).map(function (line) {
+        return line.trim();
+      }).filter(function (line) {
+        return line.length > 0;
+      });
+    };
+    try {
+      await api("/api/admin/settings", {
+        method: "POST",
+        body: { moderation_words: { severe: readLines("severeWords"), abuse: readLines("abuseWords") } }
+      });
+      await load();
+      statusEl.textContent = "Word lists saved. They apply to the next message.";
+    } catch (error) {
+      statusEl.textContent = error.message;
+    }
+  }
+
   document.getElementById("saveTokenBtn").addEventListener("click", load);
+  document.getElementById("saveWordsBtn").addEventListener("click", saveWords);
   document.getElementById("refreshBtn").addEventListener("click", load);
   document.getElementById("saveSettingsBtn").addEventListener("click", saveSettings);
   tokenInput.addEventListener("keydown", function (event) {

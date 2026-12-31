@@ -10,6 +10,12 @@ import { ADMIN_HTML, ADMIN_SCRIPT, ADMIN_STYLES } from "./admin-pages.js";
 import { ChatService, type Connection, type ConnectionState } from "./chat-service.js";
 import { loadConfig, type Config } from "./config.js";
 import { LoopLagMonitor } from "./loop-lag.js";
+import {
+  MAX_WORD_RULE_LENGTH,
+  MAX_WORD_RULES_PER_LIST,
+  readModerationWordFile,
+  validateWordLists
+} from "./moderation.js";
 import { MAX_RAW_MESSAGE_LENGTH, PROTOCOL_VERSION, type ServerMessage } from "./protocol.js";
 import { AdaptiveLimiter, TokenBucket } from "./rate-limit.js";
 import { SAFETY_PAGES, SAFETY_STYLES } from "./safety-pages.js";
@@ -37,6 +43,14 @@ export interface BuiltApp {
 
 // Bytes queued for one socket before the server treats it as a slow consumer.
 const MAX_SOCKET_BACKLOG_BYTES = 1024 * 1024;
+
+// Body cap for POST /api/admin/settings, the one route that can carry two
+// maximum-size moderation word lists: 2 lists x 500 rules x 100 codepoints.
+// A codepoint costs at most 12 JSON bytes (an escaped surrogate pair), plus
+// quotes and a comma per rule, plus room for the other settings fields.
+// Every other route keeps the 64 KiB global cap.
+const SETTINGS_BODY_LIMIT_BYTES =
+  2 * MAX_WORD_RULES_PER_LIST * (MAX_WORD_RULE_LENGTH * 12 + 8) + 16 * 1024;
 
 const CSP = [
   "default-src 'self'",
@@ -738,6 +752,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     bodyLimit: 64 * 1024
   });
 
+  // Custom rules from the startup file, if one is set. A bad path stops startup.
+  const moderationWords = config.moderationWordsFile
+    ? readModerationWordFile(resolve(config.moderationWordsFile))
+    : { severe: [], abuse: [] };
+
   const store = new Store(config.dbPath);
   // Single-process deployment: any chat still open from a crash cannot be resumed in memory.
   store.endAllActiveChats("server_restart");
@@ -752,6 +771,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       strikeLimit: config.strikeLimit,
       strikeWindowHours: config.strikeWindowHours
     },
+    moderationWords,
+    reportSnapshotEnabled: config.reportSnapshotEnabled,
     perIpSessionLimit: config.perIpSessionLimit,
     perIpSessionWindowMs: config.perIpSessionWindowMs,
     botCheckDifficulty: config.botCheckDifficulty,
@@ -821,7 +842,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     maxMessageLength: config.messageMaxLength,
     maxRawMessageLength: MAX_RAW_MESSAGE_LENGTH,
     reconnectGraceMs: config.reconnectGraceMs,
-    retentionHours: config.retentionHours
+    retentionHours: config.retentionHours,
+    reportSnapshotEnabled: config.reportSnapshotEnabled
   }));
 
   // Shareable safety and privacy pages. They need no JavaScript and stay under the page CSP.
@@ -901,6 +923,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       ...service.getLiveStats(),
       pausedSeats: store.countActiveBans(),
       queuePaused: service.isQueuePaused(),
+      moderationWords: service.getAdminWordLists(),
       eventLoopLag: loopLag.snapshot(),
       memory: memoryMb(),
       settings: {
@@ -946,71 +969,93 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     return { ok: true };
   });
 
-  app.post("/api/admin/settings", async (request, reply) => {
-    if (!adminAllowed(request, reply)) return reply;
-    const body = (request.body ?? {}) as Record<string, unknown>;
-    const updates: Record<string, string> = {};
+  app.post(
+    "/api/admin/settings",
+    {
+      bodyLimit: SETTINGS_BODY_LIMIT_BYTES,
+      // Authenticate before the body is parsed, so an unauthenticated
+      // caller cannot make the server buffer this route's larger body.
+      // The handler checks again as defence in depth.
+      onRequest: async (request, reply) => {
+        adminAllowed(request, reply);
+      }
+    },
+    async (request, reply) => {
+      if (!adminAllowed(request, reply)) return reply;
+      const body = (request.body ?? {}) as Record<string, unknown>;
+      const updates: Record<string, string> = {};
+      let wordCounts: { severe: number; abuse: number } | null = null;
 
-    if (body.moderation_enabled !== undefined) {
-      if (typeof body.moderation_enabled !== "boolean") {
-        return reply.code(400).send({ error: "moderation_enabled must be true or false." });
+      if (body.moderation_enabled !== undefined) {
+        if (typeof body.moderation_enabled !== "boolean") {
+          return reply.code(400).send({ error: "moderation_enabled must be true or false." });
+        }
+        updates.moderation_enabled = body.moderation_enabled ? "true" : "false";
       }
-      updates.moderation_enabled = body.moderation_enabled ? "true" : "false";
-    }
-    if (body.strike_limit !== undefined) {
-      if (!Number.isInteger(body.strike_limit) || (body.strike_limit as number) < 1 || (body.strike_limit as number) > 20) {
-        return reply.code(400).send({ error: "strike_limit must be a whole number from 1 to 20." });
+      if (body.strike_limit !== undefined) {
+        if (!Number.isInteger(body.strike_limit) || (body.strike_limit as number) < 1 || (body.strike_limit as number) > 20) {
+          return reply.code(400).send({ error: "strike_limit must be a whole number from 1 to 20." });
+        }
+        updates.strike_limit = String(body.strike_limit);
       }
-      updates.strike_limit = String(body.strike_limit);
-    }
-    if (body.strike_window_hours !== undefined) {
-      if (
-        !Number.isInteger(body.strike_window_hours) ||
-        (body.strike_window_hours as number) < 1 ||
-        (body.strike_window_hours as number) > 720
-      ) {
-        return reply.code(400).send({ error: "strike_window_hours must be a whole number from 1 to 720." });
+      if (body.strike_window_hours !== undefined) {
+        if (
+          !Number.isInteger(body.strike_window_hours) ||
+          (body.strike_window_hours as number) < 1 ||
+          (body.strike_window_hours as number) > 720
+        ) {
+          return reply.code(400).send({ error: "strike_window_hours must be a whole number from 1 to 720." });
+        }
+        updates.strike_window_hours = String(body.strike_window_hours);
       }
-      updates.strike_window_hours = String(body.strike_window_hours);
-    }
-    if (body.queue_paused !== undefined) {
-      if (typeof body.queue_paused !== "boolean") {
-        return reply.code(400).send({ error: "queue_paused must be true or false." });
+      if (body.queue_paused !== undefined) {
+        if (typeof body.queue_paused !== "boolean") {
+          return reply.code(400).send({ error: "queue_paused must be true or false." });
+        }
+        updates.queue_paused = body.queue_paused ? "true" : "false";
       }
-      updates.queue_paused = body.queue_paused ? "true" : "false";
-    }
-    if (body.auto_pause_reports !== undefined) {
-      if (!Number.isInteger(body.auto_pause_reports) || (body.auto_pause_reports as number) < 0 || (body.auto_pause_reports as number) > 20) {
-        return reply.code(400).send({ error: "auto_pause_reports must be a whole number from 0 to 20." });
+      if (body.auto_pause_reports !== undefined) {
+        if (!Number.isInteger(body.auto_pause_reports) || (body.auto_pause_reports as number) < 0 || (body.auto_pause_reports as number) > 20) {
+          return reply.code(400).send({ error: "auto_pause_reports must be a whole number from 0 to 20." });
+        }
+        updates.auto_pause_reports = String(body.auto_pause_reports);
       }
-      updates.auto_pause_reports = String(body.auto_pause_reports);
-    }
-    if (body.auto_pause_window_hours !== undefined) {
-      if (!Number.isInteger(body.auto_pause_window_hours) || (body.auto_pause_window_hours as number) < 1 || (body.auto_pause_window_hours as number) > 168) {
-        return reply.code(400).send({ error: "auto_pause_window_hours must be a whole number from 1 to 168." });
+      if (body.auto_pause_window_hours !== undefined) {
+        if (!Number.isInteger(body.auto_pause_window_hours) || (body.auto_pause_window_hours as number) < 1 || (body.auto_pause_window_hours as number) > 168) {
+          return reply.code(400).send({ error: "auto_pause_window_hours must be a whole number from 1 to 168." });
+        }
+        updates.auto_pause_window_hours = String(body.auto_pause_window_hours);
       }
-      updates.auto_pause_window_hours = String(body.auto_pause_window_hours);
-    }
-    if (body.rate_limit_max !== undefined) {
-      if (!Number.isInteger(body.rate_limit_max) || (body.rate_limit_max as number) < 1 || (body.rate_limit_max as number) > 1000) {
-        return reply.code(400).send({ error: "rate_limit_max must be a whole number from 1 to 1000." });
+      if (body.rate_limit_max !== undefined) {
+        if (!Number.isInteger(body.rate_limit_max) || (body.rate_limit_max as number) < 1 || (body.rate_limit_max as number) > 1000) {
+          return reply.code(400).send({ error: "rate_limit_max must be a whole number from 1 to 1000." });
+        }
+        updates.rate_limit_max = String(body.rate_limit_max);
       }
-      updates.rate_limit_max = String(body.rate_limit_max);
-    }
-    if (body.rate_limit_window_ms !== undefined) {
-      if (!Number.isInteger(body.rate_limit_window_ms) || (body.rate_limit_window_ms as number) < 1000 || (body.rate_limit_window_ms as number) > 600000) {
-        return reply.code(400).send({ error: "rate_limit_window_ms must be a whole number from 1000 to 600000." });
+      if (body.rate_limit_window_ms !== undefined) {
+        if (!Number.isInteger(body.rate_limit_window_ms) || (body.rate_limit_window_ms as number) < 1000 || (body.rate_limit_window_ms as number) > 600000) {
+          return reply.code(400).send({ error: "rate_limit_window_ms must be a whole number from 1000 to 600000." });
+        }
+        updates.rate_limit_window_ms = String(body.rate_limit_window_ms);
       }
-      updates.rate_limit_window_ms = String(body.rate_limit_window_ms);
+      if (body.moderation_words !== undefined) {
+        const parsed = validateWordLists(body.moderation_words);
+        if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
+        updates.moderation_words = JSON.stringify(parsed.lists);
+        wordCounts = { severe: parsed.lists.severe.length, abuse: parsed.lists.abuse.length };
+      }
+      if (Object.keys(updates).length === 0) {
+        return reply.code(400).send({ error: "Send at least one setting." });
+      }
+      for (const [key, value] of Object.entries(updates)) store.setSetting(key, value);
+      if (updates.queue_paused === "true") service.pauseQueue();
+      const auditDetail: Record<string, unknown> = { ...updates };
+      // Keep the audit row short when a large word list changes.
+      if (wordCounts) auditDetail.moderation_words = wordCounts;
+      store.addAudit("admin", "settings.update", auditDetail);
+      return { ok: true, settings: updates };
     }
-    if (Object.keys(updates).length === 0) {
-      return reply.code(400).send({ error: "Send at least one setting." });
-    }
-    for (const [key, value] of Object.entries(updates)) store.setSetting(key, value);
-    if (updates.queue_paused === "true") service.pauseQueue();
-    store.addAudit("admin", "settings.update", updates);
-    return { ok: true, settings: updates };
-  });
+  );
 
   const publicDir = resolve(config.publicDir);
   if (existsSync(publicDir)) {

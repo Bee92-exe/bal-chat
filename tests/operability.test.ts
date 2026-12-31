@@ -1,5 +1,5 @@
 import WebSocket, { WebSocketServer } from "ws";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   hasOversizedFrameAllowance,
   hasPendingCredentialClose,
@@ -15,6 +15,46 @@ import {
   TestClient,
   type TestServer
 } from "./helpers.js";
+
+/**
+ * Establish a real backlog synchronously inside the first resumed send
+ * for `chunk`, before that send returns. Corking only after the client
+ * receives the chunk races the server's next-chunk timer (10 ms, no
+ * acknowledgement wait): a continuation can legitimately be handed to
+ * the socket before the backlog exists, which makes assertions about
+ * later chunks (ended flags, seat changes) flaky. With the backlog in
+ * place first, every later chunk attempt waits behind it.
+ */
+function corkAfterFirstResumed(
+  socket: WebSocket,
+  corked: WebSocket[],
+  chunk = 0
+): () => boolean {
+  const originalSend = socket.send.bind(socket);
+  let backlogEstablished = false;
+  socket.send = ((...args: Parameters<WebSocket["send"]>) => {
+    originalSend(...args);
+    if (backlogEstablished || typeof args[0] !== "string") return;
+    let frame: { type?: unknown; chunk?: unknown };
+    try {
+      frame = JSON.parse(args[0]) as { type?: unknown; chunk?: unknown };
+    } catch {
+      return;
+    }
+    if (frame.type !== "resumed" || frame.chunk !== chunk) return;
+    backlogEstablished = true;
+    (socket as unknown as { _socket: { cork(): void } })._socket.cork();
+    corked.push(socket);
+    expect(
+      sendSocket(socket, {
+        type: "error",
+        code: "bad_message",
+        message: "x".repeat(1_200_000)
+      })
+    ).toBe(true);
+  }) as WebSocket["send"];
+  return () => backlogEstablished;
+}
 
 describe("operability", () => {
   let server: TestServer | undefined;
@@ -183,16 +223,31 @@ describe("operability", () => {
         .run(`revisit-strike-${index}`, session.id, now - 9_000);
     }
     // Two filler expired chats are deleted in the first batch of 2, while
-    // A and B are examined and retained. Their referencing chat is only
-    // deleted in the second batch, after the cursor has passed them.
+    // A and B are examined and retained. The referencing chat ends
+    // later than both fillers (but still before the cutoff), so the
+    // (ended_at, id) order deterministically puts it in the second
+    // batch: with a shared ended_at, the random-id tie-break could
+    // delete it first and this test would pass without any revisit.
     for (let i = 0; i < 2; i += 1) {
       const filler = server.store.createChat(c.id, d.id, null, null, now - 2_000);
       server.store.endChat(filler.id, "left", now - 1_000);
     }
     const referencing = server.store.createChat(a.id, b.id, null, null, now - 2_000);
-    server.store.endChat(referencing.id, "left", now - 1_000);
+    server.store.endChat(referencing.id, "left", now - 900);
 
     let step = server.store.cleanupStep(now - 500, [], 2);
+    // After the first step the referencing chat and both sessions it
+    // protects must still be there: A and B were examined and
+    // retained, and only a later pass can release them.
+    const afterFirst = (
+      server.store.db.prepare("SELECT id FROM sessions").all() as Array<{ id: string }>
+    ).map((row) => row.id);
+    expect(afterFirst).toContain(a.id);
+    expect(afterFirst).toContain(b.id);
+    const chatsAfterFirst = (
+      server.store.db.prepare("SELECT id FROM chats").all() as Array<{ id: string }>
+    ).map((row) => row.id);
+    expect(chatsAfterFirst).toEqual([referencing.id]);
     let guard = 0;
     while (!step.done && guard < 50) {
       step = server.store.cleanupStep(now - 500, [], 2);
@@ -280,21 +335,36 @@ describe("operability", () => {
     expect(remaining).not.toContain(second.id);
   });
 
-  it("catches a seat released by a rebind between cleanup steps", async () => {
+  it("catches a seat released by a rebind during the verification pass", async () => {
     server = await startTestServer();
     const now = Date.now();
     const oldSeat = server.store.createSeat(now - 10_000).seat;
-    const newSeat = server.store.createSeat(now - 9_000).seat;
+    // The new seat is recent, so it is never a cleanup candidate and
+    // cannot be deleted before the rebind releases the old seat.
+    const newSeat = server.store.createSeat(now).seat;
     const session = server.store.createSession(now - 10_000).session;
     server.store.setSessionSeat(session.id, oldSeat.id);
     const cutoff = now - 500;
 
-    // One step examines the old seat while the live session still
-    // references it, so it is retained and the cursor passes it.
+    // Batch of 1, deterministic trace: step 1 examines the live
+    // session and the old seat (retained, still referenced); step 2
+    // finds both scans complete and restarts into the verification
+    // pass; step 3 is verification examining the session and the
+    // old seat again, so the verification cursor has passed it.
     let step = server.store.cleanupStep(cutoff, [session.id], 1);
     expect(step.done).toBe(false);
-    // The session rebinds to the other seat between steps, releasing
-    // the old seat during an otherwise deletion-free pass.
+    step = server.store.cleanupStep(cutoff, [session.id], 1);
+    expect(step.done).toBe(false);
+    step = server.store.cleanupStep(cutoff, [session.id], 1);
+    expect(step.done).toBe(false);
+    const beforeRebind = (
+      server.store.db.prepare("SELECT id FROM seats").all() as Array<{ id: string }>
+    ).map((row) => row.id);
+    expect(beforeRebind).toContain(oldSeat.id);
+    // Rebind during verification, after its cursor passed the old
+    // seat. Only the rebind invalidation can restart verification
+    // and delete the old seat now; without it the next step would
+    // report done with the old seat still present.
     server.store.setSessionSeat(session.id, newSeat.id);
 
     let guard = 0;
@@ -1592,19 +1662,24 @@ describe("operability", () => {
     try {
       const pair = await matchPair(srv, clients);
       const body = "\u0001".repeat(500);
+      const insertedIds: string[] = [];
       for (let i = 0; i < 499; i += 1) {
+        insertedIds.push(
+          srv.store.insertMessage(
+            pair.aMatched.chatId,
+            pair.aReady.sessionId,
+            `replay-${i}`,
+            body
+          ).message.id
+        );
+      }
+      insertedIds.push(
         srv.store.insertMessage(
           pair.aMatched.chatId,
           pair.aReady.sessionId,
-          `replay-${i}`,
-          body
-        );
-      }
-      srv.store.insertMessage(
-        pair.aMatched.chatId,
-        pair.aReady.sessionId,
-        "replay-latest",
-        "latest-replay"
+          "replay-latest",
+          "latest-replay"
+        ).message.id
       );
       await pair.b.terminate();
 
@@ -1619,6 +1694,7 @@ describe("operability", () => {
       expect(single.moreHistory).toBe(false);
       expect(single.continuation).toBe(false);
       expect(single.messages).toHaveLength(500);
+      expect(single.messages.map((message) => message.id)).toEqual(insertedIds);
       expect(single.messages[single.messages.length - 1]!.text).toBe(
         "latest-replay"
       );
@@ -1646,6 +1722,7 @@ describe("operability", () => {
         chunk: first.chunk
       });
       const replayed: string[] = first.messages.map((message) => message.text);
+      const replayedIds: string[] = first.messages.map((message) => message.id);
 
       (chunkedSocket as unknown as { _socket: { cork(): void } })._socket.cork();
       corked.push(chunkedSocket);
@@ -1675,9 +1752,11 @@ describe("operability", () => {
           chunk: chunk.chunk
         });
         replayed.push(...chunk.messages.map((message) => message.text));
+        replayedIds.push(...chunk.messages.map((message) => message.id));
         if (!chunk.moreHistory) break;
       }
       expect(replayed).toHaveLength(500);
+      expect(replayedIds).toEqual(insertedIds);
       expect(replayed[replayed.length - 1]).toBe("latest-replay");
     } finally {
       for (const socket of corked) {
@@ -1692,18 +1771,25 @@ describe("operability", () => {
     const srv = server;
     const clients: TestClient[] = [];
     const corked: WebSocket[] = [];
-    const seedHistory = (chatId: string, senderId: string): void => {
+    const seedHistory = (chatId: string, senderId: string): string[] => {
       const body = "\u0001".repeat(500);
+      const insertedIds: string[] = [];
       for (let i = 0; i < 499; i += 1) {
-        srv.store.insertMessage(chatId, senderId, `ended-${i}`, body);
+        insertedIds.push(
+          srv.store.insertMessage(chatId, senderId, `ended-${i}`, body).message.id
+        );
       }
-      srv.store.insertMessage(chatId, senderId, "ended-latest", "latest-ended");
+      insertedIds.push(
+        srv.store.insertMessage(chatId, senderId, "ended-latest", "latest-ended")
+          .message.id
+      );
+      return insertedIds;
     };
     // Reconnect the recipient as a chunked client, read the first
     // chunk, then hold the rest behind a real backlog.
     const heldReplay = async (
       token: string
-    ): Promise<{ client: TestClient; replayed: string[] }> => {
+    ): Promise<{ client: TestClient; replayed: string[]; replayedIds: string[] }> => {
       const socketsBefore = new Set(srv.sockets);
       const client = await TestClient.connect(srv.wsUrl);
       clients.push(client);
@@ -1758,14 +1844,17 @@ describe("operability", () => {
         chunk: first.chunk
       });
       const replayed: string[] = first.messages.map((message) => message.text);
+      const replayedIds: string[] = first.messages.map((message) => message.id);
       // Let the next chunk attempt run into the backlog and wait.
       await sleep(100);
-      return { client, replayed };
+      return { client, replayed, replayedIds };
     };
     const drainEnded = async (
       client: TestClient,
       chatId: string,
-      replayed: string[]
+      replayed: string[],
+      replayedIds: string[],
+      insertedIds: string[]
     ): Promise<void> => {
       for (;;) {
         const chunk = await client.next("resumed", undefined, 5_000);
@@ -1779,9 +1868,11 @@ describe("operability", () => {
           chunk: chunk.chunk
         });
         replayed.push(...chunk.messages.map((message) => message.text));
+        replayedIds.push(...chunk.messages.map((message) => message.id));
         if (!chunk.moreHistory) break;
       }
       expect(replayed).toHaveLength(500);
+      expect(replayedIds).toEqual(insertedIds);
       expect(replayed[replayed.length - 1]).toBe("latest-ended");
     };
     try {
@@ -1790,7 +1881,7 @@ describe("operability", () => {
       // hello must finish the retained replay as ended chunks,
       // even though the chat can no longer be resumed.
       const pair = await matchPair(srv, clients);
-      seedHistory(pair.aMatched.chatId, pair.aReady.sessionId);
+      const insertedIds = seedHistory(pair.aMatched.chatId, pair.aReady.sessionId);
       await pair.b.terminate();
       const held = await heldReplay(pair.bReady.token);
       pair.a.send({ type: "leave" });
@@ -1805,13 +1896,22 @@ describe("operability", () => {
       clients.push(reconnected);
       const ready = await reconnected.hello(pair.bReady.token);
       expect(ready.activeChat).toBe(false);
-      await drainEnded(reconnected, pair.aMatched.chatId, held.replayed);
+      await drainEnded(
+        reconnected,
+        pair.aMatched.chatId,
+        held.replayed,
+        held.replayedIds,
+        insertedIds
+      );
 
       // The recipient reports during the replay: the report takes
       // effect, and the remaining chunks still complete the
       // transcript as ended chunks instead of being cancelled.
       const second = await matchPair(srv, clients);
-      seedHistory(second.aMatched.chatId, second.aReady.sessionId);
+      const secondInsertedIds = seedHistory(
+        second.aMatched.chatId,
+        second.aReady.sessionId
+      );
       await second.b.terminate();
       const heldSecond = await heldReplay(second.bReady.token);
       heldSecond.client.send({
@@ -1829,7 +1929,9 @@ describe("operability", () => {
       await drainEnded(
         heldSecond.client,
         second.aMatched.chatId,
-        heldSecond.replayed
+        heldSecond.replayed,
+        heldSecond.replayedIds,
+        secondInsertedIds
       );
     } finally {
       for (const socket of corked) {
@@ -1846,19 +1948,24 @@ describe("operability", () => {
     try {
       const pair = await matchPair(srv, clients);
       const body = "\u0001".repeat(500);
+      const insertedIds: string[] = [];
       for (let i = 0; i < 499; i += 1) {
+        insertedIds.push(
+          srv.store.insertMessage(
+            pair.aMatched.chatId,
+            pair.aReady.sessionId,
+            `stale-ack-${i}`,
+            body
+          ).message.id
+        );
+      }
+      insertedIds.push(
         srv.store.insertMessage(
           pair.aMatched.chatId,
           pair.aReady.sessionId,
-          `stale-ack-${i}`,
-          body
-        );
-      }
-      srv.store.insertMessage(
-        pair.aMatched.chatId,
-        pair.aReady.sessionId,
-        "stale-ack-latest",
-        "latest-stale-ack"
+          "stale-ack-latest",
+          "latest-stale-ack"
+        ).message.id
       );
       await pair.b.terminate();
 
@@ -1870,12 +1977,15 @@ describe("operability", () => {
       clients.push(first);
       await first.hello(pair.bReady.token);
       let finalChunk = -1;
+      const firstIds: string[] = [];
       for (;;) {
         const chunk = await first.next("resumed", undefined, 5_000);
         finalChunk = chunk.chunk;
+        firstIds.push(...chunk.messages.map((message) => message.id));
         if (!chunk.moreHistory) break;
       }
       expect(finalChunk).toBeGreaterThan(0);
+      expect(firstIds).toEqual(insertedIds);
       await first.terminate();
       pair.a.send({ type: "leave" });
       await pair.a.next("left");
@@ -1897,6 +2007,7 @@ describe("operability", () => {
         chunk: finalChunk
       });
       const replayed: string[] = [];
+      const replayedIds: string[] = [];
       for (;;) {
         const chunk = await reconnected.next("resumed", undefined, 5_000);
         expect(chunk.ended).toBe(true);
@@ -1907,9 +2018,11 @@ describe("operability", () => {
           chunk: chunk.chunk
         });
         replayed.push(...chunk.messages.map((message) => message.text));
+        replayedIds.push(...chunk.messages.map((message) => message.id));
         if (!chunk.moreHistory) break;
       }
       expect(replayed).toHaveLength(500);
+      expect(replayedIds).toEqual(insertedIds);
       expect(replayed[replayed.length - 1]).toBe("latest-stale-ack");
     } finally {
       for (const client of clients) await client.terminate();
@@ -1930,23 +2043,41 @@ describe("operability", () => {
       (client as unknown as { _socket: { pause(): void } })._socket.pause();
       (serverSocket as unknown as { _socket: { cork(): void } })._socket.cork();
 
-      expect(
-        sendSocket(
-          serverSocket,
-          { type: "error", code: "bad_message", message: "x".repeat(1_200_000) },
-          { oversizedFrameGraceMs: 60_000 }
-        )
-      ).toBe(true);
-      expect(hasOversizedFrameAllowance(serverSocket)).toBe(true);
+      // Call-through timer instrumentation: capture the allowance timer
+      // handle itself, so the close assertion below fails if the
+      // clearTimeout call is removed but the map entry is still deleted.
+      const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+      const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout");
+      try {
+        expect(
+          sendSocket(
+            serverSocket,
+            { type: "error", code: "bad_message", message: "x".repeat(1_200_000) },
+            { oversizedFrameGraceMs: 60_000 }
+          )
+        ).toBe(true);
+        expect(hasOversizedFrameAllowance(serverSocket)).toBe(true);
+        const allowanceCall = setTimeoutSpy.mock.calls.findIndex(
+          (call) => call[1] === 60_000
+        );
+        expect(allowanceCall).toBeGreaterThanOrEqual(0);
+        const allowanceTimer =
+          setTimeoutSpy.mock.results[allowanceCall]?.value;
+        expect(allowanceTimer).toBeDefined();
 
-      // The socket goes away long before the grace deadline; the
-      // timer must be cancelled at close, not retained until then.
-      const closed = new Promise<void>((resolve) => {
-        serverSocket.once("close", () => resolve());
-      });
-      serverSocket.terminate();
-      await closed;
-      expect(hasOversizedFrameAllowance(serverSocket)).toBe(false);
+        // The socket goes away long before the grace deadline; the
+        // timer must be cancelled at close, not retained until then.
+        const closed = new Promise<void>((resolve) => {
+          serverSocket.once("close", () => resolve());
+        });
+        serverSocket.terminate();
+        await closed;
+        expect(hasOversizedFrameAllowance(serverSocket)).toBe(false);
+        expect(clearTimeoutSpy).toHaveBeenCalledWith(allowanceTimer);
+      } finally {
+        setTimeoutSpy.mockRestore();
+        clearTimeoutSpy.mockRestore();
+      }
     } finally {
       client.terminate();
       for (const ws of wss.clients) ws.terminate();
@@ -1960,12 +2091,19 @@ describe("operability", () => {
     const srv = server;
     const clients: TestClient[] = [];
     const corked: WebSocket[] = [];
-    const seedHistory = (chatId: string, senderId: string, label: string): void => {
+    const seedHistory = (chatId: string, senderId: string, label: string): string[] => {
       const body = "\u0001".repeat(500);
+      const insertedIds: string[] = [];
       for (let i = 0; i < 499; i += 1) {
-        srv.store.insertMessage(chatId, senderId, `${label}-${i}`, body);
+        insertedIds.push(
+          srv.store.insertMessage(chatId, senderId, `${label}-${i}`, body).message.id
+        );
       }
-      srv.store.insertMessage(chatId, senderId, `${label}-latest`, `latest-${label}`);
+      insertedIds.push(
+        srv.store.insertMessage(chatId, senderId, `${label}-latest`, `latest-${label}`)
+          .message.id
+      );
+      return insertedIds;
     };
     try {
       // Chat A ends with a multi-chunk replay the recipient only
@@ -1973,30 +2111,29 @@ describe("operability", () => {
       // count as delivery: after a drop, the unacknowledged chunks
       // are sent again from the last acknowledged one.
       const pair = await matchPair(srv, clients);
-      seedHistory(pair.aMatched.chatId, pair.aReady.sessionId, "queue-a");
+      const aInsertedIds = seedHistory(
+        pair.aMatched.chatId,
+        pair.aReady.sessionId,
+        "queue-a"
+      );
       await pair.b.terminate();
       const socketsBefore = new Set(srv.sockets);
       const held = await TestClient.connect(srv.wsUrl);
       clients.push(held);
       const heldSocket = [...srv.sockets].find((ws) => !socketsBefore.has(ws));
       if (!heldSocket) throw new Error("No server socket for the resume.");
+      // Hold the remaining chunks behind a backlog, established inside
+      // the first resumed send, so the chat definitely ends before
+      // they are sent and every later chunk carries `ended`.
+      const backlogEstablished = corkAfterFirstResumed(heldSocket, corked);
       await held.hello(pair.bReady.token);
       const first = await held.next("resumed", undefined, 5_000);
       expect(first.chunk).toBe(0);
       expect(first.moreHistory).toBe(true);
+      expect(backlogEstablished()).toBe(true);
+      expect(heldSocket.bufferedAmount).toBeGreaterThan(1024 * 1024);
       held.send({ type: "history_ack", chatId: first.chatId, chunk: 0 });
-      let acknowledgedMessages = first.messages.length;
-      // Hold the remaining chunks behind a backlog so the chat
-      // definitely ends before they are sent.
-      (heldSocket as unknown as { _socket: { cork(): void } })._socket.cork();
-      corked.push(heldSocket);
-      expect(
-        sendSocket(heldSocket, {
-          type: "error",
-          code: "bad_message",
-          message: "x".repeat(1_200_000)
-        })
-      ).toBe(true);
+      const acknowledgedIds: string[] = first.messages.map((message) => message.id);
       await sleep(100);
       pair.a.send({ type: "leave" });
       await pair.a.next("left");
@@ -2014,7 +2151,7 @@ describe("operability", () => {
             chatId: chunk.chatId,
             chunk: chunk.chunk
           });
-          acknowledgedMessages += chunk.messages.length;
+          acknowledgedIds.push(...chunk.messages.map((message) => message.id));
           ackedOneMore = true;
         }
         if (!chunk.moreHistory) break;
@@ -2034,10 +2171,21 @@ describe("operability", () => {
       expect(resumedChunk.chatId).toBe(pair.aMatched.chatId);
       expect(resumedChunk.chunk).toBe(2);
       expect(resumedChunk.ended).toBe(true);
+      const unacknowledgedIds: string[] = resumedChunk.messages.map(
+        (message) => message.id
+      );
       while (resumedChunk.moreHistory) {
         resumedChunk = await reconnected.next("resumed", undefined, 5_000);
         expect(resumedChunk.chatId).toBe(pair.aMatched.chatId);
+        unacknowledgedIds.push(
+          ...resumedChunk.messages.map((message) => message.id)
+        );
       }
+      // The resent chunks are exactly the unacknowledged suffix of
+      // A's history, in order.
+      expect(unacknowledgedIds).toEqual(
+        aInsertedIds.slice(acknowledgedIds.length)
+      );
       reconnected.send({ type: "find" });
       await reconnected.next("searching");
       const partnerB = await connectClient(srv, clients);
@@ -2046,7 +2194,11 @@ describe("operability", () => {
         reconnected.next("matched"),
         partnerB.client.next("matched")
       ]);
-      seedHistory(matchedB.chatId, pair.bReady.sessionId, "queue-b");
+      const bInsertedIds = seedHistory(
+        matchedB.chatId,
+        pair.bReady.sessionId,
+        "queue-b"
+      );
       await reconnected.terminate();
       await sleep(200);
 
@@ -2059,11 +2211,16 @@ describe("operability", () => {
         (ws) => !socketsBeforeAgain.has(ws)
       );
       if (!againSocket) throw new Error("No server socket for the resume.");
+      // A's replay resumes at chunk 2; hold its remaining chunks
+      // behind a backlog from that first send, so B's replay is
+      // definitely still queued when the live message below is sent.
+      const againBacklog = corkAfterFirstResumed(againSocket, corked, 2);
       await again.hello(pair.bReady.token);
       const order: string[] = [];
       const bTexts: string[] = [];
-      let aMessages = 0;
-      let bMessages = 0;
+      const aIds: string[] = [];
+      const bIds: string[] = [];
+      let liveMessageId = "";
       let aDone = false;
       let bDone = false;
       let liveSent = false;
@@ -2077,26 +2234,19 @@ describe("operability", () => {
         });
         if (chunk.chatId === pair.aMatched.chatId) {
           expect(chunk.ended).toBe(true);
-          aMessages += chunk.messages.length;
+          aIds.push(...chunk.messages.map((message) => message.id));
           if (!chunk.moreHistory) aDone = true;
           if (!liveSent) {
             liveSent = true;
-            // Hold A's remaining chunks behind a backlog so B's
-            // replay is definitely still queued, then B's partner
-            // sends a live message. It must be preserved in B's
-            // replay transcript, not delivered ahead of B's first
-            // resumed frame to a client with no chat installed,
-            // where it would be discarded and then overwritten by
-            // the captured snapshot.
-            (againSocket as unknown as { _socket: { cork(): void } })._socket.cork();
-            corked.push(againSocket);
-            expect(
-              sendSocket(againSocket, {
-                type: "error",
-                code: "bad_message",
-                message: "x".repeat(1_200_000)
-              })
-            ).toBe(true);
+            // A's remaining chunks are held behind the backlog
+            // established in its first resumed send, so B's replay
+            // is definitely still queued. B's partner now sends a
+            // live message. It must be preserved in B's replay
+            // transcript, not delivered ahead of B's first resumed
+            // frame to a client with no chat installed, where it
+            // would be discarded and then overwritten by the
+            // captured snapshot.
+            expect(againBacklog()).toBe(true);
             await sleep(100);
             partnerB.client.send({
               type: "send",
@@ -2105,11 +2255,12 @@ describe("operability", () => {
             });
             const ack = await partnerB.client.next("ack", undefined, 5_000);
             expect(ack.delivered).toBe(true);
+            liveMessageId = ack.messageId;
             (againSocket as unknown as { _socket: { uncork(): void } })._socket.uncork();
           }
         } else {
           expect(chunk.chatId).toBe(matchedB.chatId);
-          bMessages += chunk.messages.length;
+          bIds.push(...chunk.messages.map((message) => message.id));
           bTexts.push(...chunk.messages.map((message) => message.text));
           if (!chunk.moreHistory) bDone = true;
         }
@@ -2122,8 +2273,10 @@ describe("operability", () => {
       expect(order.indexOf(matchedB.chatId)).toBeGreaterThan(
         order.lastIndexOf(pair.aMatched.chatId)
       );
-      expect(acknowledgedMessages + aMessages).toBe(500);
-      expect(bMessages).toBe(500);
+      expect([...acknowledgedIds, ...aIds]).toEqual(aInsertedIds);
+      // B's window holds the newest 500: the seeded history minus
+      // its oldest message, then the live message.
+      expect(bIds).toEqual([...bInsertedIds.slice(1), liveMessageId]);
       expect(bTexts[bTexts.length - 2]).toBe("latest-queue-b");
       expect(bTexts[bTexts.length - 1]).toBe("live-before-replay");
       await again.expectNo("message", 300);
@@ -2147,7 +2300,7 @@ describe("operability", () => {
     }
   }, 30_000);
 
-  it("stops a scheduled replay when backup-code recovery changes the seat", async () => {
+  it("defers seat recovery until the active chat replay finishes", async () => {
     server = await startTestServer();
     const srv = server;
     const clients: TestClient[] = [];
@@ -2159,58 +2312,68 @@ describe("operability", () => {
 
       const pair = await matchPair(srv, clients);
       const body = "\u0001".repeat(500);
+      const insertedIds: string[] = [];
       for (let i = 0; i < 500; i += 1) {
-        srv.store.insertMessage(
-          pair.aMatched.chatId,
-          pair.aReady.sessionId,
-          `seat-replay-${i}`,
-          body
+        insertedIds.push(
+          srv.store.insertMessage(
+            pair.aMatched.chatId,
+            pair.aReady.sessionId,
+            `seat-replay-${i}`,
+            body
+          ).message.id
         );
       }
       await pair.b.terminate();
 
-      // Resume with the replay held behind a backlog after chunk 0,
-      // so a delivery chain is scheduled and waiting to send more.
+      // Resume with the replay held behind a backlog established
+      // inside the first resumed send, so a delivery chain is
+      // scheduled and waiting to send more.
       const socketsBefore = new Set(srv.sockets);
       const held = await TestClient.connect(srv.wsUrl);
       clients.push(held);
       const socket = [...srv.sockets].find((ws) => !socketsBefore.has(ws));
       if (!socket) throw new Error("No server socket for the resume.");
+      const backlogEstablished = corkAfterFirstResumed(socket, corked);
       await held.hello(pair.bReady.token);
       const first = await held.next("resumed", undefined, 5_000);
+      expect(first.chunk).toBe(0);
       expect(first.moreHistory).toBe(true);
-      (socket as unknown as { _socket: { cork(): void } })._socket.cork();
-      corked.push(socket);
-      // Fill the backlog past the slow-consumer limit so the next
-      // chunk cannot queue and its delivery chain waits on its
-      // pacing retry instead of sending.
-      const filler = JSON.stringify({
-        type: "error",
-        code: "bad_message",
-        message: "x".repeat(16 * 1024)
-      });
-      for (let i = 0; i < 200 && socket.bufferedAmount <= 1024 * 1024; i += 1) {
-        socket.send(filler);
-      }
+      expect(backlogEstablished()).toBe(true);
       expect(socket.bufferedAmount).toBeGreaterThan(1024 * 1024);
+      const replayedIds: string[] = first.messages.map((message) => message.id);
       await sleep(100);
-      // Drain below the limit while the chain is still waiting for
-      // its retry, so the seat_restored credential below queues
-      // normally and no credential close can mask a stray chunk:
-      // if the scheduled chain still sent, the chunk would arrive.
-      (socket as unknown as { _socket: { uncork(): void } })._socket.uncork();
-      const drainDeadline = Date.now() + 5_000;
-      while (socket.bufferedAmount > 900_000) {
-        if (Date.now() > drainDeadline) {
-          throw new Error("Backlog did not drain below the limit.");
-        }
-        await sleep(5);
-      }
 
-      // Redeeming another seat's backup code on the same socket
-      // cancels the retained replay. The scheduled chain must not
-      // keep sending the old seat's history after seat_restored.
+      // Redeeming another seat's backup code while the active chat's
+      // replay still has unsent chunks is rejected before any
+      // credential changes: clearing the replay would strand the
+      // partial transcript while the chat stays open. The rejection
+      // is not a failed try, so the same code works below.
       const seatBefore = srv.store.getSeatIdForSession(pair.bReady.sessionId);
+      held.send({ type: "backup_redeem", code: created.code });
+      (socket as unknown as { _socket: { uncork(): void } })._socket.uncork();
+      const rejected = await held.next(
+        "error",
+        (message) => message.code === "bad_code",
+        5_000
+      );
+      expect(rejected.message).toContain("history to finish loading");
+      expect(srv.store.getSeatIdForSession(pair.bReady.sessionId)).toBe(
+        seatBefore
+      );
+      await held.expectNo("seat_restored", 300);
+
+      // The remaining chunks are pre-redemption chunks: they complete
+      // the transcript instead of being cancelled.
+      for (;;) {
+        const chunk = await held.next("resumed", undefined, 5_000);
+        expect(chunk.chatId).toBe(pair.aMatched.chatId);
+        replayedIds.push(...chunk.messages.map((message) => message.id));
+        if (!chunk.moreHistory) break;
+      }
+      expect(replayedIds).toEqual(insertedIds);
+
+      // With the replay handed off, the same code now recovers the
+      // other seat, and no old-seat history arrives after it.
       held.send({ type: "backup_redeem", code: created.code });
       await held.next("seat_restored", undefined, 5_000);
       expect(srv.store.getSeatIdForSession(pair.bReady.sessionId)).not.toBe(
@@ -2235,19 +2398,26 @@ describe("operability", () => {
       // messages of 500 characters serialize far past the backlog
       // limit if only the message count is capped.
       const body = "\u0001".repeat(500);
+      // The older bodies are identical, so identity and order are
+      // asserted on the inserted message IDs, not on the text.
+      const insertedIds: string[] = [];
       for (let i = 0; i < 499; i += 1) {
+        insertedIds.push(
+          srv.store.insertMessage(
+            pair.aMatched.chatId,
+            pair.aReady.sessionId,
+            `history-${i}`,
+            body
+          ).message.id
+        );
+      }
+      insertedIds.push(
         srv.store.insertMessage(
           pair.aMatched.chatId,
           pair.aReady.sessionId,
-          `history-${i}`,
-          body
-        );
-      }
-      srv.store.insertMessage(
-        pair.aMatched.chatId,
-        pair.aReady.sessionId,
-        "history-latest",
-        "latest-history"
+          "history-latest",
+          "latest-history"
+        ).message.id
       );
 
       await pair.b.terminate();
@@ -2255,6 +2425,7 @@ describe("operability", () => {
       // Every frame stays bounded, and the chunks together replay
       // the whole history instead of dropping the older messages.
       const replayed: string[] = [];
+      const replayedIds: string[] = [];
       let expectedChunk = 0;
       for (;;) {
         const resumed = await resumedSide.client.next("resumed");
@@ -2269,9 +2440,11 @@ describe("operability", () => {
           chunk: resumed.chunk
         });
         replayed.push(...resumed.messages.map((message) => message.text));
+        replayedIds.push(...resumed.messages.map((message) => message.id));
         if (!resumed.moreHistory) break;
       }
       expect(replayed).toHaveLength(500);
+      expect(replayedIds).toEqual(insertedIds);
       expect(replayed[replayed.length - 1]).toBe("latest-history");
     } finally {
       for (const client of clients) await client.terminate();

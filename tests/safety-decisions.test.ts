@@ -421,6 +421,22 @@ describe("Phase C safety decisions", () => {
     expect(moderateText("মা.দারchod bolo", mixedPhrase)?.tier).toBe(3);
     expect(moderateText("মা দারchod bolo", mixedPhrase)).toBeNull();
 
+    // A bare script change alone never separates phrase tokens, in
+    // either direction or before a following token. The spaced and
+    // dotted controls confirm each rule is active, so the joined
+    // form staying unflagged is the guard, not a dead rule.
+    const scriptPhrase = { severe: ["মা chod"], abuse: [] };
+    expect(moderateText("মা chod", scriptPhrase)?.tier).toBe(3);
+    expect(moderateText("মা.chod", scriptPhrase)?.tier).toBe(3);
+    expect(moderateText("মাchod", scriptPhrase)).toBeNull();
+    const scriptPhraseReverse = { severe: ["chod মা"], abuse: [] };
+    expect(moderateText("chod মা", scriptPhraseReverse)?.tier).toBe(3);
+    expect(moderateText("chod.মা", scriptPhraseReverse)?.tier).toBe(3);
+    expect(moderateText("chodমা", scriptPhraseReverse)).toBeNull();
+    const scriptPhraseLonger = { severe: ["মা chod bolo"], abuse: [] };
+    expect(moderateText("মা chod bolo", scriptPhraseLonger)?.tier).toBe(3);
+    expect(moderateText("মাchod bolo", scriptPhraseLonger)).toBeNull();
+
     // A repeated letter split by a separator still matches the rule,
     // in punctuation-joined and spelled-out forms alike.
     const repeated = { severe: ["harassment"], abuse: [] };
